@@ -68,10 +68,15 @@ impl Settings {
     pub fn save(&self) {
         let Some(p) = settings_path() else { return };
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        // Atomic: a crash mid-write would otherwise leave a file `load` can't parse, and every
-        // setting would silently reset to its default.
-        // rename() would replace a symlinked settings.json (dotfiles) instead of its target.
-        let p = std::fs::canonicalize(&p).unwrap_or(p);
+        self.save_at(&p);
+    }
+
+    /// save() on an explicit path, so tests can use a temp dir. Atomic: a crash mid-write
+    /// would otherwise leave a file `load` can't parse, and every setting would silently
+    /// reset to its default. rename() would replace a symlinked settings.json (dotfiles)
+    /// instead of its target, so the write goes to the canonicalized target.
+    fn save_at(&self, path: &Path) {
+        let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let _ = crate::write_atomic(&p, &serde_json::to_string_pretty(self).unwrap(), true);
     }
 }
@@ -984,5 +989,58 @@ mod tests {
         assert!(!dir2.join("settings.json.bad").exists());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn a_panicking_worker_marks_missing_and_comes_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static RESETS: AtomicUsize = AtomicUsize::new(0);
+        // panics on its first run, works on its second
+        fn flaky(st: Shared, ctx: Context, rx: &Receiver<()>) {
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("first run dies");
+            }
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            let _ = rx.recv(); // stay until the test drops the sender
+        }
+        fn reset(s: &mut State) {
+            RESETS.fetch_add(1, Ordering::SeqCst);
+            s.cooler = Dev::Missing("restarting".into());
+        }
+        let st: Shared = Arc::default();
+        let ctx = Context::default();
+        let tx = go("test-cooler", &st, &ctx, reset, flaky);
+        drop(tx); // let the worker end once it has recovered
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(st.lock().unwrap().cooler, Dev::Ok(_)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "a panicking worker must restart, not hang on Loading");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(RESETS.load(Ordering::SeqCst) >= 1, "the panic must mark the device Missing first");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_follows_a_symlinked_settings_json() {
+        // dotfiles: settings.json is a symlink into the dotfiles repo, and a save must
+        // replace the target, not the link
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.json");
+        std::fs::write(&target, "old").unwrap();
+        let link = dir.join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        Settings { theme: "Nord".into(), ..Default::default() }.save_at(&link);
+        let saved = std::fs::read_to_string(&target).unwrap();
+        assert!(saved.contains("\"theme\": \"Nord\""), "the symlink target got the settings");
+        assert!(
+            std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+            "the link itself is still a link"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

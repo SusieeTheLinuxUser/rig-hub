@@ -1705,3 +1705,56 @@ mod status_tests {
         assert_eq!(current_dpi(&st), Some(800));
     }
 }
+
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rig-hub-test-dir-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn private_dir_uses_a_real_runtime_dir_untouched() {
+        let run = scratch("run");
+        let cache = scratch("cache");
+        assert_eq!(private_dir_in(Some(run.clone()), Some(cache.clone())), Some(run.clone()));
+        // nothing was created in the cache dir
+        assert!(!cache.join("rig-hub").exists());
+        let _ = std::fs::remove_dir_all(&run);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn private_dir_falls_back_to_cache_without_a_runtime_dir() {
+        let cache = scratch("cache2");
+        let dir = private_dir_in(None, Some(cache.clone())).unwrap();
+        assert_eq!(dir, cache.join("rig-hub"));
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "the fallback folder must be owner-only");
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn private_dir_ignores_an_unusable_runtime_dir() {
+        // XDG_RUNTIME_DIR pointing nowhere or at a plain file can't be written: fall back,
+        // so the widget's status file works again instead of failing writes forever
+        let cache = scratch("cache3");
+        let gone = cache.join("no-such-run-dir");
+        assert_eq!(private_dir_in(Some(gone), Some(cache.clone())), Some(cache.join("rig-hub")));
+        let file = scratch("file").join("plain");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(private_dir_in(Some(file), Some(cache.clone())), Some(cache.join("rig-hub")));
+        assert_eq!(private_dir_in(None, Some(cache.clone())), Some(cache.join("rig-hub")));
+        // no cache dir either: nowhere private to write
+        assert_eq!(private_dir_in(None, None), None);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+}

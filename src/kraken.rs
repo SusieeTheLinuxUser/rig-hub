@@ -388,4 +388,19 @@ mod tests {
         c[5] = bucket(50, 100);
         assert_eq!(memory_offset(&c, 15, 200), Some(150u16.to_le_bytes()));
     }
+
+    #[test]
+    fn a_broken_angle_reaches_the_lcd_as_a_normal_rotation() {
+        // a corrupt settings.json can hold a non-finite lcd_angle (JSON has no NaN, but an
+        // overflow like 1e999 parses to infinity): it must count as no rotation instead of
+        // feeding NaN into the rotation and uploading a black screen
+        let img = RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255]));
+        let plain = prepared(img.clone(), 32, 0.0);
+        assert!(prepared(img.clone(), 32, f32::NAN) == plain, "NaN counts as no rotation");
+        assert!(prepared(img.clone(), 32, f32::INFINITY) == plain, "infinity counts as no rotation");
+        // whole turns and overshoot wrap into range, like the UI slider's ±180°
+        assert!(prepared(img.clone(), 32, 360.0) == plain);
+        assert!(prepared(img.clone(), 32, 390.0) == prepared(img.clone(), 32, 30.0));
+        assert!(prepared(img.clone(), 32, -90.0) == prepared(img.clone(), 32, 270.0));
+    }
 }
