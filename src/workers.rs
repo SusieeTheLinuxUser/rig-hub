@@ -4,7 +4,7 @@
 use crate::{audio, kraken};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,10 +46,23 @@ fn settings_path() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Self {
-        settings_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        match settings_path() {
+            Some(p) => Self::load_from(&p),
+            None => Default::default(),
+        }
+    }
+
+    /// What load() does with a file it found: parse it, or fall back to defaults.
+    /// `load_from` instead of `load` so tests can point at a temp dir.
+    fn load_from(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else { return Default::default() };
+        match serde_json::from_str(&text) {
+            Ok(s) => s,
+            Err(_) => {
+                keep_bad_copy(path, &text);
+                Default::default()
+            }
+        }
     }
 
     pub fn save(&self) {
@@ -61,6 +74,23 @@ impl Settings {
         let p = std::fs::canonicalize(&p).unwrap_or(p);
         let _ = crate::write_atomic(&p, &serde_json::to_string_pretty(self).unwrap(), true);
     }
+}
+
+/// An unparseable settings.json (half-written by a crash, hand-edit typo) falls back to
+/// defaults, and the next save would overwrite the file — the user's settings would be gone
+/// for good. Keep the first unreadable copy next to the file as settings.json.bad so it can
+/// be recovered by hand; a later bad file never replaces it, because the first copy is the
+/// user's own file and the later ones are ours. A symlinked settings.json (dotfiles) gets
+/// its copy next to the link, not into the dotfiles target.
+fn keep_bad_copy(path: &Path, text: &str) {
+    let Some(name) = path.file_name() else { return };
+    let mut name = name.to_os_string();
+    name.push(".bad");
+    let bad = path.with_file_name(name);
+    if bad.exists() {
+        return;
+    }
+    let _ = crate::write_atomic(&bad, text, true);
 }
 
 // ------------------------------------------------------------------ state
