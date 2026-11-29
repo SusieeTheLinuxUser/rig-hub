@@ -60,6 +60,10 @@ impl Settings {
         // and must be kept as .bad before the next save overwrites it
         let Ok(bytes) = std::fs::read(path) else { return Default::default() };
         let text = String::from_utf8_lossy(&bytes).into_owned();
+        if std::str::from_utf8(&bytes).is_err() {
+            // lossy decoding may still parse (a bad byte inside a string), but it changed the data
+            keep_bad_copy(path, &bytes);
+        }
         // anything that isn't a JSON object can't be recovered field by field
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
             keep_bad_copy(path, &bytes);
@@ -1204,6 +1208,12 @@ mod tests {
             "the unreadable original must be kept as settings.json.bad"
         );
         assert_eq!(std::fs::read(dir.join("settings.json.bad")).unwrap(), [0xff, 0xfe], "the .bad copy keeps the original bytes");
+        // a bad byte inside a JSON string decodes lossily into valid JSON: the original is still kept
+        let _ = std::fs::remove_file(dir.join("settings.json.bad"));
+        std::fs::write(&p, b"{\"theme\":\"\xff\",\"sidetone\":7}").unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.sidetone == 7);
+        assert_eq!(std::fs::read(dir.join("settings.json.bad")).unwrap(), b"{\"theme\":\"\xff\",\"sidetone\":7}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1227,6 +1237,14 @@ mod tests {
         assert!(dir.join("settings.json.bak").exists(), "only the exact settings.tmp.<pid> pattern is touched");
         assert!(dir.join("settings.tmp.txt").exists(), "a non-pid suffix is not the pattern");
         assert!(dir.join("settings.tmp.888888").exists(), "a directory with that name is left alone");
+        #[cfg(unix)]
+        {
+            // a symlink with that name is left alone too (its target least of all)
+            std::os::unix::fs::symlink(dir.join("settings.json.bak"), dir.join("settings.tmp.666666")).unwrap();
+            let _ = Settings::load_from(&p);
+            assert!(dir.join("settings.tmp.666666").symlink_metadata().is_ok(), "a matching symlink is not removed");
+            assert!(dir.join("settings.json.bak").exists());
+        }
         // also swept when settings.json itself is unparseable (the same load path)
         std::fs::write(&p, "banana").unwrap();
         std::fs::write(dir.join("settings.tmp.777777"), "stale").unwrap();
