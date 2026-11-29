@@ -401,6 +401,8 @@ mod tests {
     fn labels_and_actions_survive_odd_values() {
         // a special value with no entry in the table still labels as "Special"
         assert_eq!(Action::Special(SPECIAL_BASE + 999).label(), "Special");
+        // a value below the table base wraps in the lookup and still labels safely
+        assert_eq!(Action::Special(5).label(), "Special");
         assert_eq!(Action::Special(SPECIAL_BASE + 12).label(), "Default DPI");
         assert_eq!(Action::Button(99).label(), "Mouse button 99");
         // dbus round-trip of the settable actions
@@ -412,6 +414,43 @@ mod tests {
         assert_eq!(action_of(42, &Value::U32(3)), Action::None);
         // a value wrapped in a variant (what ratbagd sends for some properties)
         assert_eq!(action_of(BUTTON, &Value::Variant(Box::new(Value::U32(2)))), Action::Button(2));
+    }
+
+    #[test]
+    fn choices_cover_empty_and_odd_type_lists() {
+        // no action types at all: nothing to choose
+        assert_eq!(Action::choices(&[]), Vec::<Action>::new());
+        // button choices are 1..=11 and label sensibly
+        let buttons = Action::choices(&[BUTTON]);
+        assert_eq!(buttons.len(), 11);
+        assert_eq!(buttons[0], Action::Button(1));
+        assert_eq!(buttons[0].label(), "Left click");
+        assert_eq!(buttons[10], Action::Button(11));
+        // unknown type codes offer nothing
+        assert_eq!(Action::choices(&[42]), Vec::<Action>::new());
+    }
+
+    #[test]
+    fn hidpp_replies_survive_junk() {
+        // empty and tiny reads: keep waiting, never panic
+        assert_eq!(reply(&[], 0x0E), None);
+        assert_eq!(reply(&[0x11], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0xFF], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA], 0x0E), None);
+        // wrong report ids: not ours
+        assert_eq!(reply(&[0x01, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), None);
+        assert_eq!(reply(&[0xA1, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), None);
+        // ours but a feature nobody asked about
+        assert_eq!(reply(&[0x11, 0xFF, 0x00, 0xBA, 0x02], 0x0E), None);
+        // the longest real reply (20 bytes, whatever else landed in the buffer after it)
+        let mut full = [0u8; 20];
+        full[..5].copy_from_slice(&[0x10, 0xFF, 0x0E, 0xBA, 0x02]);
+        assert_eq!(reply(&full, 0x0E), Some(Ok(())));
+        // an error report has the same 20-byte length, bytes shifted one right
+        let mut err = [0u8; 20];
+        err[..6].copy_from_slice(&[0x10, 0xFF, 0x8F, 0x0E, 0xBA, 0x02]);
+        assert_eq!(reply(&err, 0x0E), Some(Err(0x02)));
     }
 
     #[test]
@@ -430,6 +469,11 @@ mod tests {
         // wrong-typed scalars are no reading rather than a guess
         assert_eq!(dpi_of(&Value::I32(800)), None);
         assert_eq!(dpi_of(&Value::Bool(false)), None);
+        // a struct with fewer or more fields than the (x, y) pair: no reading
+        let single = Value::Structure(zbus::Structure::from((800u32,)));
+        assert_eq!(dpi_of(&single), None);
+        let triple = Value::Structure(zbus::Structure::from((800u32, 1600u32, 3u32)));
+        assert_eq!(dpi_of(&triple), None);
     }
 
     #[test]
