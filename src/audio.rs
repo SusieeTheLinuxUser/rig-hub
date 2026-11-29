@@ -178,15 +178,19 @@ pub fn parse_amixer(text: &str) -> (Option<Level>, Option<Level>) {
     (play, cap)
 }
 
-/// ALSA card id whose description contains `name`, e.g. "Blue Microphones".
-pub fn find_card(name: &str) -> Option<String> {
-    let cards = std::fs::read_to_string("/proc/asound/cards").ok()?;
-    cards
-        .lines()
+/// The card name out of /proc/asound/cards text (e.g. "Yeti" out of
+/// `  2 [Yeti           ]: USB-Audio - Blue Microphones Yeti`), for `amixer -c`.
+fn parse_cards(text: &str, name: &str) -> Option<String> {
+    text.lines()
         .find(|l| l.contains(name))
         .and_then(|l| l.split('[').nth(1))
         .and_then(|l| l.split(']').next())
         .map(|s| s.trim().to_string())
+}
+
+/// ALSA card id whose description contains `name`, e.g. "Blue Microphones".
+pub fn find_card(name: &str) -> Option<String> {
+    parse_cards(&std::fs::read_to_string("/proc/asound/cards").ok()?, name)
 }
 
 pub fn mixer_get(card: &str, control: &str) -> (Option<Level>, Option<Level>) {
@@ -413,5 +417,72 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         // a block without any percentage is not a battery
         let none = "Device: /org/freedesktop/UPower/devices/line_power_AC\n  online:              yes\n";
         assert_eq!(parse_upower(none), Vec::<PowerDevice>::new());
+    }
+
+    #[test]
+    fn headset_json_junk_input() {
+        // empty and tiny inputs: an error the worker shows as "missing", never a crash
+        assert!(parse_headset("").is_err(), "empty output is an error, not a device");
+        assert!(parse_headset("x").is_err(), "one byte that isn't JSON is an error, not a device");
+        // what invalid UTF-8 becomes after run()'s from_utf8_lossy: still just unparseable
+        assert!(parse_headset("\u{fffd}\u{fffd}").is_err());
+        // the longest real reply plus trailing junk: unparseable, so no headset is guessed
+        let real = r#"{"devices":[{"product":"A","battery":{"status":"BATTERY_AVAILABLE","level":48}}]}"#;
+        assert!(parse_headset(&format!("{real}\ntrailing junk")).is_err());
+        // a level far out of range (65535) doesn't fit a byte: unknown, so 0, never truncated
+        let h = parse_headset(r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":65535}}]}"#).unwrap().unwrap();
+        assert_eq!(h.battery, Battery::Level(0));
+        // a devices array of the wrong type: no device
+        assert_eq!(parse_headset(r#"{"devices":3}"#).unwrap(), None);
+    }
+
+    #[test]
+    fn upower_junk_blocks_are_skipped() {
+        // a percentage out of u8 range (300%) can't be a level: the device is skipped
+        let absurd = "Device: /org/freedesktop/UPower/devices/bat\n  percentage:          300%\n  state:               discharging\n";
+        assert_eq!(parse_upower(absurd), Vec::<PowerDevice>::new());
+        // a negative percentage isn't a percentage either
+        let negative = "Device: /org/freedesktop/UPower/devices/bat\n  percentage:          -5%\n  state:               discharging\n";
+        assert_eq!(parse_upower(negative), Vec::<PowerDevice>::new());
+        // a state nobody knows just isn't "charging"
+        let odd = "Device: /org/freedesktop/UPower/devices/bat\n  percentage:          55%\n  state:               charging-discharging\n";
+        let d = &parse_upower(odd)[0];
+        assert!(!d.charging);
+        assert_eq!(d.level, "55%");
+        // blank lines only: no devices
+        assert_eq!(parse_upower("\n\n"), Vec::<PowerDevice>::new());
+    }
+
+    #[test]
+    fn amixer_survives_junk_and_extra_spaces() {
+        // extra spaces everywhere still parse
+        let spaced = "Simple mixer control 'Mic',0\n  Limits:   Playback   0  -  20   Capture  0 - 22\n  Front Left:   Playback    11   [55%]   [on]    Capture    21   [95%]   [off]";
+        assert_eq!(
+            parse_amixer(spaced),
+            (Some(Level { value: 11, max: 20, on: true }), Some(Level { value: 21, max: 22, on: false }))
+        );
+        // a value that isn't a number: no reading, not a crash
+        assert_eq!(parse_amixer("Front Left: Playback abc [55%] [on]"), (None, None));
+        // a huge value doesn't fit a u32: no reading
+        assert_eq!(parse_amixer("Front Left: Playback 99999999999999999999 [55%] [on]"), (None, None));
+        // junk in the Limits line: the value stands in as its own max
+        let limits = "  Limits: Playback 0 - abc\n  Mono: Playback 5 [50%] [on]";
+        assert_eq!(parse_amixer(limits).0, Some(Level { value: 5, max: 5, on: true }));
+        // a channel line with nothing after the colon
+        assert_eq!(parse_amixer("Front Left:"), (None, None));
+        // the longest real reply plus junk lines after it
+        let (play, cap) = parse_amixer(&format!("{MIC}\n  some future line with 0x1F bytes\nFront Left: Playback 99 [x%]"));
+        assert_eq!(play, Some(Level { value: 11, max: 20, on: true }));
+        assert_eq!(cap, Some(Level { value: 21, max: 22, on: false }));
+    }
+
+    #[test]
+    fn card_lookup_parses_proc_asound_cards() {
+        let cards = "  0 [PCH            ]: HDA-Intel - HDA Intel PCH\n                      HDA Intel PCH at 0xffffff\n  2 [Yeti           ]: USB-Audio - Blue Microphones Yeti\n                      USB Audio at usb-0000:00:14.0-2\n";
+        assert_eq!(parse_cards(cards, "Yeti"), Some("Yeti".into()));
+        // a name that first appears on a card's second line (no [ ] there) is no card id
+        assert_eq!(parse_cards(cards, "usb-0000"), None);
+        assert_eq!(parse_cards(cards, "Gone"), None);
+        assert_eq!(parse_cards("", "Yeti"), None);
     }
 }

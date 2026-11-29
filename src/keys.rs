@@ -75,6 +75,17 @@ mod tests {
     }
 
     #[test]
+    fn name_lookup_survives_boundary_codes() {
+        // codes nobody uses: the fallback, never a panic or an empty label
+        assert_eq!(super::name(0), "code 0");
+        assert_eq!(super::name(u32::MAX), "code 4294967295");
+        // every uncapturable key (the combo box shows them) still has its own name
+        for (code, n) in super::uncapturable() {
+            assert_eq!(super::name(code), n);
+        }
+    }
+
+    #[test]
     fn table_is_consistent() {
         // every capturable key maps back to exactly its own code
         for (code, _, key) in KEYS {

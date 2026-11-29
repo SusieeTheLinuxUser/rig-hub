@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{Palette, bold};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use workers::{CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Workers};
+use workers::{CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Toast, Workers};
 
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -323,17 +323,17 @@ fn write_status(st: &State, rows: &[(String, String)]) -> bool {
     };
     // nowhere to write yet: false, so the next refresh tries again
     let Some(path) = status_path() else { return false };
-    write_atomic(&path, &serde_json::json!({ "panel": panel, "rows": rows }).to_string(), false)
+    write_atomic(&path, serde_json::json!({ "panel": panel, "rows": rows }).to_string(), false)
 }
 
 /// Write then rename, so readers (the widget, Plasma) never see half a file. `durable`
 /// syncs first, so a power cut can't leave the renamed file empty: for settings, not for the
 /// status file, which is rewritten constantly (under the State lock) and regenerated anyway.
-pub(crate) fn write_atomic(path: &Path, body: &str, durable: bool) -> bool {
+pub(crate) fn write_atomic(path: &Path, body: impl AsRef<[u8]>, durable: bool) -> bool {
     use std::io::Write;
     let tmp = tmp_path(path);
     let written = open_private(&tmp).and_then(|mut f| {
-        f.write_all(body.as_bytes())?;
+        f.write_all(body.as_ref())?;
         if durable { f.sync_all() } else { Ok(()) }
     });
     if written.is_ok() && std::fs::rename(&tmp, path).is_ok() {
@@ -502,6 +502,8 @@ struct App {
     repaint: workers::Context,
     page: Page,
     saved: Settings,
+    /// a settings save already failed and the user has been told; stay quiet until one works again
+    save_failed: bool,
     theme: String,
     logo: TextureHandle,
     tray: Option<Tray>,
@@ -545,6 +547,7 @@ impl App {
             page,
             theme: settings.theme.clone(),
             saved: settings,
+            save_failed: false,
             logo: load_logo(ctx),
             tray_rx,
             diagram: None,
@@ -777,8 +780,18 @@ impl eframe::App for App {
         let pending = (st.settings != self.saved).then(|| st.settings.clone());
         drop(st);
         if let Some(settings) = pending {
-            settings.save();
-            self.saved = settings;
+            if settings.save() {
+                self.saved = settings;
+                self.save_failed = false;
+            } else if !std::mem::replace(&mut self.save_failed, true) {
+                // first failure only: plain one-time notice, no spam while the disk stays broken;
+                // saved stays behind so the retry happens once the disk works again
+                self.st.lock().unwrap().toast = Some(Toast {
+                    text: "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?".into(),
+                    error: true,
+                    at: Instant::now(),
+                });
+            }
         }
     }
 }

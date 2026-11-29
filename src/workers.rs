@@ -52,32 +52,97 @@ impl Settings {
         }
     }
 
-    /// What load() does with a file it found: parse it, or fall back to defaults.
+    /// What load() does with a file it found: parse it field by field, or fall back to defaults.
     /// `load_from` instead of `load` so tests can point at a temp dir.
     fn load_from(path: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(path) else { return Default::default() };
-        match serde_json::from_str(&text) {
-            Ok(s) => s,
-            Err(_) => {
-                keep_bad_copy(path, &text);
-                Default::default()
-            }
+        clean_tmp(path);
+        // bytes, not read_to_string: a file with invalid UTF-8 is unparseable all the same
+        // and must be kept as .bad before the next save overwrites it
+        let Ok(bytes) = std::fs::read(path) else { return Default::default() };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if std::str::from_utf8(&bytes).is_err() {
+            // lossy decoding may still parse (a bad byte inside a string), but it changed the data
+            keep_bad_copy(path, &bytes);
         }
+        // anything that isn't a JSON object can't be recovered field by field
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            keep_bad_copy(path, &bytes);
+            return Default::default();
+        };
+        let serde_json::Value::Object(map) = v else {
+            keep_bad_copy(path, &bytes);
+            return Default::default();
+        };
+        // the normal case: every field is fine, so serde takes the whole struct
+        if let Ok(s) = serde_json::from_value::<Self>(serde_json::Value::Object(map.clone())) {
+            return s;
+        }
+        let mut s = Self::default();
+        let mut dropped = false;
+        // take one known field at a time: a wrong-typed (or null) one falls back to its
+        // default while every good field survives. Unknown fields stay ignored.
+        macro_rules! field {
+            ($name:ident) => {
+                match map.get(stringify!($name)).map(|v| serde_json::from_value::<_>(v.clone())) {
+                    Some(Ok(value)) => s.$name = value,
+                    Some(Err(_)) => dropped = true, // the default from Self::default() stands
+                    None => {}
+                }
+            };
+        }
+        field!(theme);
+        field!(close_to_tray);
+        field!(notify_dpi);
+        field!(notify_battery);
+        field!(lcd_image);
+        field!(lcd_angle);
+        field!(sidetone);
+        field!(idle_minutes);
+        if dropped {
+            // the file was readable, but something in it was lost: keep the original so
+            // what was dropped can be recovered by hand (first copy wins, like below)
+            keep_bad_copy(path, &bytes);
+        }
+        s
     }
 
-    pub fn save(&self) {
-        let Some(p) = settings_path() else { return };
+    /// True when the settings reached the disk. A full disk or a read-only config dir
+    /// would otherwise fail silently forever; the UI shows a one-time notice on false.
+    pub fn save(&self) -> bool {
+        let Some(p) = settings_path() else { return false };
+        // create_dir_all failing means the same thing as the write failing: false
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        self.save_at(&p);
+        self.save_at(&p)
     }
 
     /// save() on an explicit path, so tests can use a temp dir. Atomic: a crash mid-write
     /// would otherwise leave a file `load` can't parse, and every setting would silently
     /// reset to its default. rename() would replace a symlinked settings.json (dotfiles)
     /// instead of its target, so the write goes to the canonicalized target.
-    fn save_at(&self, path: &Path) {
+    fn save_at(&self, path: &Path) -> bool {
         let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let _ = crate::write_atomic(&p, &serde_json::to_string_pretty(self).unwrap(), true);
+        let Ok(body) = serde_json::to_string_pretty(self) else { return false };
+        crate::write_atomic(&p, &body, true)
+    }
+}
+
+/// A crash mid-write leaves `settings.tmp.<pid>` next to settings.json forever (that's
+/// write_atomic's per-process temp name, main.rs `tmp_path`). On load, sweep the ones whose
+/// pid isn't ours — ours may belong to a write happening right now. Only that exact name
+/// pattern is touched: same stem, `.tmp.`, a numeric pid, a regular file.
+fn clean_tmp(path: &Path) {
+    let Some(stem) = path.file_stem() else { return };
+    let prefix = format!("{}.tmp.", stem.to_string_lossy());
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir(path.parent().unwrap_or(Path::new("."))) else { return };
+    for e in entries.flatten() {
+        let Some(pid) = e.file_name().to_string_lossy().strip_prefix(&prefix).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        if pid != me {
+            // regular files only: never a directory or a symlink that happens to match
+            if e.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 }
 
@@ -87,7 +152,7 @@ impl Settings {
 /// be recovered by hand; a later bad file never replaces it, because the first copy is the
 /// user's own file and the later ones are ours. A symlinked settings.json (dotfiles) gets
 /// its copy next to the link, not into the dotfiles target.
-fn keep_bad_copy(path: &Path, text: &str) {
+fn keep_bad_copy(path: &Path, bytes: &[u8]) {
     let Some(name) = path.file_name() else { return };
     let mut name = name.to_os_string();
     name.push(".bad");
@@ -95,7 +160,7 @@ fn keep_bad_copy(path: &Path, text: &str) {
     if bad.exists() {
         return;
     }
-    let _ = crate::write_atomic(&bad, text, true);
+    let _ = crate::write_atomic(&bad, bytes, true);
 }
 
 // ------------------------------------------------------------------ state
@@ -1030,6 +1095,83 @@ mod tests {
         assert!(RESETS.load(Ordering::SeqCst) >= 1, "the panic must mark the device Missing first");
     }
 
+    #[test]
+    fn a_wrong_typed_field_only_resets_itself() {
+        // {"theme": 5, "sidetone": 40}: the whole struct used to fail and every setting
+        // reset to its default; only the wrong-typed field may fall back to its default
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-field-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, r#"{"theme": 5, "sidetone": 40}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Midnight", "the wrong-typed field falls back to its default");
+        assert!(s.sidetone == 40, "the good field must survive");
+        assert!(s.close_to_tray, "untouched fields keep their defaults");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(),
+            r#"{"theme": 5, "sidetone": 40}"#,
+            "what was dropped must be kept next to the file for recovery"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_field_wrong_means_defaults_and_a_bad_copy() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-fields-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x"}"#;
+        std::fs::write(&p, bad).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s == Settings::default(), "no good field is left, so all defaults");
+        // this file names every field; a new Settings field must also join load_from's field! list
+        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), 8);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), bad);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn null_field_falls_back_but_an_optional_null_is_a_value() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-null-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        // null for a plain field is not a value: default, and kept as .bad
+        std::fs::write(&p, r#"{"theme": null, "sidetone": 30}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Midnight");
+        assert!(s.sidetone == 30);
+        assert!(dir.join("settings.json.bad").exists(), "the dropped field is kept for recovery");
+        // null is a real value for an optional field: kept, nothing dropped
+        let dir2 = std::env::temp_dir().join(format!("rig-hub-test-null2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let p2 = dir2.join("settings.json");
+        std::fs::write(&p2, r#"{"lcd_image": null, "theme": "Nord"}"#).unwrap();
+        let s = Settings::load_from(&p2);
+        assert!(s.lcd_image.is_none());
+        assert!(s.theme == "Nord");
+        assert!(!dir2.join("settings.json.bad").exists(), "nothing was dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn a_saved_file_loads_back_unchanged() {
+        // round-trip through a real file on disk, not just through a string
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-round-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let s = Settings { theme: "Nord".into(), lcd_angle: -90.0, lcd_image: Some(dir.clone()), ..Default::default() };
+        s.save_at(&p);
+        assert!(Settings::load_from(&p) == s, "a valid file round-trips unchanged");
+        assert!(!dir.join("settings.json.bad").exists(), "nothing was dropped");
+        // unknown extra fields (a future version) are still ignored, not dropped
+        std::fs::write(&p, r#"{"theme":"Nord","nonsense":{"a":[1]}}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Nord");
+        assert!(!dir.join("settings.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn save_follows_a_symlinked_settings_json() {
@@ -1048,6 +1190,85 @@ mod tests {
             std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
             "the link itself is still a link"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_utf8_settings_are_kept_as_a_bad_copy() {
+        // settings.json with invalid UTF-8: read_to_string used to fail -> plain defaults,
+        // and the broken file was silently overwritten by the next save
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, [0xff, 0xfe]).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s == Settings::default(), "unparseable bytes fall back to defaults");
+        assert!(
+            dir.join("settings.json.bad").exists(),
+            "the unreadable original must be kept as settings.json.bad"
+        );
+        assert_eq!(std::fs::read(dir.join("settings.json.bad")).unwrap(), [0xff, 0xfe], "the .bad copy keeps the original bytes");
+        // a bad byte inside a JSON string decodes lossily into valid JSON: the original is still kept
+        let _ = std::fs::remove_file(dir.join("settings.json.bad"));
+        std::fs::write(&p, b"{\"theme\":\"\xff\",\"sidetone\":7}").unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.sidetone == 7);
+        assert_eq!(std::fs::read(dir.join("settings.json.bad")).unwrap(), b"{\"theme\":\"\xff\",\"sidetone\":7}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_tmp_files_from_older_processes_are_cleaned_on_load() {
+        // a crash mid-write leaves settings.tmp.<oldpid> next to settings.json forever
+        // (write_atomic's temp name carries the pid); load must sweep those, and only those
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-tmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, r#"{"theme":"Nord"}"#).unwrap();
+        std::fs::write(dir.join("settings.tmp.999999"), "stale").unwrap(); // another process
+        std::fs::write(dir.join(format!("settings.tmp.{}", std::process::id())), "ours").unwrap(); // a live write
+        std::fs::write(dir.join("settings.json.bak"), "keep").unwrap(); // not the pattern
+        std::fs::write(dir.join("settings.tmp.txt"), "keep").unwrap(); // suffix isn't a pid
+        std::fs::create_dir_all(dir.join("settings.tmp.888888")).unwrap(); // a directory, not a file
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Nord");
+        assert!(!dir.join("settings.tmp.999999").exists(), "a stale pid's temp file must be removed on load");
+        assert!(dir.join(format!("settings.tmp.{}", std::process::id())).exists(), "our own pid's temp file belongs to a live write");
+        assert!(dir.join("settings.json.bak").exists(), "only the exact settings.tmp.<pid> pattern is touched");
+        assert!(dir.join("settings.tmp.txt").exists(), "a non-pid suffix is not the pattern");
+        assert!(dir.join("settings.tmp.888888").exists(), "a directory with that name is left alone");
+        #[cfg(unix)]
+        {
+            // a symlink with that name is left alone too (its target least of all)
+            std::os::unix::fs::symlink(dir.join("settings.json.bak"), dir.join("settings.tmp.666666")).unwrap();
+            let _ = Settings::load_from(&p);
+            assert!(dir.join("settings.tmp.666666").symlink_metadata().is_ok(), "a matching symlink is not removed");
+            assert!(dir.join("settings.json.bak").exists());
+        }
+        // also swept when settings.json itself is unparseable (the same load path)
+        std::fs::write(&p, "banana").unwrap();
+        std::fs::write(dir.join("settings.tmp.777777"), "stale").unwrap();
+        let _ = Settings::load_from(&p);
+        assert!(!dir.join("settings.tmp.777777").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_reports_failure_and_later_success() {
+        // a full disk or a read-only config dir used to fail silently: save must say so,
+        // and report success again once the directory is writable
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-readonly-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let s = Settings { theme: "Nord".into(), ..Default::default() };
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(!s.save_at(&p), "a read-only dir must report a failed save");
+        assert!(!p.exists(), "a failed save must leave no half-written file");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(s.save_at(&p), "once writable, the save works again");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), serde_json::to_string_pretty(&s).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
