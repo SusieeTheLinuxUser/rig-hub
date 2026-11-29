@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{Palette, bold};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use workers::{CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Workers};
+use workers::{CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Toast, Workers};
 
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -502,6 +502,8 @@ struct App {
     repaint: workers::Context,
     page: Page,
     saved: Settings,
+    /// a settings save already failed and the user has been told; stay quiet until one works again
+    save_failed: bool,
     theme: String,
     logo: TextureHandle,
     tray: Option<Tray>,
@@ -545,6 +547,7 @@ impl App {
             page,
             theme: settings.theme.clone(),
             saved: settings,
+            save_failed: false,
             logo: load_logo(ctx),
             tray_rx,
             diagram: None,
@@ -777,8 +780,18 @@ impl eframe::App for App {
         let pending = (st.settings != self.saved).then(|| st.settings.clone());
         drop(st);
         if let Some(settings) = pending {
-            settings.save();
-            self.saved = settings;
+            if settings.save() {
+                self.saved = settings;
+                self.save_failed = false;
+            } else if !std::mem::replace(&mut self.save_failed, true) {
+                // first failure only: plain one-time notice, no spam while the disk stays broken;
+                // saved stays behind so the retry happens once the disk works again
+                self.st.lock().unwrap().toast = Some(Toast {
+                    text: "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?".into(),
+                    error: true,
+                    at: Instant::now(),
+                });
+            }
         }
     }
 }

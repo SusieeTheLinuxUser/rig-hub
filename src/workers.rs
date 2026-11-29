@@ -97,19 +97,23 @@ impl Settings {
         s
     }
 
-    pub fn save(&self) {
-        let Some(p) = settings_path() else { return };
+    /// True when the settings reached the disk. A full disk or a read-only config dir
+    /// would otherwise fail silently forever; the UI shows a one-time notice on false.
+    pub fn save(&self) -> bool {
+        let Some(p) = settings_path() else { return false };
+        // create_dir_all failing means the same thing as the write failing: false
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        self.save_at(&p);
+        self.save_at(&p)
     }
 
     /// save() on an explicit path, so tests can use a temp dir. Atomic: a crash mid-write
     /// would otherwise leave a file `load` can't parse, and every setting would silently
     /// reset to its default. rename() would replace a symlinked settings.json (dotfiles)
     /// instead of its target, so the write goes to the canonicalized target.
-    fn save_at(&self, path: &Path) {
+    fn save_at(&self, path: &Path) -> bool {
         let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let _ = crate::write_atomic(&p, &serde_json::to_string_pretty(self).unwrap(), true);
+        let Ok(body) = serde_json::to_string_pretty(self) else { return false };
+        crate::write_atomic(&p, &body, true)
     }
 }
 
@@ -1155,6 +1159,25 @@ mod tests {
             std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
             "the link itself is still a link"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_reports_failure_and_later_success() {
+        // a full disk or a read-only config dir used to fail silently: save must say so,
+        // and report success again once the directory is writable
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-readonly-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let s = Settings { theme: "Nord".into(), ..Default::default() };
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(!s.save_at(&p), "a read-only dir must report a failed save");
+        assert!(!p.exists(), "a failed save must leave no half-written file");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(s.save_at(&p), "once writable, the save works again");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), serde_json::to_string_pretty(&s).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
