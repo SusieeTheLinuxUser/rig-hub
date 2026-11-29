@@ -26,7 +26,12 @@ PlasmoidItem {
             if (source !== root.poll)
                 return
             try {
-                root.status = data.stdout ? JSON.parse(data.stdout) : null
+                const s = data.stdout ? JSON.parse(data.stdout) : null
+                // only Rig Hub's own shape gets through: no "undefined" in the panel, no throwing tooltip
+                root.status = s && Array.isArray(s.rows) ? {
+                    panel: typeof s.panel === "string" ? s.panel : "",
+                    rows: s.rows.filter(r => Array.isArray(r) && r.length >= 2)
+                } : null
             } catch (e) {
                 root.status = null
             }

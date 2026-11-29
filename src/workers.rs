@@ -69,6 +69,10 @@ impl Settings {
             keep_bad_copy(path, &text);
             return Default::default();
         };
+        // the normal case: every field is fine, so serde takes the whole struct
+        if let Ok(s) = serde_json::from_value::<Self>(serde_json::Value::Object(map.clone())) {
+            return s;
+        }
         let mut s = Self::default();
         let mut dropped = false;
         // take one known field at a time: a wrong-typed (or null) one falls back to its
@@ -1113,6 +1117,8 @@ mod tests {
         std::fs::write(&p, bad).unwrap();
         let s = Settings::load_from(&p);
         assert!(s == Settings::default(), "no good field is left, so all defaults");
+        // this file names every field; a new Settings field must also join load_from's field! list
+        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), 8);
         assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), bad);
         let _ = std::fs::remove_dir_all(&dir);
     }
