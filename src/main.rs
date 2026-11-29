@@ -321,12 +321,35 @@ fn write_status(st: &State, rows: &[(String, String)]) -> bool {
 /// status file, which is rewritten constantly (under the State lock) and regenerated anyway.
 pub(crate) fn write_atomic(path: &Path, body: &str, durable: bool) -> bool {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+    let tmp = tmp_path(path);
+    let written = open_private(&tmp).and_then(|mut f| {
         f.write_all(body.as_bytes())?;
         if durable { f.sync_all() } else { Ok(()) }
     });
-    written.is_ok() && std::fs::rename(&tmp, path).is_ok()
+    if written.is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp); // no temp litter next to the file on a failed write
+    false
+}
+
+/// Temp file name for `write_atomic`: next to the target, with our pid in it. The
+/// single-instance guard isn't guaranteed (AGENTS.md), so two instances writing the same
+/// file must not race on one shared name and publish interleaved bytes.
+fn tmp_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("tmp.{}", std::process::id()))
+}
+
+/// Owner-only file: settings and the widget's status file are nobody else's business.
+#[cfg(unix)]
+fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+}
+
+#[cfg(not(unix))]
+fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::create(path)
 }
 
 #[cfg(target_os = "linux")]
