@@ -52,17 +52,49 @@ impl Settings {
         }
     }
 
-    /// What load() does with a file it found: parse it, or fall back to defaults.
+    /// What load() does with a file it found: parse it field by field, or fall back to defaults.
     /// `load_from` instead of `load` so tests can point at a temp dir.
     fn load_from(path: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(path) else { return Default::default() };
-        match serde_json::from_str(&text) {
-            Ok(s) => s,
-            Err(_) => {
-                keep_bad_copy(path, &text);
-                Default::default()
-            }
+        // bytes, not read_to_string: a file with invalid UTF-8 is unparseable all the same
+        // and must be kept as .bad before the next save overwrites it
+        let Ok(bytes) = std::fs::read(path) else { return Default::default() };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        // anything that isn't a JSON object can't be recovered field by field
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            keep_bad_copy(path, &text);
+            return Default::default();
+        };
+        let serde_json::Value::Object(map) = v else {
+            keep_bad_copy(path, &text);
+            return Default::default();
+        };
+        let mut s = Self::default();
+        let mut dropped = false;
+        // take one known field at a time: a wrong-typed (or null) one falls back to its
+        // default while every good field survives. Unknown fields stay ignored.
+        macro_rules! field {
+            ($name:ident) => {
+                match map.get(stringify!($name)).map(|v| serde_json::from_value::<_>(v.clone())) {
+                    Some(Ok(value)) => s.$name = value,
+                    Some(Err(_)) => dropped = true, // the default from Self::default() stands
+                    None => {}
+                }
+            };
         }
+        field!(theme);
+        field!(close_to_tray);
+        field!(notify_dpi);
+        field!(notify_battery);
+        field!(lcd_image);
+        field!(lcd_angle);
+        field!(sidetone);
+        field!(idle_minutes);
+        if dropped {
+            // the file was readable, but something in it was lost: keep the original so
+            // what was dropped can be recovered by hand (first copy wins, like below)
+            keep_bad_copy(path, &text);
+        }
+        s
     }
 
     pub fn save(&self) {
@@ -1028,6 +1060,81 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(RESETS.load(Ordering::SeqCst) >= 1, "the panic must mark the device Missing first");
+    }
+
+    #[test]
+    fn a_wrong_typed_field_only_resets_itself() {
+        // {"theme": 5, "sidetone": 40}: the whole struct used to fail and every setting
+        // reset to its default; only the wrong-typed field may fall back to its default
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-field-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, r#"{"theme": 5, "sidetone": 40}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Midnight", "the wrong-typed field falls back to its default");
+        assert!(s.sidetone == 40, "the good field must survive");
+        assert!(s.close_to_tray, "untouched fields keep their defaults");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(),
+            r#"{"theme": 5, "sidetone": 40}"#,
+            "what was dropped must be kept next to the file for recovery"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_field_wrong_means_defaults_and_a_bad_copy() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-fields-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x"}"#;
+        std::fs::write(&p, bad).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s == Settings::default(), "no good field is left, so all defaults");
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), bad);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn null_field_falls_back_but_an_optional_null_is_a_value() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-null-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        // null for a plain field is not a value: default, and kept as .bad
+        std::fs::write(&p, r#"{"theme": null, "sidetone": 30}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Midnight");
+        assert!(s.sidetone == 30);
+        assert!(dir.join("settings.json.bad").exists(), "the dropped field is kept for recovery");
+        // null is a real value for an optional field: kept, nothing dropped
+        let dir2 = std::env::temp_dir().join(format!("rig-hub-test-null2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let p2 = dir2.join("settings.json");
+        std::fs::write(&p2, r#"{"lcd_image": null, "theme": "Nord"}"#).unwrap();
+        let s = Settings::load_from(&p2);
+        assert!(s.lcd_image.is_none());
+        assert!(s.theme == "Nord");
+        assert!(!dir2.join("settings.json.bad").exists(), "nothing was dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn a_saved_file_loads_back_unchanged() {
+        // round-trip through a real file on disk, not just through a string
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-round-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let s = Settings { theme: "Nord".into(), lcd_angle: -90.0, lcd_image: Some(dir.clone()), ..Default::default() };
+        s.save_at(&p);
+        assert!(Settings::load_from(&p) == s, "a valid file round-trips unchanged");
+        assert!(!dir.join("settings.json.bad").exists(), "nothing was dropped");
+        // unknown extra fields (a future version) are still ignored, not dropped
+        std::fs::write(&p, r#"{"theme":"Nord","nonsense":{"a":[1]}}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Nord");
+        assert!(!dir.join("settings.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
