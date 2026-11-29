@@ -1162,6 +1162,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn invalid_utf8_settings_are_kept_as_a_bad_copy() {
+        // settings.json with invalid UTF-8: read_to_string used to fail -> plain defaults,
+        // and the broken file was silently overwritten by the next save
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, [0xff, 0xfe]).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s == Settings::default(), "unparseable bytes fall back to defaults");
+        assert!(
+            dir.join("settings.json.bad").exists(),
+            "the unreadable original must be kept as settings.json.bad"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn save_reports_failure_and_later_success() {
