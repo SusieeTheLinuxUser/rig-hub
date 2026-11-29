@@ -295,7 +295,7 @@ pub fn status() -> Result<Status> {
         .or_else(|| crate::hwmon("x53"))
         .context("nzxt-kraken3 kernel driver not loaded")?;
     let read = |f: &str| -> f32 {
-        std::fs::read_to_string(dir.join(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0)
+        std::fs::read_to_string(dir.join(f)).ok().map(|s| hwmon_value(&s)).unwrap_or(0.0)
     };
     Ok(Status {
         liquid_c: read("temp1_input") / 1000.0,
@@ -304,6 +304,13 @@ pub fn status() -> Result<Status> {
         fan_rpm: read("fan2_input") as u32,
         fan_pct: read("pwm2") * 100.0 / 255.0,
     })
+}
+
+/// One hwmon reading. `f32::from_str` also accepts "nan"/"inf", and a NaN liquid
+/// temperature or pump duty would reach the tray, the widget and the UI as text;
+/// anything unreadable or non-finite counts as 0.0, like every other bad reading.
+fn hwmon_value(text: &str) -> f32 {
+    text.trim().parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -402,5 +409,20 @@ mod tests {
         assert!(prepared(img.clone(), 32, 360.0) == plain);
         assert!(prepared(img.clone(), 32, 390.0) == prepared(img.clone(), 32, 30.0));
         assert!(prepared(img.clone(), 32, -90.0) == prepared(img.clone(), 32, 270.0));
+    }
+
+    #[test]
+    fn hwmon_readings_reject_non_finite() {
+        // f32::from_str also accepts "nan"/"inf"; a NaN liquid temperature or pump duty
+        // would reach the tray, the widget and the UI as "NaN °C" / "NaN%"
+        assert_eq!(hwmon_value("  45000\n"), 45000.0);
+        assert_eq!(hwmon_value("-12000"), -12000.0, "a sub-zero coolant temp is a real reading");
+        // anything unreadable counts as 0, like every other bad reading
+        assert_eq!(hwmon_value(""), 0.0);
+        assert_eq!(hwmon_value("garbage"), 0.0);
+        assert_eq!(hwmon_value("nan"), 0.0, "NaN is not a reading");
+        assert_eq!(hwmon_value("inf"), 0.0, "an overflow is not a reading");
+        assert_eq!(hwmon_value("-inf"), 0.0);
+        assert_eq!(hwmon_value("1e999"), 0.0);
     }
 }
