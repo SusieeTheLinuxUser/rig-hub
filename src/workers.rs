@@ -55,6 +55,7 @@ impl Settings {
     /// What load() does with a file it found: parse it field by field, or fall back to defaults.
     /// `load_from` instead of `load` so tests can point at a temp dir.
     fn load_from(path: &Path) -> Self {
+        clean_tmp(path);
         // bytes, not read_to_string: a file with invalid UTF-8 is unparseable all the same
         // and must be kept as .bad before the next save overwrites it
         let Ok(bytes) = std::fs::read(path) else { return Default::default() };
@@ -114,6 +115,23 @@ impl Settings {
         let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let Ok(body) = serde_json::to_string_pretty(self) else { return false };
         crate::write_atomic(&p, &body, true)
+    }
+}
+
+/// A crash mid-write leaves `settings.tmp.<pid>` next to settings.json forever (that's
+/// write_atomic's per-process temp name, main.rs `tmp_path`). On load, sweep the ones whose
+/// pid isn't ours — ours may belong to a write happening right now. Only that exact name
+/// pattern is touched: same stem, `.tmp.`, a numeric pid, a regular file.
+fn clean_tmp(path: &Path) {
+    let Some(stem) = path.file_stem() else { return };
+    let prefix = format!("{}.tmp.", stem.to_string_lossy());
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir(path.parent().unwrap_or(Path::new("."))) else { return };
+    for e in entries.flatten() {
+        let Some(pid) = e.file_name().to_string_lossy().strip_prefix(&prefix).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        if pid != me {
+            let _ = std::fs::remove_file(e.path()); // a directory with that name fails harmlessly
+        }
     }
 }
 
@@ -1176,6 +1194,34 @@ mod tests {
             dir.join("settings.json.bad").exists(),
             "the unreadable original must be kept as settings.json.bad"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_tmp_files_from_older_processes_are_cleaned_on_load() {
+        // a crash mid-write leaves settings.tmp.<oldpid> next to settings.json forever
+        // (write_atomic's temp name carries the pid); load must sweep those, and only those
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-tmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, r#"{"theme":"Nord"}"#).unwrap();
+        std::fs::write(dir.join("settings.tmp.999999"), "stale").unwrap(); // another process
+        std::fs::write(dir.join(format!("settings.tmp.{}", std::process::id())), "ours").unwrap(); // a live write
+        std::fs::write(dir.join("settings.json.bak"), "keep").unwrap(); // not the pattern
+        std::fs::write(dir.join("settings.tmp.txt"), "keep").unwrap(); // suffix isn't a pid
+        std::fs::create_dir_all(dir.join("settings.tmp.888888")).unwrap(); // a directory, not a file
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Nord");
+        assert!(!dir.join("settings.tmp.999999").exists(), "a stale pid's temp file must be removed on load");
+        assert!(dir.join(format!("settings.tmp.{}", std::process::id())).exists(), "our own pid's temp file belongs to a live write");
+        assert!(dir.join("settings.json.bak").exists(), "only the exact settings.tmp.<pid> pattern is touched");
+        assert!(dir.join("settings.tmp.txt").exists(), "a non-pid suffix is not the pattern");
+        assert!(dir.join("settings.tmp.888888").exists(), "a directory with that name is left alone");
+        // also swept when settings.json itself is unparseable (the same load path)
+        std::fs::write(&p, "banana").unwrap();
+        std::fs::write(dir.join("settings.tmp.777777"), "stale").unwrap();
+        let _ = Settings::load_from(&p);
+        assert!(!dir.join("settings.tmp.777777").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
