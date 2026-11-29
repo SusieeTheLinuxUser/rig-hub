@@ -234,6 +234,11 @@ pub struct Workers {
     pub mic: Sender<MicCmd>,
 }
 
+// `busy` is one shared field; a crashed worker's reset clears only its own marker, so a
+// headset panic can't re-enable the LCD controls mid-upload.
+const LCD_BUSY: &str = "Uploading to the LCD…";
+const MOUSE_BUSY: &str = "Saving to the mouse…";
+
 /// One device worker thread. Only the worker ever moves its device out of `Loading`, so a
 /// panic in it would leave that page on "Looking for the device…" forever: the run is
 /// wrapped in `catch_unwind`, the device is marked Missing (like "not found") and the
@@ -266,7 +271,9 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         &ctx,
         |s| {
             s.cooler = Dev::Missing("The cooler worker crashed; restarting it.".into());
-            s.busy = None;
+            if s.busy == Some(LCD_BUSY) {
+                s.busy = None;
+            }
         },
         cooler,
     );
@@ -278,7 +285,9 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         |s| {
             s.mouse = Dev::Missing("The mouse worker crashed; restarting it.".into());
             s.dpi_stage = None; // the next mouse may not report one
-            s.busy = None;
+            if s.busy == Some(MOUSE_BUSY) {
+                s.busy = None;
+            }
         },
         mouse,
     );
@@ -288,7 +297,6 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         &ctx,
         |s| {
             s.headset = Dev::Missing("The headset worker crashed; restarting it.".into());
-            s.busy = None;
         },
         headset,
     );
@@ -298,7 +306,6 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         &ctx,
         |s| {
             s.mic = Dev::Missing("The microphone worker crashed; restarting it.".into());
-            s.busy = None;
         },
         mic,
     );
@@ -386,7 +393,7 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                 r.map(|()| "Showing liquid temperature")
             }
             CoolerCmd::Show(path, angle) => {
-                update(&st, &ctx, |s| s.busy = Some("Uploading to the LCD…"));
+                update(&st, &ctx, |s| s.busy = Some(LCD_BUSY));
                 let gif = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
                 let r = if gif { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
                 update(&st, &ctx, |s| s.busy = None);
@@ -502,7 +509,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     Some(m) => m.path.clone(),
                     None => continue,
                 };
-                update(&st, &ctx, |s| s.busy = Some("Saving to the mouse…"));
+                update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
                 let r = match &cmd {
                     MouseCmd::Action(button, action) => rb.set_action(button, action),
                     MouseCmd::Dpi(res, dpi) => rb.set_dpi(res, *dpi),

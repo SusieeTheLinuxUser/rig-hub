@@ -311,7 +311,7 @@ fn private_dir_in(runtime: Option<PathBuf>, cache: Option<PathBuf>) -> Option<Pa
 }
 
 /// For the KDE widget (`plasmoid/`), which polls this file while Rig Hub runs. The widget looks in
-/// the same place: `${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub}`.
+/// the same place: XDG_RUNTIME_DIR when it is a directory, else `${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub`.
 fn status_path() -> Option<PathBuf> {
     Some(private_dir()?.join("rig-hub-status.json"))
 }
