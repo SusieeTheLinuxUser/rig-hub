@@ -323,17 +323,17 @@ fn write_status(st: &State, rows: &[(String, String)]) -> bool {
     };
     // nowhere to write yet: false, so the next refresh tries again
     let Some(path) = status_path() else { return false };
-    write_atomic(&path, &serde_json::json!({ "panel": panel, "rows": rows }).to_string(), false)
+    write_atomic(&path, serde_json::json!({ "panel": panel, "rows": rows }).to_string(), false)
 }
 
 /// Write then rename, so readers (the widget, Plasma) never see half a file. `durable`
 /// syncs first, so a power cut can't leave the renamed file empty: for settings, not for the
 /// status file, which is rewritten constantly (under the State lock) and regenerated anyway.
-pub(crate) fn write_atomic(path: &Path, body: &str, durable: bool) -> bool {
+pub(crate) fn write_atomic(path: &Path, body: impl AsRef<[u8]>, durable: bool) -> bool {
     use std::io::Write;
     let tmp = tmp_path(path);
     let written = open_private(&tmp).and_then(|mut f| {
-        f.write_all(body.as_bytes())?;
+        f.write_all(body.as_ref())?;
         if durable { f.sync_all() } else { Ok(()) }
     });
     if written.is_ok() && std::fs::rename(&tmp, path).is_ok() {

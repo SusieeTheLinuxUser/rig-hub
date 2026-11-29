@@ -62,11 +62,11 @@ impl Settings {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         // anything that isn't a JSON object can't be recovered field by field
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-            keep_bad_copy(path, &text);
+            keep_bad_copy(path, &bytes);
             return Default::default();
         };
         let serde_json::Value::Object(map) = v else {
-            keep_bad_copy(path, &text);
+            keep_bad_copy(path, &bytes);
             return Default::default();
         };
         // the normal case: every field is fine, so serde takes the whole struct
@@ -97,7 +97,7 @@ impl Settings {
         if dropped {
             // the file was readable, but something in it was lost: keep the original so
             // what was dropped can be recovered by hand (first copy wins, like below)
-            keep_bad_copy(path, &text);
+            keep_bad_copy(path, &bytes);
         }
         s
     }
@@ -134,7 +134,10 @@ fn clean_tmp(path: &Path) {
     for e in entries.flatten() {
         let Some(pid) = e.file_name().to_string_lossy().strip_prefix(&prefix).and_then(|p| p.parse::<u32>().ok()) else { continue };
         if pid != me {
-            let _ = std::fs::remove_file(e.path()); // a directory with that name fails harmlessly
+            // regular files only: never a directory or a symlink that happens to match
+            if e.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
     }
 }
@@ -145,7 +148,7 @@ fn clean_tmp(path: &Path) {
 /// be recovered by hand; a later bad file never replaces it, because the first copy is the
 /// user's own file and the later ones are ours. A symlinked settings.json (dotfiles) gets
 /// its copy next to the link, not into the dotfiles target.
-fn keep_bad_copy(path: &Path, text: &str) {
+fn keep_bad_copy(path: &Path, bytes: &[u8]) {
     let Some(name) = path.file_name() else { return };
     let mut name = name.to_os_string();
     name.push(".bad");
@@ -153,7 +156,7 @@ fn keep_bad_copy(path: &Path, text: &str) {
     if bad.exists() {
         return;
     }
-    let _ = crate::write_atomic(&bad, text, true);
+    let _ = crate::write_atomic(&bad, bytes, true);
 }
 
 // ------------------------------------------------------------------ state
@@ -1200,6 +1203,7 @@ mod tests {
             dir.join("settings.json.bad").exists(),
             "the unreadable original must be kept as settings.json.bad"
         );
+        assert_eq!(std::fs::read(dir.join("settings.json.bad")).unwrap(), [0xff, 0xfe], "the .bad copy keeps the original bytes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

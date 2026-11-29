@@ -30,7 +30,7 @@ PlasmoidItem {
                 // only Rig Hub's own shape gets through: no "undefined" in the panel, no throwing tooltip
                 root.status = s && Array.isArray(s.rows) ? {
                     panel: typeof s.panel === "string" ? s.panel : "",
-                    rows: s.rows.filter(r => Array.isArray(r) && r.length >= 2)
+                    rows: s.rows.filter(r => Array.isArray(r) && typeof r[0] === "string" && typeof r[1] === "string")
                 } : null
             } catch (e) {
                 root.status = null
