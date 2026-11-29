@@ -286,11 +286,21 @@ fn status_rows(st: &State) -> Vec<(String, String)> {
 /// Somewhere only this user can write, never a shared /tmp where another user could plant files
 /// or symlinks. None if there's no such place: the status file and window raising are skipped.
 fn private_dir() -> Option<PathBuf> {
-    if let Some(dir) = dirs::runtime_dir() {
-        return Some(dir); // the system makes it owner-only
+    private_dir_in(dirs::runtime_dir(), dirs::cache_dir())
+}
+
+/// `private_dir` with the environment sources as parameters, so tests can point it at temp
+/// dirs. `runtime` is the value of XDG_RUNTIME_DIR as `dirs` reports it (None when unset or
+/// relative, Some otherwise — even when it doesn't name a directory).
+fn private_dir_in(runtime: Option<PathBuf>, cache: Option<PathBuf>) -> Option<PathBuf> {
+    // the system makes a real XDG_RUNTIME_DIR owner-only; one that isn't even a directory
+    // (a stale or wrong env value) can't be written, so fall back instead of failing every
+    // status write forever
+    if let Some(dir) = runtime.filter(|d| d.is_dir()) {
+        return Some(dir);
     }
     // ~/.cache can be group-writable under a loose umask, so use our own owner-only folder in it
-    let dir = dirs::cache_dir()?.join("rig-hub");
+    let dir = cache?.join("rig-hub");
     std::fs::create_dir_all(&dir).ok()?;
     #[cfg(unix)]
     {
@@ -301,7 +311,7 @@ fn private_dir() -> Option<PathBuf> {
 }
 
 /// For the KDE widget (`plasmoid/`), which polls this file while Rig Hub runs. The widget looks in
-/// the same place: `${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub}`.
+/// the same place: XDG_RUNTIME_DIR when it is a directory, else `${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub`.
 fn status_path() -> Option<PathBuf> {
     Some(private_dir()?.join("rig-hub-status.json"))
 }
@@ -321,12 +331,35 @@ fn write_status(st: &State, rows: &[(String, String)]) -> bool {
 /// status file, which is rewritten constantly (under the State lock) and regenerated anyway.
 pub(crate) fn write_atomic(path: &Path, body: &str, durable: bool) -> bool {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+    let tmp = tmp_path(path);
+    let written = open_private(&tmp).and_then(|mut f| {
         f.write_all(body.as_bytes())?;
         if durable { f.sync_all() } else { Ok(()) }
     });
-    written.is_ok() && std::fs::rename(&tmp, path).is_ok()
+    if written.is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp); // no temp litter next to the file on a failed write
+    false
+}
+
+/// Temp file name for `write_atomic`: next to the target, with our pid in it. The
+/// single-instance guard isn't guaranteed (AGENTS.md), so two instances writing the same
+/// file must not race on one shared name and publish interleaved bytes.
+fn tmp_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("tmp.{}", std::process::id()))
+}
+
+/// Owner-only file: settings and the widget's status file are nobody else's business.
+#[cfg(unix)]
+fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+}
+
+#[cfg(not(unix))]
+fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::create(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -1670,5 +1703,58 @@ mod status_tests {
         // without HID++, fall back to ratbagd's active stage
         st.dpi_stage = None;
         assert_eq!(current_dpi(&st), Some(800));
+    }
+}
+
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rig-hub-test-dir-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn private_dir_uses_a_real_runtime_dir_untouched() {
+        let run = scratch("run");
+        let cache = scratch("cache");
+        assert_eq!(private_dir_in(Some(run.clone()), Some(cache.clone())), Some(run.clone()));
+        // nothing was created in the cache dir
+        assert!(!cache.join("rig-hub").exists());
+        let _ = std::fs::remove_dir_all(&run);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn private_dir_falls_back_to_cache_without_a_runtime_dir() {
+        let cache = scratch("cache2");
+        let dir = private_dir_in(None, Some(cache.clone())).unwrap();
+        assert_eq!(dir, cache.join("rig-hub"));
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "the fallback folder must be owner-only");
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn private_dir_ignores_an_unusable_runtime_dir() {
+        // XDG_RUNTIME_DIR pointing nowhere or at a plain file can't be written: fall back,
+        // so the widget's status file works again instead of failing writes forever
+        let cache = scratch("cache3");
+        let gone = cache.join("no-such-run-dir");
+        assert_eq!(private_dir_in(Some(gone), Some(cache.clone())), Some(cache.join("rig-hub")));
+        let file = scratch("file").join("plain");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(private_dir_in(Some(file), Some(cache.clone())), Some(cache.join("rig-hub")));
+        assert_eq!(private_dir_in(None, Some(cache.clone())), Some(cache.join("rig-hub")));
+        // no cache dir either: nowhere private to write
+        assert_eq!(private_dir_in(None, None), None);
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }

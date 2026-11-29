@@ -4,7 +4,7 @@
 use crate::{audio, kraken};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,21 +46,56 @@ fn settings_path() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Self {
-        settings_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        match settings_path() {
+            Some(p) => Self::load_from(&p),
+            None => Default::default(),
+        }
+    }
+
+    /// What load() does with a file it found: parse it, or fall back to defaults.
+    /// `load_from` instead of `load` so tests can point at a temp dir.
+    fn load_from(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else { return Default::default() };
+        match serde_json::from_str(&text) {
+            Ok(s) => s,
+            Err(_) => {
+                keep_bad_copy(path, &text);
+                Default::default()
+            }
+        }
     }
 
     pub fn save(&self) {
         let Some(p) = settings_path() else { return };
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        // Atomic: a crash mid-write would otherwise leave a file `load` can't parse, and every
-        // setting would silently reset to its default.
-        // rename() would replace a symlinked settings.json (dotfiles) instead of its target.
-        let p = std::fs::canonicalize(&p).unwrap_or(p);
+        self.save_at(&p);
+    }
+
+    /// save() on an explicit path, so tests can use a temp dir. Atomic: a crash mid-write
+    /// would otherwise leave a file `load` can't parse, and every setting would silently
+    /// reset to its default. rename() would replace a symlinked settings.json (dotfiles)
+    /// instead of its target, so the write goes to the canonicalized target.
+    fn save_at(&self, path: &Path) {
+        let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let _ = crate::write_atomic(&p, &serde_json::to_string_pretty(self).unwrap(), true);
     }
+}
+
+/// An unparseable settings.json (half-written by a crash, hand-edit typo) falls back to
+/// defaults, and the next save would overwrite the file — the user's settings would be gone
+/// for good. Keep the first unreadable copy next to the file as settings.json.bad so it can
+/// be recovered by hand; a later bad file never replaces it, because the first copy is the
+/// user's own file and the later ones are ours. A symlinked settings.json (dotfiles) gets
+/// its copy next to the link, not into the dotfiles target.
+fn keep_bad_copy(path: &Path, text: &str) {
+    let Some(name) = path.file_name() else { return };
+    let mut name = name.to_os_string();
+    name.push(".bad");
+    let bad = path.with_file_name(name);
+    if bad.exists() {
+        return;
+    }
+    let _ = crate::write_atomic(&bad, text, true);
 }
 
 // ------------------------------------------------------------------ state
@@ -199,18 +234,81 @@ pub struct Workers {
     pub mic: Sender<MicCmd>,
 }
 
+// `busy` is one shared field; a crashed worker's reset clears only its own marker, so a
+// headset panic can't re-enable the LCD controls mid-upload.
+const LCD_BUSY: &str = "Uploading to the LCD…";
+const MOUSE_BUSY: &str = "Saving to the mouse…";
+
+/// One device worker thread. Only the worker ever moves its device out of `Loading`, so a
+/// panic in it would leave that page on "Looking for the device…" forever: the run is
+/// wrapped in `catch_unwind`, the device is marked Missing (like "not found") and the
+/// worker starts from scratch. `f` borrows the receiver (a `Receiver` can't be cloned), so
+/// it survives a panicking run and commands sent meanwhile queue up for the restart.
+/// A worker only returns on its own when its channel is gone (app shutting down).
+fn go<C: Send + 'static>(
+    name: &str,
+    st: &Shared,
+    ctx: &Context,
+    reset: fn(&mut State),
+    f: fn(Shared, Context, &Receiver<C>),
+) -> Sender<C> {
+    let (tx, rx) = channel();
+    let (st, ctx) = (st.clone(), ctx.clone());
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(st.clone(), ctx.clone(), &rx))).is_err() {
+            update(&st, &ctx, reset);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    })
+    .unwrap();
+    tx
+}
+
 pub fn spawn(st: Shared, ctx: Context) -> Workers {
-    fn go<C: Send + 'static>(name: &str, st: &Shared, ctx: &Context, f: fn(Shared, Context, Receiver<C>)) -> Sender<C> {
-        let (tx, rx) = channel();
-        let (st, ctx) = (st.clone(), ctx.clone());
-        std::thread::Builder::new().name(name.into()).spawn(move || f(st, ctx, rx)).unwrap();
-        tx
-    }
-    let cooler = go("cooler", &st, &ctx, cooler);
+    let cooler = go(
+        "cooler",
+        &st,
+        &ctx,
+        |s| {
+            s.cooler = Dev::Missing("The cooler worker crashed; restarting it.".into());
+            if s.busy == Some(LCD_BUSY) {
+                s.busy = None;
+            }
+        },
+        cooler,
+    );
     #[cfg(target_os = "linux")]
-    let mouse = go("mouse", &st, &ctx, mouse);
-    let headset = go("headset", &st, &ctx, headset);
-    let mic = go("mic", &st, &ctx, mic);
+    let mouse = go(
+        "mouse",
+        &st,
+        &ctx,
+        |s| {
+            s.mouse = Dev::Missing("The mouse worker crashed; restarting it.".into());
+            s.dpi_stage = None; // the next mouse may not report one
+            if s.busy == Some(MOUSE_BUSY) {
+                s.busy = None;
+            }
+        },
+        mouse,
+    );
+    let headset = go(
+        "headset",
+        &st,
+        &ctx,
+        |s| {
+            s.headset = Dev::Missing("The headset worker crashed; restarting it.".into());
+        },
+        headset,
+    );
+    let mic = go(
+        "mic",
+        &st,
+        &ctx,
+        |s| {
+            s.mic = Dev::Missing("The microphone worker crashed; restarting it.".into());
+        },
+        mic,
+    );
     // one shot at startup; silent on any failure (curl missing, offline, odd output)
     {
         let (st, ctx) = (st.clone(), ctx.clone());
@@ -246,7 +344,7 @@ fn check_update(st: Shared, ctx: Context) {
 
 // ----------------------------------------------------------------- cooler
 
-fn cooler(st: Shared, ctx: Context, rx: Receiver<CoolerCmd>) {
+fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
     let mut api = hidapi::HidApi::new().ok();
     let mut kraken: Option<kraken::Kraken> = None;
     loop {
@@ -295,7 +393,7 @@ fn cooler(st: Shared, ctx: Context, rx: Receiver<CoolerCmd>) {
                 r.map(|()| "Showing liquid temperature")
             }
             CoolerCmd::Show(path, angle) => {
-                update(&st, &ctx, |s| s.busy = Some("Uploading to the LCD…"));
+                update(&st, &ctx, |s| s.busy = Some(LCD_BUSY));
                 let gif = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
                 let r = if gif { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
                 update(&st, &ctx, |s| s.busy = None);
@@ -355,7 +453,7 @@ fn cant_open(e: &anyhow::Error) -> String {
 // ------------------------------------------------------------------ mouse
 
 #[cfg(target_os = "linux")]
-fn mouse(st: Shared, ctx: Context, rx: Receiver<MouseCmd>) {
+fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
     use crate::mouse::{HidppDpi, Ratbag};
 
     let missing = |msg: String| update(&st, &ctx, |s| {
@@ -411,7 +509,7 @@ fn mouse(st: Shared, ctx: Context, rx: Receiver<MouseCmd>) {
                     Some(m) => m.path.clone(),
                     None => continue,
                 };
-                update(&st, &ctx, |s| s.busy = Some("Saving to the mouse…"));
+                update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
                 let r = match &cmd {
                     MouseCmd::Action(button, action) => rb.set_action(button, action),
                     MouseCmd::Dpi(res, dpi) => rb.set_dpi(res, *dpi),
@@ -515,7 +613,7 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
 
 // ---------------------------------------------------------------- headset
 
-fn headset(st: Shared, ctx: Context, rx: Receiver<HeadsetCmd>) {
+fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
     loop {
         let dev = match audio::headset() {
@@ -570,7 +668,7 @@ fn set_or_revert(st: &Shared, ctx: &Context, flag: &str, v: u32, prev: u32, fiel
 
 // -------------------------------------------------------------------- mic
 
-fn mic(st: Shared, ctx: Context, rx: Receiver<MicCmd>) {
+fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
     loop {
         let dev = match audio::find_card("Yeti").or_else(|| audio::find_card("Blue Microphones")) {
             Some(card) => {
@@ -670,6 +768,51 @@ mod tests {
         assert!(!dir.join("f.tmp").exists());
         // no directory to write into: false, not a panic
         assert!(!crate::write_atomic(&dir.join("no/such/dir/f"), "x", false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_temp_name_is_per_process() {
+        // the single-instance guard isn't guaranteed (AGENTS.md): two instances writing the
+        // same file must not race on one shared temp name and publish interleaved bytes
+        let p = std::env::temp_dir().join("rig-hub-test-name.json");
+        let tmp = crate::tmp_path(&p);
+        assert!(
+            tmp.to_string_lossy().ends_with(&format!(".tmp.{}", std::process::id())),
+            "the temp name must carry our pid so a second instance can't collide with it"
+        );
+    }
+
+    #[test]
+    fn write_atomic_leaves_no_tmp_behind_when_rename_fails() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // the target is a directory, so the final rename can never succeed
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(!crate::write_atomic(&target, "x", false), "renaming onto a directory fails");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "target")
+            .collect();
+        assert!(leftovers.is_empty(), "failed write left temp litter: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.json");
+        assert!(crate::write_atomic(&p, "one", false));
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "settings and status files must be private to the user");
+        // also when overwriting an existing file
+        assert!(crate::write_atomic(&p, "two", true));
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -824,5 +967,87 @@ mod tests {
         assert!(st.settings.lcd_image.is_none());
         lcd_done(&mut st, &Ok(()), Some(new.clone()));
         assert!(st.settings.lcd_image == Some(new));
+    }
+
+    #[test]
+    fn unparseable_settings_are_kept_as_a_bad_copy() {
+        // settings.json that doesn't parse (half-written by a crash, hand-edit typo):
+        // load falls back to defaults and the next save would overwrite the file,
+        // so the unreadable original must be kept for recovery.
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, "banana").unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s == Settings::default(), "unparseable settings fall back to defaults");
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), "banana",
+            "the unreadable original must be kept as settings.json.bad before a save overwrites it");
+        // a later bad file doesn't clobber the first copy (that one is the user's own file)
+        std::fs::write(&p, "{").unwrap();
+        let _ = Settings::load_from(&p);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), "banana");
+        // a readable file in a fresh dir creates no copy
+        let dir2 = std::env::temp_dir().join(format!("rig-hub-test-bad2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let p2 = dir2.join("settings.json");
+        std::fs::write(&p2, r#"{"theme":"Nord"}"#).unwrap();
+        let s = Settings::load_from(&p2);
+        assert!(s.theme == "Nord", "readable settings are used as they are");
+        assert!(!dir2.join("settings.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn a_panicking_worker_marks_missing_and_comes_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static RESETS: AtomicUsize = AtomicUsize::new(0);
+        // panics on its first run, works on its second
+        fn flaky(st: Shared, ctx: Context, rx: &Receiver<()>) {
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("first run dies");
+            }
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            let _ = rx.recv(); // stay until the test drops the sender
+        }
+        fn reset(s: &mut State) {
+            RESETS.fetch_add(1, Ordering::SeqCst);
+            s.cooler = Dev::Missing("restarting".into());
+        }
+        let st: Shared = Arc::default();
+        let ctx = Context::default();
+        let tx = go("test-cooler", &st, &ctx, reset, flaky);
+        drop(tx); // let the worker end once it has recovered
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(st.lock().unwrap().cooler, Dev::Ok(_)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "a panicking worker must restart, not hang on Loading");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(RESETS.load(Ordering::SeqCst) >= 1, "the panic must mark the device Missing first");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_follows_a_symlinked_settings_json() {
+        // dotfiles: settings.json is a symlink into the dotfiles repo, and a save must
+        // replace the target, not the link
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.json");
+        std::fs::write(&target, "old").unwrap();
+        let link = dir.join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        Settings { theme: "Nord".into(), ..Default::default() }.save_at(&link);
+        let saved = std::fs::read_to_string(&target).unwrap();
+        assert!(saved.contains("\"theme\": \"Nord\""), "the symlink target got the settings");
+        assert!(
+            std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+            "the link itself is still a link"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -145,19 +145,7 @@ impl Kraken {
     }
 
     fn prepare(&self, img: RgbaImage, angle: f32) -> RgbaImage {
-        let img = DynamicImage::ImageRgba8(img)
-            .resize_to_fill(self.side, self.side, FilterType::CatmullRom)
-            .to_rgba8();
-        let angle = angle.rem_euclid(360.0);
-        if angle == 0.0 {
-            return img;
-        }
-        imageproc::geometric_transformations::rotate_about_center(
-            &img,
-            angle.to_radians(),
-            imageproc::geometric_transformations::Interpolation::Bilinear,
-            imageproc::geometric_transformations::Border::Constant(image::Rgba([0, 0, 0, 255])),
-        )
+        prepared(img, self.side, angle)
     }
 
     // ---- bucket memory management (liquidctl `_send_data` and friends) ----
@@ -234,6 +222,27 @@ impl Kraken {
     fn switch_bucket(&self, index: u8, mode: u8) -> Result<bool> {
         Ok(self.transact(&[0x38, 0x01, mode, index])?[14] == 1)
     }
+}
+
+/// Resize to the LCD and rotate clockwise by `angle` degrees. A non-finite angle (a corrupt
+/// settings.json can hold one: JSON has no NaN, but an overflow like 1e999 parses to
+/// infinity) counts as no rotation — `rem_euclid` would turn it into NaN and the upload
+/// into a black screen. `prepared` instead of the `prepare` method so tests can run it
+/// without hardware.
+fn prepared(img: RgbaImage, side: u32, angle: f32) -> RgbaImage {
+    let img = DynamicImage::ImageRgba8(img)
+        .resize_to_fill(side, side, FilterType::CatmullRom)
+        .to_rgba8();
+    let angle = if angle.is_finite() { angle.rem_euclid(360.0) } else { 0.0 };
+    if angle == 0.0 {
+        return img;
+    }
+    imageproc::geometric_transformations::rotate_about_center(
+        &img,
+        angle.to_radians(),
+        imageproc::geometric_transformations::Interpolation::Bilinear,
+        imageproc::geometric_transformations::Border::Constant(image::Rgba([0, 0, 0, 255])),
+    )
 }
 
 fn bulk_write(ep: &mut nusb::Endpoint<Bulk, Out>, data: Vec<u8>) -> Result<()> {
@@ -378,5 +387,20 @@ mod tests {
         c[15] = bucket(0, 100);
         c[5] = bucket(50, 100);
         assert_eq!(memory_offset(&c, 15, 200), Some(150u16.to_le_bytes()));
+    }
+
+    #[test]
+    fn a_broken_angle_reaches_the_lcd_as_a_normal_rotation() {
+        // a corrupt settings.json can hold a non-finite lcd_angle (JSON has no NaN, but an
+        // overflow like 1e999 parses to infinity): it must count as no rotation instead of
+        // feeding NaN into the rotation and uploading a black screen
+        let img = RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255]));
+        let plain = prepared(img.clone(), 32, 0.0);
+        assert!(prepared(img.clone(), 32, f32::NAN) == plain, "NaN counts as no rotation");
+        assert!(prepared(img.clone(), 32, f32::INFINITY) == plain, "infinity counts as no rotation");
+        // whole turns and overshoot wrap into range, like the UI slider's ±180°
+        assert!(prepared(img.clone(), 32, 360.0) == plain);
+        assert!(prepared(img.clone(), 32, 390.0) == prepared(img.clone(), 32, 30.0));
+        assert!(prepared(img.clone(), 32, -90.0) == prepared(img.clone(), 32, 270.0));
     }
 }
