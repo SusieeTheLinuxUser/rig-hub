@@ -286,11 +286,21 @@ fn status_rows(st: &State) -> Vec<(String, String)> {
 /// Somewhere only this user can write, never a shared /tmp where another user could plant files
 /// or symlinks. None if there's no such place: the status file and window raising are skipped.
 fn private_dir() -> Option<PathBuf> {
-    if let Some(dir) = dirs::runtime_dir() {
-        return Some(dir); // the system makes it owner-only
+    private_dir_in(dirs::runtime_dir(), dirs::cache_dir())
+}
+
+/// `private_dir` with the environment sources as parameters, so tests can point it at temp
+/// dirs. `runtime` is the value of XDG_RUNTIME_DIR as `dirs` reports it (None when unset or
+/// relative, Some otherwise — even when it doesn't name a directory).
+fn private_dir_in(runtime: Option<PathBuf>, cache: Option<PathBuf>) -> Option<PathBuf> {
+    // the system makes a real XDG_RUNTIME_DIR owner-only; one that isn't even a directory
+    // (a stale or wrong env value) can't be written, so fall back instead of failing every
+    // status write forever
+    if let Some(dir) = runtime.filter(|d| d.is_dir()) {
+        return Some(dir);
     }
     // ~/.cache can be group-writable under a loose umask, so use our own owner-only folder in it
-    let dir = dirs::cache_dir()?.join("rig-hub");
+    let dir = cache?.join("rig-hub");
     std::fs::create_dir_all(&dir).ok()?;
     #[cfg(unix)]
     {
