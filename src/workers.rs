@@ -229,18 +229,74 @@ pub struct Workers {
     pub mic: Sender<MicCmd>,
 }
 
+/// One device worker thread. Only the worker ever moves its device out of `Loading`, so a
+/// panic in it would leave that page on "Looking for the device…" forever: the run is
+/// wrapped in `catch_unwind`, the device is marked Missing (like "not found") and the
+/// worker starts from scratch. `f` borrows the receiver (a `Receiver` can't be cloned), so
+/// it survives a panicking run and commands sent meanwhile queue up for the restart.
+/// A worker only returns on its own when its channel is gone (app shutting down).
+fn go<C: Send + 'static>(
+    name: &str,
+    st: &Shared,
+    ctx: &Context,
+    reset: fn(&mut State),
+    f: fn(Shared, Context, &Receiver<C>),
+) -> Sender<C> {
+    let (tx, rx) = channel();
+    let (st, ctx) = (st.clone(), ctx.clone());
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(st.clone(), ctx.clone(), &rx))).is_err() {
+            update(&st, &ctx, reset);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    })
+    .unwrap();
+    tx
+}
+
 pub fn spawn(st: Shared, ctx: Context) -> Workers {
-    fn go<C: Send + 'static>(name: &str, st: &Shared, ctx: &Context, f: fn(Shared, Context, Receiver<C>)) -> Sender<C> {
-        let (tx, rx) = channel();
-        let (st, ctx) = (st.clone(), ctx.clone());
-        std::thread::Builder::new().name(name.into()).spawn(move || f(st, ctx, rx)).unwrap();
-        tx
-    }
-    let cooler = go("cooler", &st, &ctx, cooler);
+    let cooler = go(
+        "cooler",
+        &st,
+        &ctx,
+        |s| {
+            s.cooler = Dev::Missing("The cooler worker crashed; restarting it.".into());
+            s.busy = None;
+        },
+        cooler,
+    );
     #[cfg(target_os = "linux")]
-    let mouse = go("mouse", &st, &ctx, mouse);
-    let headset = go("headset", &st, &ctx, headset);
-    let mic = go("mic", &st, &ctx, mic);
+    let mouse = go(
+        "mouse",
+        &st,
+        &ctx,
+        |s| {
+            s.mouse = Dev::Missing("The mouse worker crashed; restarting it.".into());
+            s.dpi_stage = None; // the next mouse may not report one
+            s.busy = None;
+        },
+        mouse,
+    );
+    let headset = go(
+        "headset",
+        &st,
+        &ctx,
+        |s| {
+            s.headset = Dev::Missing("The headset worker crashed; restarting it.".into());
+            s.busy = None;
+        },
+        headset,
+    );
+    let mic = go(
+        "mic",
+        &st,
+        &ctx,
+        |s| {
+            s.mic = Dev::Missing("The microphone worker crashed; restarting it.".into());
+            s.busy = None;
+        },
+        mic,
+    );
     // one shot at startup; silent on any failure (curl missing, offline, odd output)
     {
         let (st, ctx) = (st.clone(), ctx.clone());
@@ -276,7 +332,7 @@ fn check_update(st: Shared, ctx: Context) {
 
 // ----------------------------------------------------------------- cooler
 
-fn cooler(st: Shared, ctx: Context, rx: Receiver<CoolerCmd>) {
+fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
     let mut api = hidapi::HidApi::new().ok();
     let mut kraken: Option<kraken::Kraken> = None;
     loop {
@@ -385,7 +441,7 @@ fn cant_open(e: &anyhow::Error) -> String {
 // ------------------------------------------------------------------ mouse
 
 #[cfg(target_os = "linux")]
-fn mouse(st: Shared, ctx: Context, rx: Receiver<MouseCmd>) {
+fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
     use crate::mouse::{HidppDpi, Ratbag};
 
     let missing = |msg: String| update(&st, &ctx, |s| {
@@ -545,7 +601,7 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
 
 // ---------------------------------------------------------------- headset
 
-fn headset(st: Shared, ctx: Context, rx: Receiver<HeadsetCmd>) {
+fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
     loop {
         let dev = match audio::headset() {
@@ -600,7 +656,7 @@ fn set_or_revert(st: &Shared, ctx: &Context, flag: &str, v: u32, prev: u32, fiel
 
 // -------------------------------------------------------------------- mic
 
-fn mic(st: Shared, ctx: Context, rx: Receiver<MicCmd>) {
+fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
     loop {
         let dev = match audio::find_card("Yeti").or_else(|| audio::find_card("Blue Microphones")) {
             Some(card) => {
@@ -700,6 +756,51 @@ mod tests {
         assert!(!dir.join("f.tmp").exists());
         // no directory to write into: false, not a panic
         assert!(!crate::write_atomic(&dir.join("no/such/dir/f"), "x", false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_temp_name_is_per_process() {
+        // the single-instance guard isn't guaranteed (AGENTS.md): two instances writing the
+        // same file must not race on one shared temp name and publish interleaved bytes
+        let p = std::env::temp_dir().join("rig-hub-test-name.json");
+        let tmp = crate::tmp_path(&p);
+        assert!(
+            tmp.to_string_lossy().ends_with(&format!(".tmp.{}", std::process::id())),
+            "the temp name must carry our pid so a second instance can't collide with it"
+        );
+    }
+
+    #[test]
+    fn write_atomic_leaves_no_tmp_behind_when_rename_fails() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // the target is a directory, so the final rename can never succeed
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(!crate::write_atomic(&target, "x", false), "renaming onto a directory fails");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "target")
+            .collect();
+        assert!(leftovers.is_empty(), "failed write left temp litter: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.json");
+        assert!(crate::write_atomic(&p, "one", false));
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "settings and status files must be private to the user");
+        // also when overwriting an existing file
+        assert!(crate::write_atomic(&p, "two", true));
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -854,5 +955,34 @@ mod tests {
         assert!(st.settings.lcd_image.is_none());
         lcd_done(&mut st, &Ok(()), Some(new.clone()));
         assert!(st.settings.lcd_image == Some(new));
+    }
+
+    #[test]
+    fn unparseable_settings_are_kept_as_a_bad_copy() {
+        // settings.json that doesn't parse (half-written by a crash, hand-edit typo):
+        // load falls back to defaults and the next save would overwrite the file,
+        // so the unreadable original must be kept for recovery.
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, "banana").unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s == Settings::default(), "unparseable settings fall back to defaults");
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), "banana",
+            "the unreadable original must be kept as settings.json.bad before a save overwrites it");
+        // a later bad file doesn't clobber the first copy (that one is the user's own file)
+        std::fs::write(&p, "{").unwrap();
+        let _ = Settings::load_from(&p);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), "banana");
+        // a readable file in a fresh dir creates no copy
+        let dir2 = std::env::temp_dir().join(format!("rig-hub-test-bad2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let p2 = dir2.join("settings.json");
+        std::fs::write(&p2, r#"{"theme":"Nord"}"#).unwrap();
+        let s = Settings::load_from(&p2);
+        assert!(s.theme == "Nord", "readable settings are used as they are");
+        assert!(!dir2.join("settings.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }
