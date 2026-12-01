@@ -2,11 +2,9 @@
 # Small overrides on top of the organization settings in the CodeRabbit UI.
 inheritance: true
 reviews:
-  # A free-tier rate limit shouldn't mark the PR as failed.
-  fail_commit_status: false
   disable_cache: false
   slop_detection:
-    # PRs here are written with AI agents on purpose.
+    # PRs here are written with AI agents on purpose; outside PRs are still checked.
     include_all_authors: false
   auto_review:
     # Save the free review quota for PRs that are ready.
