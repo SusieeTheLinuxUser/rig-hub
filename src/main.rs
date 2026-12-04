@@ -507,8 +507,9 @@ struct App {
     selected: Option<usize>,
     capture: bool,
     preview: Option<(PathBuf, f32, Option<TextureHandle>)>,
-    /// decoded + downscaled once per file; only the rotation re-runs when the angle changes
-    preview_base: Option<(PathBuf, Option<image::RgbaImage>)>,
+    /// decoded + downscaled once per file version (path + mtime); only the rotation re-runs
+    /// when the angle changes
+    preview_base: Option<(PathBuf, Option<std::time::SystemTime>, Option<image::RgbaImage>)>,
     draft_angle: Option<f32>,
     pick: bool,
     screenshot: Option<(PathBuf, Instant)>,
@@ -1029,11 +1030,14 @@ impl App {
             }
             Some(path) => {
                 let angle = self.draft_angle.unwrap_or(settings.lcd_angle);
-                if self.preview_base.as_ref().is_none_or(|(pp, _)| pp != path) {
-                    self.preview_base = Some((path.clone(), preview_base(path)));
+                // a file replaced or repaired at the same path counts as a new file
+                let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                if self.preview_base.as_ref().is_none_or(|(pp, t, _)| pp != path || *t != mtime) {
+                    self.preview_base = Some((path.clone(), mtime, preview_base(path)));
+                    self.preview = None;
                 }
                 if self.preview.as_ref().is_none_or(|(pp, a, _)| pp != path || *a != angle) {
-                    let tex = self.preview_base.as_ref().unwrap().1.as_ref().map(|img| {
+                    let tex = self.preview_base.as_ref().unwrap().2.as_ref().map(|img| {
                         ui.ctx().load_texture("lcd", rotated(img, angle), egui::TextureOptions::LINEAR)
                     });
                     self.preview = Some((path.clone(), angle, tex));
