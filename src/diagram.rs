@@ -155,6 +155,13 @@ mod tests {
     const INI: &str = "[svg:g502-hero]\nDeviceMatch=usb:046d:c08b;usb:046d:c33b\nSvg=g502-hero.svg\n\n[svg:g305]\nDeviceMatch=usb:046d:c07f\nSvg=g305.svg\n";
 
     #[test]
+    fn new_accepts_only_parseable_svg() {
+        assert!(Diagram::new(br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#).is_some());
+        assert!(Diagram::new(b"not svg").is_none());
+        assert!(Diagram::new(b"").is_none());
+    }
+
+    #[test]
     fn lookup_matches_the_model_prefix() {
         assert_eq!(lookup_svg(INI, "usb:046d:c08b:0").as_deref(), Some("g502-hero.svg"));
         assert_eq!(lookup_svg(INI, "usb:046d:c33b").as_deref(), Some("g502-hero.svg"));
