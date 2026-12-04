@@ -37,12 +37,12 @@ Scope: keyboards and RGB are out (OpenRGB does that).
 
 ```sh
 # Debian/Ubuntu deps: sudo apt install libudev-dev pkg-config
-cargo build
-cargo test
-cargo clippy --all-targets -- -D warnings
+nice -n 19 env CARGO_BUILD_JOBS=4 cargo build
+nice -n 19 env CARGO_BUILD_JOBS=4 cargo test
+nice -n 19 env CARGO_BUILD_JOBS=4 cargo clippy --all-targets -- -D warnings
 ```
 
-Tests are small unit tests (parsers, version compare, single-instance lock, key table, Kraken bucket math). Run all three before a PR. CI fails on any clippy warning.
+Tests are unit tests for command output parsing, version handling, single-instance behavior, key codes, Kraken math, settings persistence and recovery, and device-setting rollback. Run all three commands before a PR. CI fails on any clippy warning.
 
 ## CI and releases
 
@@ -70,6 +70,7 @@ At startup a worker thread runs `curl -sSI --max-time 10 <repo>/releases/latest`
 - **Kraken LCD buckets:** reuse a slot only when the upload fits; a bad overlap check once wiped other stored screens. GIFs are decoded one frame at a time.
 - **Private files** (widget status file `rig-hub-status.json`, KWin raise script) go only in `$XDG_RUNTIME_DIR` or an owner-only `~/.cache/rig-hub`, never shared `/tmp`. The widget reads the same path.
 - **Wayland close-to-tray:** winit can't hide a window, so on Linux closing destroys the window while `App`, workers and tray live on; `main()` reruns `eframe::run_native` to reopen. Raising the window goes through a KWin script over D-Bus.
+- **Tray menu event handler:** with `tray-icon` 0.27 (muda 0.22), `MenuEvent::set_event_handler` needs an `Arc` closure; `TrayIconEvent::set_event_handler` still accepts a plain closure.
 - **Single instance (Unix only):** a Unix socket `rig-hub.sock` in the runtime dir (or the system temp dir when there's none, e.g. macOS); a second launch pokes the first to show itself and exits. Not guaranteed: Windows has no guard, `--screenshot` runs skip it, and a failed bind still starts the app. So don't assume exclusive access to settings or devices.
 - **CLI flags:** `--page cooler|mouse|headset|mic|settings`, `--screenshot <file>` (saves the window to an image after ~4 s and exits; no tray, no lock), `--version`. `--page` only applies to a fresh start: a second launch just shows the running window on its current page.
 - **Windows:** the app has no console, so every child process (`headsetcontrol`, `curl`, …) needs `CREATE_NO_WINDOW` or a black window flashes.
