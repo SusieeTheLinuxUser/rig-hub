@@ -301,12 +301,18 @@ pub struct HidppDpi {
 
 const SWID: u8 = 0x0A;
 
+/// vid/pid out of ratbagd's model string, e.g. "usb:046d:c08b:0" -> (0x046D, 0xC08B).
+fn usb_ids(model: &str) -> Result<(u16, u16)> {
+    let mut parts = model.split(':').skip(1);
+    let vid = u16::from_str_radix(parts.next().unwrap_or(""), 16)?;
+    let pid = u16::from_str_radix(parts.next().unwrap_or(""), 16)?;
+    Ok((vid, pid))
+}
+
 impl HidppDpi {
     /// `model` is ratbagd's model string, e.g. "usb:046d:c08b:0".
     pub fn open(api: &HidApi, model: &str) -> Result<Self> {
-        let mut parts = model.split(':').skip(1);
-        let vid = u16::from_str_radix(parts.next().unwrap_or(""), 16)?;
-        let pid = u16::from_str_radix(parts.next().unwrap_or(""), 16)?;
+        let (vid, pid) = usb_ids(model)?;
         if vid != 0x046D {
             bail!("not a Logitech mouse");
         }
@@ -398,6 +404,16 @@ mod tests {
         assert_eq!(prof.dpi_at(Some(9)).map(|r| r.dpi), None);
         // no stage: the active resolution
         assert_eq!(prof.dpi_at(None).map(|r| r.dpi), Some(800));
+    }
+
+    #[test]
+    fn usb_ids_parses_vid_and_pid_out_of_the_model_string() {
+        assert_eq!(usb_ids("usb:046d:c08b:0").unwrap(), (0x046D, 0xC08B));
+        assert_eq!(usb_ids("usb:046d:c07f:1").unwrap(), (0x046D, 0xC07F));
+        assert!(usb_ids("usb").is_err()); // no vid
+        assert!(usb_ids("").is_err()); // empty
+        assert!(usb_ids("usb:zz:c08b:0").is_err()); // not hex
+        assert!(usb_ids("usb:046d").is_err()); // no pid
     }
 
     #[test]

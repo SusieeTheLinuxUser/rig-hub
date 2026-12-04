@@ -482,7 +482,7 @@ fn pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
 
 // --------------------------------------------------------------------- app
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Page {
     Cooler,
     Mouse,
@@ -1455,8 +1455,15 @@ impl App {
 
 // -------------------------------------------------------------------- main
 
-fn main() -> eframe::Result {
-    let mut args = std::env::args().skip(1);
+/// What the command line asks for: run (with an optional start page and screenshot file),
+/// print the version, or print the usage line.
+enum Cli {
+    Run(Page, Option<PathBuf>),
+    Version,
+    Usage,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Cli {
     let (mut page, mut screenshot) = (Page::Cooler, None);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1470,16 +1477,25 @@ fn main() -> eframe::Result {
                 }
             }
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
-            "--version" => {
-                println!("rig-hub {VERSION}");
-                return Ok(());
-            }
-            _ => {
-                println!("usage: rig-hub [--page cooler|mouse|headset|mic|settings]");
-                return Ok(());
-            }
+            "--version" => return Cli::Version,
+            _ => return Cli::Usage,
         }
     }
+    Cli::Run(page, screenshot)
+}
+
+fn main() -> eframe::Result {
+    let (page, screenshot) = match parse_args(std::env::args().skip(1)) {
+        Cli::Run(page, screenshot) => (page, screenshot),
+        Cli::Version => {
+            println!("rig-hub {VERSION}");
+            return Ok(());
+        }
+        Cli::Usage => {
+            println!("usage: rig-hub [--page cooler|mouse|headset|mic|settings]");
+            return Ok(());
+        }
+    };
 
     #[cfg(unix)]
     let instance = match screenshot {
@@ -1608,6 +1624,41 @@ mod update_tests {
     }
 }
 
+#[cfg(test)]
+mod arg_tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> (Page, Option<PathBuf>) {
+        match parse_args(args.iter().map(|s| s.to_string())) {
+            Cli::Run(p, s) => (p, s),
+            Cli::Version => panic!("--version is not a Run"),
+            Cli::Usage => panic!("usage is not a Run"),
+        }
+    }
+
+    #[test]
+    fn cli_parsing() {
+        // no args: the cooler page, no screenshot
+        assert_eq!(run(&[]), (Page::Cooler, None));
+        assert_eq!(run(&["--page", "mouse"]).0, Page::Mouse);
+        assert_eq!(run(&["--page", "headset"]).0, Page::Headset);
+        assert_eq!(run(&["--page", "settings"]).0, Page::Settings);
+        // an unknown page or a missing value falls back to the cooler page
+        assert_eq!(run(&["--page", "banana"]).0, Page::Cooler);
+        assert_eq!(run(&["--page"]).0, Page::Cooler);
+        // screenshot and page combine in any order
+        assert_eq!(run(&["--screenshot", "a.png", "--page", "mic"]), (Page::Mic, Some(PathBuf::from("a.png"))));
+        assert_eq!(run(&["--page", "mic", "--screenshot", "a.png"]), (Page::Mic, Some(PathBuf::from("a.png"))));
+        // a screenshot without a value is just None
+        assert_eq!(run(&["--screenshot"]), (Page::Cooler, None));
+        // --version and unknown flags short-circuit the rest
+        assert!(matches!(parse_args(["--version".to_string()].into_iter()), Cli::Version));
+        assert!(matches!(parse_args(["--bogus".to_string()].into_iter()), Cli::Usage));
+        // "--page" eats the next token even when it looks like a flag
+        assert_eq!(run(&["--page", "--version"]), (Page::Cooler, None));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     #[test]
@@ -1723,6 +1774,57 @@ mod status_tests {
         // without HID++, fall back to ratbagd's active stage
         st.dpi_stage = None;
         assert_eq!(current_dpi(&st), Some(800));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn button_names_are_common_then_model_specific_then_numbered() {
+        let common = ["Left click", "Right click", "Wheel click", "Back (thumb)", "Forward (thumb)"];
+        for (i, name) in common.iter().enumerate() {
+            // the first five buttons are the same for every model
+            assert_eq!(button_name("usb:046d:c08b:0", i as u32), *name);
+            assert_eq!(button_name("usb:046d:c07f:0", i as u32), *name);
+        }
+        // the G502 gets its own names for buttons 6-11
+        let g502 = "usb:046d:c08b:0";
+        assert_eq!(button_name(g502, 5), "Sniper (thumb)");
+        assert_eq!(button_name(g502, 10), "Wheel tilt left");
+        // past the model-specific table it falls back to a plain number
+        assert_eq!(button_name(g502, 11), "Extra button 7");
+        // another model has no specific names at all
+        assert_eq!(button_name("usb:046d:c07f:0", 6), "Extra button 2");
+    }
+
+    #[test]
+    fn bug_report_url_fully_encodes_the_body() {
+        let st = State {
+            headset: Dev::Ok(audio::Headset {
+                name: "A & B #1".into(),
+                battery: audio::Battery::Level(42),
+                sidetone: true,
+                inactive_time: false,
+            }),
+            cooler: Dev::Missing("x y".into()),
+            ..Default::default()
+        };
+        let url = bug_report_url(&st);
+        assert!(url.starts_with(&format!("{REPO}/issues/new?labels=bug&title=")));
+        let body = url.split_once("body=").unwrap().1;
+        // everything after body= is percent-encoded: no raw '&', '#' or space
+        assert!(!body.contains(['&', '#', ' ']), "raw special char in {body}");
+        let decoded = urlencoding::decode(body).unwrap();
+        assert!(decoded.contains("Headset: A & B #1"), "{decoded}");
+        assert!(decoded.contains("Cooler: unavailable (x y)"), "{decoded}");
+        assert!(decoded.contains("Mic: loading"), "{decoded}");
+        assert!(decoded.contains(VERSION), "{decoded}");
+    }
+
+    #[test]
+    fn icon_rgba_is_size_by_size_rgba_with_some_visible_pixels() {
+        assert_eq!(icon_rgba(16).len(), 16 * 16 * 4);
+        let big = icon_rgba(64);
+        assert_eq!(big.len(), 64 * 64 * 4);
+        assert!(big.chunks(4).any(|px| px[3] != 0));
     }
 }
 
