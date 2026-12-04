@@ -5,7 +5,7 @@ use std::process::Command;
 
 /// Rig Hub has no console on Windows, so a console child would flash a black window
 /// (headsetcontrol is polled every 30 s).
-fn command(cmd: &str) -> Command {
+pub(crate) fn command(cmd: &str) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(cmd);
     #[cfg(windows)]

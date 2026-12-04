@@ -122,6 +122,16 @@ impl Mouse {
     }
 }
 
+impl Profile {
+    /// The resolution a live DPI stage points at, or the active one without a stage.
+    pub fn dpi_at(&self, stage: Option<u8>) -> Option<&Resolution> {
+        match stage {
+            Some(i) => self.resolutions.iter().find(|r| r.index == i as u32),
+            None => self.resolutions.iter().find(|r| r.active),
+        }
+    }
+}
+
 async fn proxy<'a>(c: &Connection, path: &'a OwnedObjectPath, iface: &'a str) -> Result<Proxy<'a>> {
     Ok(zbus::proxy::Builder::new(c)
         .destination(BUS)
@@ -361,6 +371,34 @@ fn reply(r: &[u8], feature: u8) -> Option<std::result::Result<(), u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dpi_at_picks_the_stage_or_the_active_resolution() {
+        let path = OwnedObjectPath::try_from("/a").unwrap();
+        let res = |index: u32, dpi: u32, active: bool| Resolution {
+            path: path.clone(),
+            index,
+            dpi,
+            pair: false,
+            allowed: vec![],
+            active,
+            default: false,
+        };
+        let prof = Profile {
+            path: path.clone(),
+            index: 0,
+            active: true,
+            resolutions: vec![res(0, 400, false), res(1, 800, true)],
+            buttons: vec![],
+        };
+        // a stage that exists picks that resolution
+        assert_eq!(prof.dpi_at(Some(0)).map(|r| r.dpi), Some(400));
+        assert_eq!(prof.dpi_at(Some(1)).map(|r| r.dpi), Some(800));
+        // a stage the profile doesn't have: no reading instead of the wrong DPI
+        assert_eq!(prof.dpi_at(Some(9)).map(|r| r.dpi), None);
+        // no stage: the active resolution
+        assert_eq!(prof.dpi_at(None).map(|r| r.dpi), Some(800));
+    }
 
     #[test]
     fn hidpp_replies() {

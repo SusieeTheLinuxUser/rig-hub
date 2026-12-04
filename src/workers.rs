@@ -404,11 +404,9 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
 /// Ask GitHub where /releases/latest redirects and compare that tag with this build. No HTTP
 /// client here: curl ships with Linux and Windows 10+. Not the API — it allows 60 req/hour.
 fn check_update(st: Shared, ctx: Context) {
-    let mut curl = std::process::Command::new("curl");
+    // audio::command also sets CREATE_NO_WINDOW on Windows, so no black window flashes
+    let mut curl = audio::command("curl");
     curl.args(["-sSI", "--max-time", "10"]).arg(format!("{}/releases/latest", crate::REPO));
-    // Rig Hub has no console on Windows, so a console child would flash a black window.
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut curl, 0x0800_0000); // CREATE_NO_WINDOW
     let Ok(out) = curl.output() else {
         return;
     };
