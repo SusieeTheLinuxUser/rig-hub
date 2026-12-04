@@ -691,6 +691,17 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
 
 // ---------------------------------------------------------------- headset
 
+/// The low-battery warning decision: (notify now, new warned flag). Warn once at 15% or
+/// below, re-arm above 20% or while charging, leave everything else unchanged.
+fn battery_warn(b: &audio::Battery, warned: bool) -> (bool, bool) {
+    match b {
+        audio::Battery::Level(p) if *p <= 15 && !warned => (true, true),
+        audio::Battery::Level(p) if *p > 20 => (false, false),
+        audio::Battery::Charging(_) => (false, false),
+        _ => (false, warned),
+    }
+}
+
 fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
     loop {
@@ -703,16 +714,13 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
             Err(e) => Dev::Missing(format!("{e:#}")),
         };
         if let Dev::Ok(h) = &dev {
-            match h.battery {
-                audio::Battery::Level(p) if p <= 15 && !warned => {
-                    warned = true;
-                    if st.lock().unwrap().settings.notify_battery {
-                        notify("Headset battery low", &format!("{} is at {p}%", h.name));
-                    }
-                }
-                audio::Battery::Level(p) if p > 20 => warned = false,
-                audio::Battery::Charging(_) => warned = false,
-                _ => {}
+            let (notify_low, new_warned) = battery_warn(&h.battery, warned);
+            warned = new_warned;
+            if notify_low
+                && let audio::Battery::Level(p) = h.battery
+                && st.lock().unwrap().settings.notify_battery
+            {
+                notify("Headset battery low", &format!("{} is at {p}%", h.name));
             }
         }
         let batteries = audio::batteries();
@@ -816,6 +824,27 @@ fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn battery_warn_notifies_once_at_15_and_rearms_above_20_or_on_charging() {
+        use audio::Battery::*;
+        // at or below 15% and not warned yet: notify and remember
+        assert_eq!(battery_warn(&Level(10), false), (true, true));
+        assert_eq!(battery_warn(&Level(15), false), (true, true));
+        // already warned: no repeat notification
+        assert_eq!(battery_warn(&Level(10), true), (false, true));
+        // 16-20% is the hysteresis band: no notify, no re-arm
+        assert_eq!(battery_warn(&Level(17), true), (false, true));
+        assert_eq!(battery_warn(&Level(20), true), (false, true));
+        // above 20% re-arms the warning
+        assert_eq!(battery_warn(&Level(21), true), (false, false));
+        // charging re-arms too
+        assert_eq!(battery_warn(&Charging(None), true), (false, false));
+        assert_eq!(battery_warn(&Charging(Some(80)), false), (false, false));
+        // anything else leaves the flag alone
+        assert_eq!(battery_warn(&Off, true), (false, true));
+        assert_eq!(battery_warn(&Off, false), (false, false));
+    }
 
     #[test]
     fn settings_roundtrip() {
