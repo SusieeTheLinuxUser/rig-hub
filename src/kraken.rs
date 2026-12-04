@@ -125,7 +125,9 @@ impl Kraken {
         let file = std::io::BufReader::new(std::fs::File::open(path)?);
         // Decode one frame at a time so a huge GIF can't be pulled into RAM whole.
         let frames = GifDecoder::new(file)?.into_frames();
-        let mut out = Vec::new();
+        // Encode into a sink that fails as soon as the size passes the LCD limit, so a
+        // GIF with thousands of frames aborts mid-encode instead of growing without bound.
+        let mut out = LimitedWriter::default();
         {
             let mut enc = GifEncoder::new_with_speed(&mut out, 10);
             enc.set_repeat(Repeat::Infinite)?;
@@ -136,6 +138,7 @@ impl Kraken {
                 enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay))?;
             }
         }
+        let out = out.buf;
         ensure!(
             out.len() / 1000 < LCD_TOTAL_MEMORY,
             "GIF is {} MB after resizing; the LCD holds 24 MB",
@@ -243,6 +246,31 @@ fn prepared(img: RgbaImage, side: u32, angle: f32) -> RgbaImage {
         imageproc::geometric_transformations::Interpolation::Bilinear,
         imageproc::geometric_transformations::Border::Constant(image::Rgba([0, 0, 0, 255])),
     )
+}
+
+/// `Write` sink for the re-encoded GIF: keeps the bytes and fails once the encoded size
+/// passes the LCD limit (same math as the final check in `show_gif`), so a huge GIF
+/// aborts mid-encode instead of growing the buffer without bound.
+#[derive(Default)]
+struct LimitedWriter {
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for LimitedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() / 1000 >= LCD_TOTAL_MEMORY {
+            return Err(std::io::Error::other(format!(
+                "GIF is {} MB after resizing; the LCD holds 24 MB",
+                self.buf.len() / 1_000_000
+            )));
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn bulk_write(ep: &mut nusb::Endpoint<Bulk, Out>, data: Vec<u8>) -> Result<()> {

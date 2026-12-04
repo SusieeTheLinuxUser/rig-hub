@@ -364,12 +364,7 @@ fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
 
 #[cfg(target_os = "linux")]
 fn current_dpi(st: &State) -> Option<u32> {
-    let res = &st.mouse.ok()?.active()?.resolutions;
-    match st.dpi_stage {
-        Some(i) => res.iter().find(|r| r.index == i as u32),
-        None => res.iter().find(|r| r.active),
-    }
-    .map(|r| r.dpi)
+    st.mouse.ok()?.active()?.dpi_at(st.dpi_stage).map(|r| r.dpi)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -512,6 +507,9 @@ struct App {
     selected: Option<usize>,
     capture: bool,
     preview: Option<(PathBuf, f32, Option<TextureHandle>)>,
+    /// decoded + downscaled once per file version (path + mtime); only the rotation re-runs
+    /// when the angle changes
+    preview_base: Option<(PathBuf, Option<std::time::SystemTime>, Option<image::RgbaImage>)>,
     draft_angle: Option<f32>,
     pick: bool,
     screenshot: Option<(PathBuf, Instant)>,
@@ -554,6 +552,7 @@ impl App {
             selected: None,
             capture: false,
             preview: None,
+            preview_base: None,
             draft_angle: None,
             pick: false,
             screenshot: screenshot.map(|p| (p, Instant::now())),
@@ -568,6 +567,7 @@ impl App {
         self.logo = load_logo(ctx);
         self.diagram = None;
         self.preview = None;
+        self.preview_base = None;
         self.repaint.set(ctx);
         kwin_raise();
     }
@@ -732,8 +732,13 @@ impl eframe::App for App {
                 self.screenshot = None;
                 ctx.request_screenshot(move |img| {
                     let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-                    let _ = image::save_buffer(&path, &rgba, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8);
-                    std::process::exit(0);
+                    match image::save_buffer(&path, &rgba, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8) {
+                        Ok(()) => std::process::exit(0),
+                        Err(e) => {
+                            eprintln!("screenshot: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 });
             }
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -1007,6 +1012,9 @@ impl App {
         else {
             return;
         };
+        // picking a file (even the same one again) always reloads the preview
+        self.preview_base = None;
+        self.preview = None;
         // the worker stores the image once the upload has succeeded
         let angle = self.st.lock().unwrap().settings.lcd_angle;
         let _ = self.w.cooler.send(CoolerCmd::Show(path, angle));
@@ -1025,8 +1033,16 @@ impl App {
             }
             Some(path) => {
                 let angle = self.draft_angle.unwrap_or(settings.lcd_angle);
+                // a file replaced or repaired at the same path counts as a new file
+                let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                if self.preview_base.as_ref().is_none_or(|(pp, t, _)| pp != path || *t != mtime) {
+                    self.preview_base = Some((path.clone(), mtime, preview_base(path)));
+                    self.preview = None;
+                }
                 if self.preview.as_ref().is_none_or(|(pp, a, _)| pp != path || *a != angle) {
-                    let tex = preview_image(path, angle).map(|img| ui.ctx().load_texture("lcd", img, egui::TextureOptions::LINEAR));
+                    let tex = self.preview_base.as_ref().unwrap().2.as_ref().map(|img| {
+                        ui.ctx().load_texture("lcd", rotated(img, angle), egui::TextureOptions::LINEAR)
+                    });
                     self.preview = Some((path.clone(), angle, tex));
                 }
                 match &self.preview.as_ref().unwrap().2 {
@@ -1045,16 +1061,20 @@ impl App {
     }
 }
 
-fn preview_image(path: &Path, angle: f32) -> Option<egui::ColorImage> {
+/// Decode + downscale once per file; only the rotation below re-runs when the angle changes.
+fn preview_base(path: &Path) -> Option<image::RgbaImage> {
     let img = image::open(path).ok()?;
-    let img = img.resize_to_fill(220, 220, image::imageops::FilterType::Triangle).to_rgba8();
+    Some(img.resize_to_fill(220, 220, image::imageops::FilterType::Triangle).to_rgba8())
+}
+
+fn rotated(img: &image::RgbaImage, angle: f32) -> egui::ColorImage {
     let img = imageproc::geometric_transformations::rotate_about_center(
-        &img,
+        img,
         angle.to_radians(),
         imageproc::geometric_transformations::Interpolation::Bilinear,
         imageproc::geometric_transformations::Border::Constant(image::Rgba([0, 0, 0, 255])),
     );
-    Some(egui::ColorImage::from_rgba_unmultiplied([220, 220], img.as_raw()))
+    egui::ColorImage::from_rgba_unmultiplied([220, 220], img.as_raw())
 }
 
 fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, status: Option<Color32>) -> bool {
@@ -1134,13 +1154,7 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dpi = m.active().and_then(|prof| {
-                    let res = &prof.resolutions;
-                    match stage {
-                        Some(i) => res.iter().find(|r| r.index == i as u32),
-                        None => res.iter().find(|r| r.active),
-                    }
-                });
+                let dpi = m.active().and_then(|prof| prof.dpi_at(stage));
                 if let Some(r) = dpi {
                     pill(ui, &format!("{} DPI", r.dpi), p.accent, theme::on(p.accent));
                     ui.label(RichText::new("now").color(p.sub));
