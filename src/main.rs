@@ -216,10 +216,10 @@ impl Tray {
             .build()
             .ok()?;
         let (c, t) = (ctx.clone(), tx.clone());
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let _ = t.send(TrayMsg::Menu(e.id));
             c.request_repaint();
-        }));
+        })));
         let c = ctx.clone();
         tray_icon::TrayIconEvent::set_event_handler(Some(move |e| {
             if let tray_icon::TrayIconEvent::Click { button: tray_icon::MouseButton::Left, .. } = e {
