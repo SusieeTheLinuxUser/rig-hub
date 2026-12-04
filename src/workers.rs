@@ -118,9 +118,22 @@ impl Settings {
     /// save() on an explicit path, so tests can use a temp dir. Atomic: a crash mid-write
     /// would otherwise leave a file `load` can't parse, and every setting would silently
     /// reset to its default. rename() would replace a symlinked settings.json (dotfiles)
-    /// instead of its target, so the write goes to the canonicalized target.
+    /// instead of its target, so the write goes to the resolved target: canonicalize when
+    /// the target exists, otherwise read_link hops for a dangling link, which canonicalize
+    /// fails on.
     fn save_at(&self, path: &Path) -> bool {
-        let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // Stop on cycles and unusually long chains rather than replacing a link.
+        for _ in 0..40 {
+            if !p.is_symlink() { break }
+            let Ok(next) = std::fs::read_link(&p) else { break };
+            p = if next.is_absolute() {
+                next
+            } else {
+                p.parent().unwrap_or(Path::new(".")).join(next)
+            };
+        }
+        if p.is_symlink() { return false; }
         let Ok(body) = serde_json::to_string_pretty(self) else { return false };
         crate::write_atomic(&p, &body, true)
     }
@@ -1190,6 +1203,57 @@ mod tests {
             std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
             "the link itself is still a link"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_follows_a_dangling_symlinked_settings_json() {
+        // A dotfiles link may point to a not-yet-created settings file. Saving must
+        // create the target instead of replacing the link when canonicalize fails.
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-dangling-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.json");
+        let link = dir.join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(Settings { theme: "Nord".into(), ..Default::default() }.save_at(&link));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("\"theme\": \"Nord\""));
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_follows_a_relative_dangling_symlink_target() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-relative-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.json");
+        let link = dir.join("settings.json");
+        std::os::unix::fs::symlink("target.json", &link).unwrap();
+
+        assert!(Settings { theme: "Nord".into(), ..Default::default() }.save_at(&link));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("\"theme\": \"Nord\""));
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_rejects_a_symlink_cycle() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-symlink-cycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.json");
+        let second = dir.join("second.json");
+        std::os::unix::fs::symlink("second.json", &first).unwrap();
+        std::os::unix::fs::symlink("first.json", &second).unwrap();
+
+        assert!(!Settings::default().save_at(&first));
+        assert!(std::fs::symlink_metadata(&first).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&second).unwrap().file_type().is_symlink());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
