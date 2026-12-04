@@ -1012,6 +1012,9 @@ impl App {
         else {
             return;
         };
+        // picking a file (even the same one again) always reloads the preview
+        self.preview_base = None;
+        self.preview = None;
         // the worker stores the image once the upload has succeeded
         let angle = self.st.lock().unwrap().settings.lcd_angle;
         let _ = self.w.cooler.send(CoolerCmd::Show(path, angle));
