@@ -42,6 +42,8 @@ nice -n 19 env CARGO_BUILD_JOBS=4 cargo test
 nice -n 19 env CARGO_BUILD_JOBS=4 cargo clippy --all-targets -- -D warnings
 ```
 
+Windows (PowerShell has no `nice` or `env`): run the same three as plain `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`.
+
 Tests are unit tests for command output parsing, version handling, single-instance behavior, key codes, Kraken math, settings persistence and recovery, and device-setting rollback. Run all three commands before a PR. CI fails on any clippy warning.
 
 ## CI and releases
