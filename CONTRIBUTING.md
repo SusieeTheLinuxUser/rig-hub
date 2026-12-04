@@ -27,7 +27,7 @@ on Linux only. CI fails on any clippy warning, so run all three before opening a
 ## Branches
 
 `dev` is the default branch. Branch from `dev` and open PRs into `dev`.
-`main` is prod: releases are a PR from `dev` into `main`. Don't open PRs into `main`.
+`main` is prod: releases are a PR from `dev` into `main`. Don't open other PRs into `main`.
 
 ## Commits
 
