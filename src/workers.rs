@@ -55,7 +55,9 @@ impl Settings {
     /// What load() does with a file it found: parse it field by field, or fall back to defaults.
     /// `load_from` instead of `load` so tests can point at a temp dir.
     fn load_from(path: &Path) -> Self {
-        clean_tmp(path);
+        // Temp files from a crashed save sit next to the write target. For a
+        // symlinked settings.json that is the target's directory, not the link's.
+        clean_tmp(&settings_target(path).unwrap_or_else(|| path.to_path_buf()));
         // bytes, not read_to_string: a file with invalid UTF-8 is unparseable all the same
         // and must be kept as .bad before the next save overwrites it
         let Ok(bytes) = std::fs::read(path) else { return Default::default() };
@@ -122,21 +124,29 @@ impl Settings {
     /// the target exists, otherwise read_link hops for a dangling link, which canonicalize
     /// fails on.
     fn save_at(&self, path: &Path) -> bool {
-        let mut p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        // Stop on cycles and unusually long chains rather than replacing a link.
-        for _ in 0..40 {
-            if !p.is_symlink() { break }
-            let Ok(next) = std::fs::read_link(&p) else { break };
-            p = if next.is_absolute() {
-                next
-            } else {
-                p.parent().unwrap_or(Path::new(".")).join(next)
-            };
-        }
-        if p.is_symlink() { return false; }
+        let Some(p) = settings_target(path) else { return false };
         let Ok(body) = serde_json::to_string_pretty(self) else { return false };
         crate::write_atomic(&p, &body, true)
     }
+}
+
+/// The file a settings write actually replaces. Follows a symlinked
+/// settings.json (dotfiles) to its target, including a dangling link.
+/// None when the chain cycles or is too long: the caller must not replace a link.
+fn settings_target(path: &Path) -> Option<PathBuf> {
+    let mut p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for _ in 0..40 {
+        if !p.is_symlink() {
+            return Some(p);
+        }
+        let next = std::fs::read_link(&p).ok()?;
+        p = if next.is_absolute() {
+            next
+        } else {
+            p.parent().unwrap_or(Path::new(".")).join(next)
+        };
+    }
+    None
 }
 
 /// A crash mid-write leaves `settings.tmp.<pid>` next to settings.json forever (that's
@@ -1264,6 +1274,30 @@ mod tests {
         assert!(std::fs::read_to_string(&target).unwrap().contains("\"theme\": \"Nord\""));
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_cleans_a_stale_temp_beside_the_symlink_target() {
+        // a crashed save writes settings.tmp.<pid> next to the resolved target.
+        // load used to sweep the link's directory, so a dotfiles target kept the
+        // temp file forever.
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-link-tmp-{}", std::process::id()));
+        let dots = dir.join("dotfiles");
+        let cfg = dir.join("config");
+        std::fs::create_dir_all(&dots).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        let target = dots.join("target.json");
+        std::fs::write(&target, r#"{"theme":"Nord"}"#).unwrap();
+        let link = cfg.join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::fs::write(dots.join("target.tmp.999999"), "stale").unwrap();
+        std::fs::write(cfg.join("settings.tmp.999999"), "keep").unwrap();
+        let s = Settings::load_from(&link);
+        assert!(s.theme == "Nord");
+        assert!(!dots.join("target.tmp.999999").exists(), "stale temp beside the target is removed");
+        assert!(cfg.join("settings.tmp.999999").exists(), "the link's directory is not where the write goes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

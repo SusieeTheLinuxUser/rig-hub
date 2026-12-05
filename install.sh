@@ -3,6 +3,18 @@
 #   curl -fsSL https://raw.githubusercontent.com/SusieeTheLinuxUser/rig-hub/main/install.sh | sh
 set -eu
 
+# true when one of the directories already has a liquidctl udev rule.
+# A missing directory or an unmatched glob is "no", not an error
+# (`set -e` stays quiet inside `if`).
+liquidctl_rules() {
+  for dir in "$@"; do
+    for f in "$dir"/*liquidctl*; do
+      [ -e "$f" ] && return 0
+    done
+  done
+  return 1
+}
+
 REPO="SusieeTheLinuxUser/rig-hub"
 BIN="$HOME/.local/bin"
 
@@ -40,9 +52,11 @@ Keywords=mouse;dpi;cooler;lcd;nzxt;logitech;corsair;headset;
 StartupWMClass=rig-hub
 DESKTOP
 
-  # NZXT coolers need a udev rule so normal users can talk to them
+  # NZXT coolers need a udev rule so normal users can talk to them.
+  # `ls` of both globs at once fails when a rule exists in only one directory
+  # (the other pattern is left literal and doesn't exist), so check each dir.
   rule=/etc/udev/rules.d/71-rig-hub.rules
-  if ! ls /etc/udev/rules.d/*liquidctl* /usr/lib/udev/rules.d/*liquidctl* >/dev/null 2>&1 && [ ! -e "$rule" ]; then
+  if ! liquidctl_rules /etc/udev/rules.d /usr/lib/udev/rules.d && [ ! -e "$rule" ]; then
     printf 'Allow Rig Hub to control NZXT coolers without root? Installs %s (needs sudo) [y/N] ' "$rule"
     read -r answer < /dev/tty || answer=n
     if [ "$answer" = y ] || [ "$answer" = Y ]; then

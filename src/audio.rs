@@ -48,7 +48,13 @@ pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
     };
     let level = d["battery"]["level"].as_i64().and_then(|l| u8::try_from(l).ok());
     let battery = match d["battery"]["status"].as_str() {
-        Some("BATTERY_AVAILABLE") => Battery::Level(level.unwrap_or(0)),
+        // headsetcontrol uses -1 for "unknown" (and a missing or huge level isn't a
+        // percent). Mapping those to 0% fires the low-battery warning for a headset
+        // that never reported a charge.
+        Some("BATTERY_AVAILABLE") => match level {
+            Some(n) => Battery::Level(n),
+            None => Battery::Off,
+        },
         Some("BATTERY_CHARGING") => Battery::Charging(level),
         _ => Battery::Off,
     };
@@ -247,11 +253,18 @@ mod tests {
         let off = r#"{"devices":[{"battery":{"status":"BATTERY_UNAVAILABLE"}}]}"#;
         assert_eq!(parse_headset(off).unwrap().unwrap().battery, Battery::Off);
         assert_eq!(parse_headset(r#"{"devices":[]}"#).unwrap(), None);
-        // an out-of-range level must not be truncated into a plausible one
+        // an out-of-range level must not be truncated into a plausible one, and it
+        // must not become 0% either: that is a real empty battery and warns
         let absurd = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":300}}]}"#;
-        assert_eq!(parse_headset(absurd).unwrap().unwrap().battery, Battery::Level(0));
+        assert_eq!(parse_headset(absurd).unwrap().unwrap().battery, Battery::Off);
         let negative = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":-7}}]}"#;
-        assert_eq!(parse_headset(negative).unwrap().unwrap().battery, Battery::Level(0));
+        assert_eq!(parse_headset(negative).unwrap().unwrap().battery, Battery::Off);
+        // 0% is a real reading and stays one
+        let empty = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":0}}]}"#;
+        assert_eq!(parse_headset(empty).unwrap().unwrap().battery, Battery::Level(0));
+        // available but no level yet (headsetcontrol's -1 / omitted percent)
+        let unknown = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":-1}}]}"#;
+        assert_eq!(parse_headset(unknown).unwrap().unwrap().battery, Battery::Off);
     }
 
     #[test]
@@ -373,9 +386,9 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         let h = parse_headset(r#"{"devices":[{"battery":"x","product":"Y"}]}"#).unwrap().unwrap();
         assert_eq!(h.battery, Battery::Off);
         assert_eq!(h.name, "Y");
-        // a level of the wrong type is unknown: 0, never a guessed number
+        // a level of the wrong type is unknown, never 0% (that would warn "battery low")
         let h = parse_headset(r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":"48"}}]}"#).unwrap().unwrap();
-        assert_eq!(h.battery, Battery::Level(0));
+        assert_eq!(h.battery, Battery::Off);
         // charging keeps a real level; with several devices the first one wins
         let h = parse_headset(
             r#"{"devices":[{"battery":{"status":"BATTERY_CHARGING","level":55}},{"battery":{"status":"BATTERY_AVAILABLE","level":10}}]}"#,
@@ -429,9 +442,9 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         // the longest real reply plus trailing junk: unparseable, so no headset is guessed
         let real = r#"{"devices":[{"product":"A","battery":{"status":"BATTERY_AVAILABLE","level":48}}]}"#;
         assert!(parse_headset(&format!("{real}\ntrailing junk")).is_err());
-        // a level far out of range (65535) doesn't fit a byte: unknown, so 0, never truncated
+        // a level far out of range (65535) doesn't fit a byte: unknown, never 0%
         let h = parse_headset(r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":65535}}]}"#).unwrap().unwrap();
-        assert_eq!(h.battery, Battery::Level(0));
+        assert_eq!(h.battery, Battery::Off);
         // a devices array of the wrong type: no device
         assert_eq!(parse_headset(r#"{"devices":3}"#).unwrap(), None);
     }
