@@ -1171,7 +1171,16 @@ fn dpi_slider_index(allowed: &[u32], dpi: u32) -> usize {
     if let Some(i) = allowed.iter().position(|&d| d == dpi) {
         return i;
     }
-    allowed.iter().position(|&d| d >= dpi).unwrap_or(allowed.len().saturating_sub(1))
+    if let Some(i) = allowed.iter().position(|&d| d >= dpi) {
+        return i;
+    }
+    // above every step: the highest value, not the last slot (the list may be unsorted)
+    allowed
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, &d)| d)
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 #[cfg(target_os = "linux")]
@@ -1934,8 +1943,9 @@ mod status_tests {
     fn dpi_slider_picks_the_exact_step_or_the_top_when_above_all() {
         let steps = [400, 800, 1600];
         assert_eq!(dpi_slider_index(&steps, 800), 1);
-        // above every step: the highest, not the lowest (unwrap_or(0) showed 400)
+        // above every step: the highest value, not the last slot
         assert_eq!(dpi_slider_index(&steps, 3200), 2);
+        assert_eq!(dpi_slider_index(&[1600, 400, 800], 3200), 0);
         // between steps: the next one up, same as before
         assert_eq!(dpi_slider_index(&steps, 900), 2);
         // an exact step that isn't the first value >= dpi
