@@ -65,4 +65,4 @@ cargo build --release
 
 ## License
 
-GPL-3.0-or-later (the Kraken LCD code is derived from liquidctl). Mouse artwork is loaded at runtime from your Piper install.
+GPL-3.0-or-later, see [LICENSE](LICENSE) (the Kraken LCD code is derived from liquidctl). Mouse artwork is loaded at runtime from your Piper install.
