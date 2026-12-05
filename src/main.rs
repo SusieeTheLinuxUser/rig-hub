@@ -37,10 +37,18 @@ pub fn hwmon(prefix: &str) -> Option<PathBuf> {
     })
 }
 
+/// One hwmon temperature in millidegrees. `f32::from_str` also accepts "nan" and
+/// "inf"; those are not readings (same rule as `kraken::hwmon_value`).
+#[cfg(target_os = "linux")]
+fn parse_temp_milli(text: &str) -> Option<f32> {
+    let v = text.trim().parse::<f32>().ok()?;
+    v.is_finite().then_some(v)
+}
+
 #[cfg(target_os = "linux")]
 pub fn cpu_temp() -> Option<f32> {
     let dir = hwmon("k10temp").or_else(|| hwmon("coretemp"))?;
-    let milli: f32 = std::fs::read_to_string(dir.join("temp1_input")).ok()?.trim().parse().ok()?;
+    let milli = parse_temp_milli(&std::fs::read_to_string(dir.join("temp1_input")).ok()?)?;
     Some(milli / 1000.0)
 }
 
@@ -82,7 +90,20 @@ fn setup_fonts(ctx: &egui::Context) {
 /// One window only: a second launch pokes the running app to show itself and exits.
 #[cfg(unix)]
 fn single_instance() -> Result<Option<std::os::unix::net::UnixListener>, ()> {
-    lock_socket(&dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("rig-hub.sock"))
+    lock_socket(&socket_path())
+}
+
+/// The single-instance socket. Prefer the per-user runtime/cache dir: on macOS
+/// (no XDG_RUNTIME_DIR) the old path was `/tmp/rig-hub.sock`, and another user
+/// binding that name makes `connect` succeed so this launch exits.
+#[cfg(unix)]
+fn socket_path() -> PathBuf {
+    socket_path_in(private_dir(), std::env::temp_dir())
+}
+
+#[cfg(unix)]
+fn socket_path_in(private: Option<PathBuf>, temp: PathBuf) -> PathBuf {
+    private.unwrap_or(temp).join("rig-hub.sock")
 }
 
 #[cfg(unix)]
@@ -263,11 +284,16 @@ impl Tray {
 fn status_rows(st: &State) -> Vec<(String, String)> {
     let mut rows = vec![(
         "🎧 Headset".to_string(),
-        match st.headset.ok().map(|h| &h.battery) {
-            Some(audio::Battery::Level(p)) => format!("{p}%"),
-            Some(audio::Battery::Charging(Some(p))) => format!("{p}% ⚡"),
-            Some(audio::Battery::Charging(None)) => "charging ⚡".into(),
-            _ => "off".into(),
+        match &st.headset {
+            Dev::Ok(h) => match &h.battery {
+                audio::Battery::Level(p) => format!("{p}%"),
+                audio::Battery::Charging(Some(p)) => format!("{p}% ⚡"),
+                audio::Battery::Charging(None) => "charging ⚡".into(),
+                audio::Battery::Off => "off".into(),
+            },
+            // still looking, or headsetcontrol found nothing: not "off"
+            // ("off" is a headset that answered and has no battery)
+            _ => "–".into(),
         },
     )];
     for b in &st.batteries {
@@ -989,7 +1015,7 @@ impl App {
                         });
                         if let Some(a) = commit {
                             ui.data_mut(|d| d.remove::<f32>(id));
-                            let angle = (a + 180.0).rem_euclid(360.0) - 180.0;
+                            let angle = wrap_angle(a);
                             // the worker stores the angle once the LCD has taken the rotation
                             if let Some(path) = &settings.lcd_image {
                                 let _ = self.w.cooler.send(CoolerCmd::Show(path.clone(), angle));
@@ -1061,6 +1087,23 @@ impl App {
     }
 }
 
+/// Fold a rotation into the slider's [-180, 180]. `rem_euclid` alone maps +180
+/// onto -180, so a clockwise step from 90° jumps the knob to the opposite end.
+/// A positive input keeps +180. A non-finite angle (corrupt settings) is 0°.
+fn wrap_angle(a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    let wrapped = (a + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped == -180.0 && a > 0.0 { 180.0 } else { wrapped }
+}
+
+/// Width of the battery bar. A level over 100 (some headsets report one) must
+/// not paint past the track.
+fn battery_fill_width(track: f32, level: u8) -> f32 {
+    track * (level as f32 / 100.0).min(1.0)
+}
+
 /// Decode + downscale once per file; only the rotation below re-runs when the angle changes.
 fn preview_base(path: &Path) -> Option<image::RgbaImage> {
     let img = image::open(path).ok()?;
@@ -1068,6 +1111,9 @@ fn preview_base(path: &Path) -> Option<image::RgbaImage> {
 }
 
 fn rotated(img: &image::RgbaImage, angle: f32) -> egui::ColorImage {
+    // Same rule as the LCD upload: a non-finite angle is no rotation, and whole
+    // turns wrap, so the preview matches what `kraken::prepared` sends.
+    let angle = if angle.is_finite() { angle.rem_euclid(360.0) } else { 0.0 };
     let img = imageproc::geometric_transformations::rotate_about_center(
         img,
         angle.to_radians(),
@@ -1116,6 +1162,25 @@ fn button_name(model: &str, i: u32) -> String {
         return n.to_string();
     }
     format!("Extra button {}", i - 4)
+}
+
+/// Index into `allowed` for the DPI slider. An exact step wins even when the
+/// list isn't sorted; a DPI above every step stays on the highest, not the lowest.
+#[cfg(target_os = "linux")]
+fn dpi_slider_index(allowed: &[u32], dpi: u32) -> usize {
+    if let Some(i) = allowed.iter().position(|&d| d == dpi) {
+        return i;
+    }
+    if let Some(i) = allowed.iter().position(|&d| d >= dpi) {
+        return i;
+    }
+    // above every step: the highest value, not the last slot (the list may be unsorted)
+    allowed
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, &d)| d)
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 #[cfg(target_os = "linux")]
@@ -1266,7 +1331,7 @@ impl App {
                     let (fill, fg) = if active { (p.accent, theme::on(p.accent)) } else { (p.surface2, p.sub) };
                     pill(ui, &format!("{}", i + 1), fill, fg);
                     let new = if r.allowed.len() > 1 {
-                        let at = r.allowed.iter().position(|&d| d >= r.dpi).unwrap_or(0) as u32;
+                        let at = dpi_slider_index(&r.allowed, r.dpi) as u32;
                         let allowed = r.allowed.clone();
                         live_slider(ui, &format!("dpi{i}"), at, 0..=allowed.len() as u32 - 1, move |n| format!("{} DPI", allowed[n as usize]))
                             .map(|n| r.allowed[n as usize])
@@ -1329,7 +1394,7 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
             ui.painter().rect_filled(rect, 5.0, p.surface2);
             if let Some(n) = level {
-                let w = rect.width() * n as f32 / 100.0;
+                let w = battery_fill_width(rect.width(), n);
                 ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(w, rect.height())), 5.0, color);
             }
         });
@@ -1684,6 +1749,18 @@ mod tests {
         drop(next);
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn the_instance_socket_prefers_a_private_dir() {
+        let private = std::path::PathBuf::from("/run/user/1000");
+        let temp = std::path::PathBuf::from("/tmp");
+        assert_eq!(
+            super::socket_path_in(Some(private.clone()), temp.clone()),
+            private.join("rig-hub.sock")
+        );
+        // no home and no runtime dir: the shared temp dir is the last resort
+        assert_eq!(super::socket_path_in(None, temp.clone()), temp.join("rig-hub.sock"));
+    }
 }
 
 #[cfg(test)]
@@ -1736,6 +1813,65 @@ mod status_tests {
             .map(|(_, v)| v)
             .collect();
         assert_eq!(values, ["–", "–", "–", "–", "–"]);
+    }
+
+    #[test]
+    fn a_missing_headset_is_not_shown_as_off() {
+        // Loading and Missing used to fall through to "off", which is only for a
+        // headset that answered and has no battery.
+        assert_eq!(status_rows(&State::default())[0], ("🎧 Headset".into(), "–".into()));
+        let missing = State {
+            headset: Dev::Missing("No headset found by headsetcontrol.".into()),
+            ..Default::default()
+        };
+        assert_eq!(status_rows(&missing)[0].1, "–");
+        let off = State {
+            headset: Dev::Ok(audio::Headset {
+                name: "HS80".into(),
+                battery: audio::Battery::Off,
+                sidetone: false,
+                inactive_time: false,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(status_rows(&off)[0].1, "off");
+    }
+
+    #[test]
+    fn rotation_keeps_plus_180_and_rejects_a_broken_angle() {
+        assert_eq!(wrap_angle(90.0), 90.0);
+        assert_eq!(wrap_angle(-90.0), -90.0);
+        assert_eq!(wrap_angle(0.0), 0.0);
+        // clockwise 90° from 90° is upside down, and the slider's +180 end must hold
+        assert_eq!(wrap_angle(180.0), 180.0);
+        assert_eq!(wrap_angle(-180.0), -180.0);
+        assert_eq!(wrap_angle(270.0), -90.0);
+        assert_eq!(wrap_angle(-270.0), 90.0);
+        assert_eq!(wrap_angle(360.0), 0.0);
+        assert_eq!(wrap_angle(540.0), 180.0);
+        assert_eq!(wrap_angle(-540.0), -180.0);
+        assert_eq!(wrap_angle(f32::INFINITY), 0.0);
+        assert_eq!(wrap_angle(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn battery_bar_stops_at_the_end_of_the_track() {
+        assert_eq!(battery_fill_width(200.0, 0), 0.0);
+        assert_eq!(battery_fill_width(200.0, 50), 100.0);
+        assert_eq!(battery_fill_width(200.0, 100), 200.0);
+        // a level over 100 used to paint past the track
+        assert_eq!(battery_fill_width(200.0, 150), 200.0);
+        assert_eq!(battery_fill_width(200.0, 255), 200.0);
+    }
+
+    #[test]
+    fn preview_rotation_matches_a_normal_angle_for_a_broken_one() {
+        let mut img = image::RgbaImage::from_pixel(220, 220, image::Rgba([0, 0, 0, 255]));
+        img.put_pixel(10, 20, image::Rgba([255, 0, 0, 255]));
+        let plain = rotated(&img, 0.0);
+        assert_eq!(rotated(&img, 360.0).pixels, plain.pixels);
+        assert_eq!(rotated(&img, f32::NAN).pixels, plain.pixels);
+        assert_eq!(rotated(&img, f32::INFINITY).pixels, plain.pixels);
     }
 
     #[cfg(target_os = "linux")]
@@ -1800,6 +1936,20 @@ mod status_tests {
         assert_eq!(button_name(g502, 11), "Extra button 7");
         // another model has no specific names at all
         assert_eq!(button_name("usb:046d:c07f:0", 6), "Extra button 2");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dpi_slider_picks_the_exact_step_or_the_top_when_above_all() {
+        let steps = [400, 800, 1600];
+        assert_eq!(dpi_slider_index(&steps, 800), 1);
+        // above every step: the highest value, not the last slot
+        assert_eq!(dpi_slider_index(&steps, 3200), 2);
+        assert_eq!(dpi_slider_index(&[1600, 400, 800], 3200), 0);
+        // between steps: the next one up, same as before
+        assert_eq!(dpi_slider_index(&steps, 900), 2);
+        // an exact step that isn't the first value >= dpi
+        assert_eq!(dpi_slider_index(&[1600, 400, 800], 800), 2);
     }
 
     #[test]
@@ -1885,5 +2035,18 @@ mod dir_tests {
         // no cache dir either: nowhere private to write
         assert_eq!(private_dir_in(None, None), None);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpu_temp_rejects_nan_and_inf() {
+        assert_eq!(parse_temp_milli("  45000\n"), Some(45000.0));
+        assert_eq!(parse_temp_milli("-12000"), Some(-12000.0));
+        assert_eq!(parse_temp_milli(""), None);
+        assert_eq!(parse_temp_milli("garbage"), None);
+        assert_eq!(parse_temp_milli("nan"), None);
+        assert_eq!(parse_temp_milli("inf"), None);
+        assert_eq!(parse_temp_milli("-inf"), None);
+        assert_eq!(parse_temp_milli("1e999"), None);
     }
 }
