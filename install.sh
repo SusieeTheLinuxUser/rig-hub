@@ -8,7 +8,7 @@ set -eu
 # (`set -e` stays quiet inside `if`).
 liquidctl_rules() {
   for dir in "$@"; do
-    for f in "$dir"/*liquidctl*; do
+    for f in "$dir"/*liquidctl*.rules; do
       [ -e "$f" ] && return 0
     done
   done

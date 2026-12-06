@@ -950,8 +950,9 @@ impl App {
         });
         ui.add_space(4.0);
 
-        // relative rotation reads the confirmed angle, so wait for an upload to finish first
-        let uploading = st.busy.is_some();
+        // rotation and a new image read the confirmed angle, so wait for a queued upload first
+        let uploading = st.lcd_pending;
+        let mut queued = false;
         let c = match &mut st.cooler {
             Dev::Ok(c) => c,
             Dev::Missing(why) => return missing(ui, p, "LCD unavailable", why, &[]),
@@ -975,12 +976,14 @@ impl App {
                             Some(path) => format!("🖼 {}", path.file_name().unwrap_or_default().to_string_lossy()),
                             None => "🖼 Image or GIF…".into(),
                         };
-                        if ui.selectable_label(settings.lcd_image.is_some(), label).clicked() {
-                            self.pick = true;
-                        }
-                        if settings.lcd_image.is_some() && ui.button("Change…").clicked() {
-                            self.pick = true;
-                        }
+                        ui.add_enabled_ui(!uploading, |ui| {
+                            if ui.selectable_label(settings.lcd_image.is_some(), label).clicked() {
+                                self.pick = true;
+                            }
+                            if settings.lcd_image.is_some() && ui.button("Change…").clicked() {
+                                self.pick = true;
+                            }
+                        });
                     });
                     ui.add_space(8.0);
 
@@ -1018,7 +1021,7 @@ impl App {
                             let angle = wrap_angle(a);
                             // the worker stores the angle once the LCD has taken the rotation
                             if let Some(path) = &settings.lcd_image {
-                                let _ = self.w.cooler.send(CoolerCmd::Show(path.clone(), angle));
+                                queued = self.w.cooler.send(CoolerCmd::Show(path.clone(), angle)).is_ok();
                             }
                         }
                     });
@@ -1028,6 +1031,10 @@ impl App {
                 });
             });
         });
+        // the State lock is held for the whole frame, so the worker can't clear this first
+        if queued {
+            st.lcd_pending = true;
+        }
     }
 
     fn pick_lcd_image(&mut self) {
@@ -1042,8 +1049,8 @@ impl App {
         self.preview_base = None;
         self.preview = None;
         // the worker stores the image once the upload has succeeded
-        let angle = self.st.lock().unwrap().settings.lcd_angle;
-        let _ = self.w.cooler.send(CoolerCmd::Show(path, angle));
+        let mut st = self.st.lock().unwrap();
+        st.lcd_pending = self.w.cooler.send(CoolerCmd::Show(path, st.settings.lcd_angle)).is_ok();
     }
 
     /// Round preview of what the LCD will show.
