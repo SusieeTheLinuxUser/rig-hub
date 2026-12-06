@@ -827,8 +827,14 @@ impl eframe::App for App {
     }
 }
 
+/// A toast expires only while idle: while `busy` is set the toast renders below the spinner,
+/// so it must not expire unseen (an upload error stays visible through a long upload).
+fn toast_expired(t: &Toast, busy: bool) -> bool {
+    !busy && t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })
+}
+
 fn toasts(ctx: &egui::Context, p: &Palette, st: &mut State) {
-    if st.toast.as_ref().is_some_and(|t| t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })) {
+    if st.toast.as_ref().is_some_and(|t| toast_expired(t, st.busy.is_some())) {
         st.toast = None;
     }
     if st.busy.is_none() && st.toast.is_none() {
@@ -848,7 +854,8 @@ fn toasts(ctx: &egui::Context, p: &Palette, st: &mut State) {
                         ui.spinner();
                         ui.label(b);
                     });
-                } else if let Some(t) = &st.toast {
+                }
+                if let Some(t) = &st.toast {
                     let (icon, c) = if t.error { ("⚠", p.bad) } else { ("✔", p.good) };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(icon).color(c));
@@ -1842,6 +1849,17 @@ mod tests {
         };
         super::keep_error_toast(&mut st);
         assert_eq!(st.toast.as_ref().unwrap().at, old);
+    }
+
+    #[test]
+    fn a_toast_does_not_expire_while_busy() {
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        // an old error toast survives while busy (it renders below the spinner) and expires when idle
+        let t = super::Toast { text: "upload failed".into(), error: true, at: old };
+        assert!(!super::toast_expired(&t, true));
+        assert!(super::toast_expired(&t, false));
+        let fresh = super::Toast { text: "ok".into(), error: false, at: std::time::Instant::now() };
+        assert!(!super::toast_expired(&fresh, false));
     }
 }
 
