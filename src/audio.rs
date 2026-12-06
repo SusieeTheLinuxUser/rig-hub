@@ -506,8 +506,10 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         assert_eq!(parse_cards("  2 []: USB-Audio - Yeti\n", "Yeti"), None);
         assert_eq!(parse_cards("  2 [   ]: USB-Audio - Yeti\n", "Yeti"), None);
         assert_eq!(parse_cards("  2 [Yet", "Yet"), None);
-        // ...while a real id next to the name still parses
+        // ...while a real id next to the name still parses, padding trimmed
         assert_eq!(parse_cards("  2 [Yeti]: USB-Audio - Blue Microphones Yeti\n", "Yeti"), Some("Yeti".into()));
+        assert_eq!(parse_cards("  2 [ Yeti  ]: USB-Audio - Blue Microphones Yeti\n", "Yeti"), Some("Yeti".into()));
+        assert_eq!(parse_cards("  2 [ a ]: x\n", ""), Some("a".into()));
     }
 }
 
@@ -603,12 +605,18 @@ mod prop_tests {
         }
 
         #[test]
-        fn parse_cards_never_panics(text in any::<String>(), name in any::<String>()) {
-            if let Some(card) = parse_cards(&text, &name) {
-                // the card id is the text between [ ] on a line containing the name
-                let needle = format!("[{card}]");
-                prop_assert!(text.lines().any(|l| l.contains(&name) && l.contains(&needle)));
-            }
+        fn parse_cards_never_panics_and_returns_the_trimmed_bracket_id(text in any::<String>(), name in any::<String>()) {
+            // the card id is the trimmed text between the first [ and the next ] on the
+            // first line containing the name ("  2 [Yeti   ]: ..." -> "Yeti"); a missing
+            // or empty bracket pair is None, never the rest of the line
+            let expect = text
+                .lines()
+                .find(|l| l.contains(&name))
+                .and_then(|l| l.split_once('['))
+                .and_then(|(_, rest)| rest.split_once(']'))
+                .map(|(id, _)| id.trim().to_string())
+                .filter(|s| !s.is_empty());
+            prop_assert_eq!(parse_cards(&text, &name), expect);
         }
     }
 }
