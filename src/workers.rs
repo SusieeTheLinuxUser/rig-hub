@@ -226,6 +226,8 @@ pub struct Toast {
     pub text: String,
     pub error: bool,
     pub at: Instant,
+    /// set by the UI once the toast has been rendered; an undisplayed error is never replaced
+    pub shown: bool,
 }
 
 #[derive(Default)]
@@ -278,8 +280,33 @@ fn update(st: &Shared, ctx: &Context, f: impl FnOnce(&mut State)) {
     ctx.request_repaint();
 }
 
+/// A toast expires only once it has been displayed (`shown`, set on a visible paint) and only
+/// while idle: while `busy` is set the toast renders below the spinner, so it must not expire
+/// unseen (an upload error stays visible through a long upload or a tray-hidden window).
+pub fn toast_expired(t: &Toast, busy: bool) -> bool {
+    !busy && t.shown && t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })
+}
+
+/// Set a toast. An error that has not been displayed yet is preserved: the new message is
+/// folded into it and its timer refreshed, so neither the prior error nor the fresh result
+/// is lost, and the error is still shown even if rendering was delayed past its lifetime
+/// (modal picker dialog, hidden window, or the worker finishing before the next frame).
+pub fn set_toast(s: &mut State, text: impl Into<String>, error: bool) {
+    let text = text.into();
+    match &mut s.toast {
+        Some(t) if t.error && !t.shown => {
+            if !t.text.contains(&text) {
+                t.text.push_str("; ");
+                t.text.push_str(&text);
+            }
+            t.at = Instant::now();
+        }
+        _ => s.toast = Some(Toast { text, error, at: Instant::now(), shown: false }),
+    }
+}
+
 fn toast(st: &Shared, ctx: &Context, text: impl Into<String>, error: bool) {
-    update(st, ctx, |s| s.toast = Some(Toast { text: text.into(), error, at: Instant::now() }));
+    update(st, ctx, |s| set_toast(s, text, error));
 }
 
 /// Report the result of a user action as a toast.
@@ -363,6 +390,16 @@ fn go<C: Send + 'static>(
     })
     .unwrap();
     tx
+}
+
+/// A command the worker cannot run (no cooler) is dropped. A dropped upload is no longer
+/// pending, and it must still be reported: a picker selection is never lost silently.
+/// Other dropped commands leave a queued upload alone.
+fn dropped(st: &Shared, ctx: &Context, cmd: &CoolerCmd) {
+    if matches!(cmd, CoolerCmd::Show(..)) {
+        update(st, ctx, |s| s.lcd_pending = false);
+        toast(st, ctx, "Cooler is not connected; the image was not uploaded.", true);
+    }
 }
 
 fn cooler_reset(s: &mut State) {
@@ -486,10 +523,7 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             Err(RecvTimeoutError::Disconnected) => return,
         };
         let Some(k) = &kraken else {
-            // a dropped upload is no longer pending; other dropped commands leave a queued one alone
-            if matches!(cmd, CoolerCmd::Show(..)) {
-                update(&st, &ctx, |s| s.lcd_pending = false);
-            }
+            dropped(&st, &ctx, &cmd);
             continue;
         };
         let r = match cmd {
@@ -884,6 +918,57 @@ mod tests {
         cooler_reset(&mut s);
         assert!(s.lcd_pending, "a queued upload must keep the controls locked across a restart");
         assert_eq!(s.busy, Some(MOUSE_BUSY), "the mouse's marker is not ours to clear");
+    }
+
+    #[test]
+    fn a_dropped_upload_without_cooler_is_reported() {
+        let ctx = Context(Arc::new(Mutex::new(egui::Context::default())));
+        // a Show dropped because the cooler is gone clears pending and raises an error toast
+        let st: Shared = Arc::new(Mutex::new(State { lcd_pending: true, ..Default::default() }));
+        dropped(&st, &ctx, &CoolerCmd::Show("img.png".into(), 90.0));
+        let s = st.lock().unwrap();
+        assert!(!s.lcd_pending);
+        let t = s.toast.as_ref().expect("a dropped upload must be reported");
+        assert!(t.error && t.text.contains("not uploaded"));
+        // other dropped commands leave a queued upload alone
+        let st: Shared = Arc::new(Mutex::new(State { lcd_pending: true, ..Default::default() }));
+        dropped(&st, &ctx, &CoolerCmd::Brightness(50));
+        let s = st.lock().unwrap();
+        assert!(s.lcd_pending && s.toast.is_none());
+    }
+
+    #[test]
+    fn an_unseen_error_toast_is_preserved_even_when_stale() {
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let ctx = Context(Arc::new(Mutex::new(egui::Context::default())));
+        toast(&st, &ctx, "first failure", true);
+        // the worker can finish before the UI renders: both messages must survive
+        toast(&st, &ctx, "second failure", true);
+        {
+            let s = st.lock().unwrap();
+            let t = s.toast.as_ref().unwrap();
+            assert!(t.error && !t.shown);
+            assert_eq!(t.text, "first failure; second failure");
+        }
+        // once the UI has shown it, a new toast replaces it normally
+        st.lock().unwrap().toast.as_mut().unwrap().shown = true;
+        toast(&st, &ctx, "fresh result", false);
+        assert_eq!(st.lock().unwrap().toast.as_ref().unwrap().text, "fresh result");
+        // a stale unseen error (e.g. the dialog stayed open past its lifetime) still folds
+        // in a late worker result and gets a fresh timer, so it is displayed, not lost
+        let mut s = State {
+            toast: Some(Toast {
+                text: "stale error".into(),
+                error: true,
+                at: Instant::now() - Duration::from_secs(60),
+                shown: false,
+            }),
+            ..Default::default()
+        };
+        set_toast(&mut s, "late result", true);
+        let t = s.toast.as_ref().unwrap();
+        assert_eq!(t.text, "stale error; late result");
+        assert!(!toast_expired(t, false), "the folded toast must not expire before it is shown");
     }
 
     /// writes a temp file that looks left behind by a crash: older than `STALE_TMP`

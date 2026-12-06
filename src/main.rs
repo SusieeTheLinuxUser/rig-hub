@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{Palette, bold};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use workers::{CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Toast, Workers};
+use workers::{set_toast, toast_expired, CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Workers};
 
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -817,18 +817,15 @@ impl eframe::App for App {
             } else if !std::mem::replace(&mut self.save_failed, true) {
                 // first failure only: plain one-time notice, no spam while the disk stays broken;
                 // saved stays behind so the retry happens once the disk works again
-                self.st.lock().unwrap().toast = Some(Toast {
-                    text: "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?".into(),
-                    error: true,
-                    at: Instant::now(),
-                });
+                let mut st = self.st.lock().unwrap();
+                set_toast(&mut st, "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?", true);
             }
         }
     }
 }
 
 fn toasts(ctx: &egui::Context, p: &Palette, st: &mut State) {
-    if st.toast.as_ref().is_some_and(|t| t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })) {
+    if st.toast.as_ref().is_some_and(|t| toast_expired(t, st.busy.is_some())) {
         st.toast = None;
     }
     if st.busy.is_none() && st.toast.is_none() {
@@ -848,7 +845,15 @@ fn toasts(ctx: &egui::Context, p: &Palette, st: &mut State) {
                         ui.spinner();
                         ui.label(b);
                     });
-                } else if let Some(t) = &st.toast {
+                }
+                if let Some(t) = &mut st.toast {
+                    // a new Area runs this callback in an invisible sizing pass first: only a
+                    // visible paint counts as displayed, and the first display starts the
+                    // readable lifetime (a toast created while hidden to tray must not flash)
+                    if ui.is_visible() && !t.shown {
+                        t.shown = true;
+                        t.at = Instant::now();
+                    }
                     let (icon, c) = if t.error { ("⚠", p.bad) } else { ("✔", p.good) };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(icon).color(c));
@@ -1038,11 +1043,27 @@ impl App {
     }
 
     fn pick_lcd_image(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+        // `self.pick` is consumed on the next frame, after that frame's `uploading` gate was
+        // read, so re-check under the lock and keep the request until the picker is ready:
+        // no second upload while one is pending, and no dialog while the cooler is gone
+        let mut st = self.st.lock().unwrap();
+        if !picker_ready(&st) {
+            drop(st);
+            self.pick = true;
+            return;
+        }
+        keep_error_toast(&mut st);
+        drop(st);
+        let path = rfd::FileDialog::new()
             .set_title("Pick an image or GIF for the cooler")
             .add_filter("Images and GIFs", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
-            .pick_file()
-        else {
+            .pick_file();
+        // the dialog blocked rendering: restart an error toast's timer so a failed upload
+        // (set before or during the dialog) cannot expire unseen, on cancel or select
+        let mut st = self.st.lock().unwrap();
+        keep_error_toast(&mut st);
+        drop(st);
+        let Some(path) = path else {
             return;
         };
         // picking a file (even the same one again) always reloads the preview
@@ -1050,7 +1071,14 @@ impl App {
         self.preview = None;
         // the worker stores the image once the upload has succeeded
         let mut st = self.st.lock().unwrap();
-        st.lcd_pending = self.w.cooler.send(CoolerCmd::Show(path, st.settings.lcd_angle)).is_ok();
+        match self.w.cooler.send(CoolerCmd::Show(path, st.settings.lcd_angle)) {
+            Ok(()) => st.lcd_pending = true,
+            Err(_) => {
+                // the selection must not disappear silently when the cooler is unreachable
+                st.lcd_pending = false;
+                set_toast(&mut st, "Cooler is not connected; the image was not uploaded.", true);
+            }
+        }
     }
 
     /// Round preview of what the LCD will show.
@@ -1097,6 +1125,22 @@ impl App {
 /// Fold a rotation into the slider's [-180, 180]. `rem_euclid` alone maps +180
 /// onto -180, so a clockwise step from 90° jumps the knob to the opposite end.
 /// A positive input keeps +180. A non-finite angle (corrupt settings) is 0°.
+/// Gate for opening the image picker: no LCD upload pending, and the cooler connected.
+/// The picker re-checks this under the lock because its click is consumed one frame later.
+fn picker_ready(st: &State) -> bool {
+    !st.lcd_pending && matches!(st.cooler, Dev::Ok(_))
+}
+
+/// Restart an error toast's timer around the modal picker dialog, so a failed upload cannot
+/// expire unseen while the dialog blocks rendering (whether it was set before or during it).
+fn keep_error_toast(st: &mut State) {
+    if let Some(t) = &mut st.toast
+        && t.error
+    {
+        t.at = Instant::now();
+    }
+}
+
 fn wrap_angle(a: f32) -> f32 {
     if !a.is_finite() {
         return 0.0;
@@ -1767,6 +1811,55 @@ mod tests {
         );
         // no home and no runtime dir: the shared temp dir is the last resort
         assert_eq!(super::socket_path_in(None, temp.clone()), temp.join("rig-hub.sock"));
+    }
+
+    #[test]
+    fn a_pending_upload_keeps_the_lcd_queue_locked() {
+        let cooler = || super::Dev::Ok(super::workers::Cooler { name: "Kraken", brightness: 100 });
+        // an upload in flight blocks the picker even with the cooler connected
+        let pending = super::State { lcd_pending: true, cooler: cooler(), ..Default::default() };
+        assert!(!super::picker_ready(&pending));
+        // no cooler connected (default Dev::Loading, or Missing after a disconnect)
+        assert!(!super::picker_ready(&super::State::default()));
+        assert!(!super::picker_ready(&super::State { cooler: super::Dev::Missing("gone".into()), ..Default::default() }));
+        // neither pending nor disconnected: the picker may open
+        assert!(super::picker_ready(&super::State { cooler: cooler(), ..Default::default() }));
+    }
+
+    #[test]
+    fn an_error_toast_survives_the_picker_dialog() {
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        // an expired-looking error toast gets a fresh timer when the dialog opens/closes
+        let mut st = super::State {
+            toast: Some(super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: false }),
+            ..Default::default()
+        };
+        super::keep_error_toast(&mut st);
+        assert!(st.toast.as_ref().unwrap().at.elapsed() < std::time::Duration::from_secs(1));
+        // a plain toast is left alone
+        let mut st = super::State {
+            toast: Some(super::workers::Toast { text: "ok".into(), error: false, at: old, shown: false }),
+            ..Default::default()
+        };
+        super::keep_error_toast(&mut st);
+        assert_eq!(st.toast.as_ref().unwrap().at, old);
+    }
+
+    #[test]
+    fn a_toast_expires_only_after_it_was_shown_and_idle() {
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        // an undisplayed error is never expired, even when idle (reopen from tray must show it)
+        let unseen = super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: false };
+        assert!(!super::toast_expired(&unseen, false));
+        assert!(!super::toast_expired(&unseen, true));
+        // once displayed, it expires when idle past its lifetime, but not while busy
+        let shown_old = super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: true };
+        assert!(super::toast_expired(&shown_old, false));
+        assert!(!super::toast_expired(&shown_old, true));
+        // a toast first displayed just now (e.g. created while hidden to tray) has a full
+        // readable lifetime ahead of it
+        let shown_fresh = super::workers::Toast { text: "upload failed".into(), error: true, at: std::time::Instant::now(), shown: true };
+        assert!(!super::toast_expired(&shown_fresh, false));
     }
 }
 
