@@ -547,3 +547,130 @@ mod tests {
         assert_eq!(Action::Special(0).label(), "Special");
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use zbus::Variant as Value;
+
+    /// A zbus value of the shapes ratbagd sends, nested variants included (bounded depth).
+    fn dbus_value() -> impl Strategy<Value = Value<'static>> {
+        let leaf = prop_oneof![
+            any::<u32>().prop_map(Value::U32),
+            any::<u16>().prop_map(Value::U16),
+            any::<i32>().prop_map(Value::I32),
+            any::<i64>().prop_map(Value::I64),
+            any::<u64>().prop_map(Value::U64),
+            any::<bool>().prop_map(Value::Bool),
+            "[a-z]{0,6}".prop_map(|s| Value::Str(s.into())),
+            (any::<u32>(), any::<u32>()).prop_map(|(a, b)| Value::Structure(zbus::Structure::from((a, b)))),
+            (any::<u32>(), any::<u32>(), any::<u32>()).prop_map(|(a, b, c)| Value::Structure(zbus::Structure::from((a, b, c)))),
+            (any::<u32>(),).prop_map(|(a,)| Value::Structure(zbus::Structure::from((a,)))),
+            ("[a-z]", any::<u32>()).prop_map(|(s, b)| Value::Structure(zbus::Structure::from((s, b)))),
+        ];
+        leaf.prop_recursive(3, 32, 6, |inner| inner.prop_map(|v| Value::Variant(Box::new(v))))
+    }
+
+    proptest! {
+        #[test]
+        fn reply_never_panics_on_any_report_bytes(r in proptest::collection::vec(any::<u8>(), 0..40), feature in any::<u8>()) {
+            let _ = reply(&r, feature);
+        }
+
+        #[test]
+        fn a_well_formed_reply_is_always_recognised(
+            feature in 0u8..0x8F, // 0x8F/0xFF in byte 2 mean "error report", so keep clear of them
+            tail in proptest::collection::vec(any::<u8>(), 0..15),
+        ) {
+            let mut r = vec![0x11, 0xFF, feature, 0xB0 | SWID, 0x42];
+            r.extend_from_slice(&tail);
+            prop_assert_eq!(reply(&r, feature), Some(Ok(())));
+        }
+
+        #[test]
+        fn an_error_report_always_carries_its_code(
+            feature in any::<u8>(),
+            code in any::<u8>(),
+            tail in proptest::collection::vec(any::<u8>(), 0..14),
+        ) {
+            // HID++ 1.0 error report (0x8F) and 2.0 error report (0xFF), bytes shifted one right
+            for id in [0x10u8, 0x11] {
+                for marker in [0x8Fu8, 0xFF] {
+                    let mut e = vec![id, 0xFF, marker, feature, 0xB0 | SWID, code];
+                    e.extend_from_slice(&tail);
+                    prop_assert_eq!(reply(&e, feature), Some(Err(code)));
+                }
+            }
+        }
+
+        #[test]
+        fn usb_ids_never_panics(s in any::<String>()) {
+            let _ = usb_ids(&s);
+        }
+
+        #[test]
+        fn usb_ids_roundtrips_a_formatted_model_string(vid in any::<u16>(), pid in any::<u16>()) {
+            prop_assert_eq!(usb_ids(&format!("usb:{vid:04x}:{pid:04x}:0")).unwrap(), (vid, pid));
+            prop_assert_eq!(usb_ids(&format!("usb:{vid:x}:{pid:X}:9")).unwrap(), (vid, pid));
+        }
+
+        #[test]
+        fn labels_never_panic_and_are_never_empty(n in any::<u32>()) {
+            prop_assert!(!Action::Button(n).label().is_empty());
+            prop_assert!(!Action::Special(n).label().is_empty());
+            prop_assert!(!Action::Key(n).label().is_empty());
+        }
+
+        #[test]
+        fn dpi_of_and_action_of_never_panic_on_any_dbus_value(v in dbus_value(), kind in any::<u32>()) {
+            let _ = dpi_of(&v);
+            let _ = action_of(kind, &v);
+        }
+
+        #[test]
+        fn action_of_maps_the_value_independent_kinds(v in dbus_value()) {
+            prop_assert_eq!(action_of(MACRO, &v), Action::Macro);
+            prop_assert_eq!(action_of(NONE, &v), Action::None);
+        }
+
+        #[test]
+        fn dpi_of_reads_a_u32_through_any_number_of_variants(n in any::<u32>(), depth in 0..5u8) {
+            let mut v = Value::U32(n);
+            for _ in 0..depth {
+                v = Value::Variant(Box::new(v));
+            }
+            prop_assert_eq!(dpi_of(&v), Some((n, false)));
+        }
+
+        #[test]
+        fn dpi_at_only_points_at_a_stage_the_profile_has(
+            indices in proptest::collection::vec(any::<u32>(), 0..8),
+            stage in any::<u8>(),
+        ) {
+            let path = OwnedObjectPath::try_from("/a").unwrap();
+            let prof = Profile {
+                path: path.clone(),
+                index: 0,
+                active: true,
+                resolutions: indices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &ix)| Resolution {
+                        path: path.clone(),
+                        index: ix,
+                        dpi: (i + 1) as u32 * 100,
+                        pair: false,
+                        allowed: vec![],
+                        active: false,
+                        default: false,
+                    })
+                    .collect(),
+                buttons: vec![],
+            };
+            if let Some(r) = prof.dpi_at(Some(stage)) {
+                prop_assert_eq!(r.index, stage as u32);
+            }
+        }
+    }
+}

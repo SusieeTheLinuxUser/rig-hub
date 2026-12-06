@@ -119,14 +119,26 @@ pub fn parse_upower(text: &str) -> Vec<PowerDevice> {
             }
             // "57%" or, in some locales, "57,5%"
             let percent: u8 = field("percentage:")?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
-            // with a coarse battery-level, UPower's percentage is only a guess
+            // With a coarse battery-level, UPower's percentage is only a guess, so the word
+            // is shown instead. `upower --dump` prints `battery-level:` from the BatteryLevel
+            // enum ("low", "critical", "normal", "high", "full", …) and older versions from
+            // WarningLevel ("discharging", "action", …) — the exact set differs by version,
+            // so accept any plain alphabetic word. "none"/"unknown" mean "no coarse level",
+            // and anything with digits or punctuation (e.g. "x%" from a truncated dump) is
+            // garbage: the numeric percent stands.
             let level = match field("battery-level:") {
-                Some(l) if !matches!(l, "none" | "unknown") => l.to_string(),
+                // (the is_empty check matters: "".chars().all(..) is vacuously true)
+                Some(l) if !l.is_empty() && !matches!(l, "none" | "unknown") && l.chars().all(|c| c.is_ascii_alphabetic()) => l.to_string(),
                 _ => format!("{percent}%"),
             };
+            // no model: the object name (e.g. "mouse_hidpp_battery_0") at least tells two
+            // apart. A path with no usable final component ("Device:/", "Device:") has no
+            // name at all: not a device.
+            let name = field("model:")
+                .filter(|m| !m.is_empty())
+                .or_else(|| path.rsplit('/').find(|s| !s.is_empty()))?;
             Some(PowerDevice {
-                // no model: the object name (e.g. "mouse_hidpp_battery_0") at least tells two apart
-                name: field("model:").filter(|m| !m.is_empty()).unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path)).to_string(),
+                name: name.to_string(),
                 level,
                 charging: field("state:") == Some("charging"),
             })
@@ -186,12 +198,15 @@ pub fn parse_amixer(text: &str) -> (Option<Level>, Option<Level>) {
 
 /// The card name out of /proc/asound/cards text (e.g. "Yeti" out of
 /// `  2 [Yeti           ]: USB-Audio - Blue Microphones Yeti`), for `amixer -c`.
+/// A line whose brackets are missing or empty ("[" with no "]" after it) is no
+/// card id: None, never the rest of the line.
 fn parse_cards(text: &str, name: &str) -> Option<String> {
     text.lines()
         .find(|l| l.contains(name))
-        .and_then(|l| l.split('[').nth(1))
-        .and_then(|l| l.split(']').next())
-        .map(|s| s.trim().to_string())
+        .and_then(|l| l.split_once('['))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(id, _)| id.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// ALSA card id whose description contains `name`, e.g. "Blue Microphones".
@@ -467,6 +482,45 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
     }
 
     #[test]
+    fn upower_rejects_a_path_without_a_usable_name() {
+        // "Device:/" has no final path component: no name, so not a device
+        assert_eq!(parse_upower("Device:/\n  percentage: 0\n"), Vec::<PowerDevice>::new());
+        assert_eq!(parse_upower("Device:\n  percentage: 0\n"), Vec::<PowerDevice>::new());
+        assert_eq!(parse_upower("Device: /\n  percentage: 0\n"), Vec::<PowerDevice>::new());
+        // a valid path keeps its last component as the name
+        let d = parse_upower("Device: /x\n  percentage: 0\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].name, "x");
+    }
+
+    #[test]
+    fn upower_ignores_a_garbage_coarse_level_and_keeps_the_percent() {
+        // battery-level "x%" is not a level UPower reports: the numeric percent stands
+        let d = parse_upower("Device: /x\n  percentage: 0\n  battery-level: x%\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].level, "0%");
+        let d = parse_upower("Device: /x\n  percentage: 55%\n  battery-level: 5%\n");
+        assert_eq!(d[0].level, "55%");
+        // the real coarse levels still win over the guessed percent: words from both the
+        // BatteryLevel enum (low/critical/normal/high/full) and the older WarningLevel
+        // (discharging/action) are kept, whatever the upower version prints
+        for word in ["low", "critical", "action", "discharging", "normal", "high", "full"] {
+            let d = parse_upower(&format!("Device: /x\n  percentage: 3%\n  battery-level: {word}\n"));
+            assert_eq!(d[0].level, word, "battery-level {word:?} must be kept");
+        }
+        // "none"/"unknown" mean no coarse level: the percent stands
+        for word in ["none", "unknown"] {
+            let d = parse_upower(&format!("Device: /x\n  percentage: 90%\n  battery-level: {word}\n"));
+            assert_eq!(d[0].level, "90%");
+        }
+        // an empty battery-level value is no level either (not an empty string)
+        let d = parse_upower("Device: /x\n  percentage: 55%\n  battery-level:\n");
+        assert_eq!(d[0].level, "55%");
+        let d = parse_upower("Device: /x\n  percentage: 55%\n  battery-level:   \n");
+        assert_eq!(d[0].level, "55%");
+    }
+
+    #[test]
     fn amixer_survives_junk_and_extra_spaces() {
         // extra spaces everywhere still parse
         let spaced = "Simple mixer control 'Mic',0\n  Limits:   Playback   0  -  20   Capture  0 - 22\n  Front Left:   Playback    11   [55%]   [on]    Capture    21   [95%]   [off]";
@@ -497,5 +551,229 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         assert_eq!(parse_cards(cards, "usb-0000"), None);
         assert_eq!(parse_cards(cards, "Gone"), None);
         assert_eq!(parse_cards("", "Yeti"), None);
+        // a line whose brackets hold nothing, or never close, is no card id
+        assert_eq!(parse_cards("[", ""), None);
+        assert_eq!(parse_cards("[!", ""), None, "no closing bracket: the rest of the line is not an id");
+        assert_eq!(parse_cards("  2 []: USB-Audio - Yeti\n", "Yeti"), None);
+        assert_eq!(parse_cards("  2 [   ]: USB-Audio - Yeti\n", "Yeti"), None);
+        assert_eq!(parse_cards("  2 [Yet", "Yet"), None);
+        // ...while a real id next to the name still parses, padding trimmed
+        assert_eq!(parse_cards("  2 [Yeti]: USB-Audio - Blue Microphones Yeti\n", "Yeti"), Some("Yeti".into()));
+        assert_eq!(parse_cards("  2 [ Yeti  ]: USB-Audio - Blue Microphones Yeti\n", "Yeti"), Some("Yeti".into()));
+        assert_eq!(parse_cards("  2 [ a ]: x\n", ""), Some("a".into()));
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use serde_json::Value as Json;
+
+    /// Arbitrary JSON of any shape, nested a few levels (bounded so shrinking stays sane).
+    fn json_tree() -> impl Strategy<Value = Json> {
+        let leaf = prop_oneof![
+            Just(Json::Null),
+            any::<bool>().prop_map(Json::Bool),
+            any::<i64>().prop_map(Json::from),
+            any::<f64>().prop_map(Json::from), // non-finite becomes Null, like serde_json does
+            "[A-Za-z0-9 _-]{0,12}".prop_map(Json::String),
+        ];
+        leaf.prop_recursive(4, 64, 8, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..5).prop_map(Json::Array),
+                proptest::collection::hash_map("[a-z]{1,8}", inner, 0..5).prop_map(|m| Json::Object(m.into_iter().collect())),
+            ]
+        })
+    }
+
+    /// Lines of amixer/upower-ish tokens (no whitespace within a line).
+    fn tool_lines() -> impl Strategy<Value = String> {
+        proptest::collection::vec("[A-Za-z0-9:%\\[\\]._/-]{0,16}", 0..40).prop_map(|l| l.join("\n"))
+    }
+
+    /// amixer-shaped lines with real whitespace between the fields, so `Limits:` windows
+    /// and channel values are actually exercised: tokens like "Limits:", "Playback 0 - 20",
+    /// "Mono: Playback 5 [55%] [on]", with varied values, switches and missing tokens.
+    fn amixer_lines() -> impl Strategy<Value = String> {
+        let token = prop_oneof![
+            Just("Limits:".to_string()),
+            Just("Playback".to_string()),
+            Just("Capture".to_string()),
+            Just("Front".to_string()),
+            Just("Left:".to_string()),
+            Just("Right:".to_string()),
+            Just("Mono:".to_string()),
+            Just("Simple".to_string()),
+            Just("mixer".to_string()),
+            Just("control".to_string()),
+            Just("-".to_string()),
+            Just("[on]".to_string()),
+            Just("[off]".to_string()),
+            any::<u32>().prop_map(|n| n.to_string()),
+            "[0-9]{0,3}%".prop_map(|p| format!("[{p}]")),
+            "[-0-9.a-zA-Z]{0,8}dB".prop_map(|d| format!("[{d}]")),
+            "[A-Za-z0-9',.:_]{0,10}".prop_map(|s| s),
+        ];
+        proptest::collection::vec(proptest::collection::vec(token, 1..14).prop_map(|t| t.join(" ")), 0..10)
+            .prop_map(|lines| lines.join("\n"))
+    }
+
+    /// Every device parse_upower returns has a usable name, and its level is either a
+    /// real u8 percent or a plain alphabetic coarse-level word (never "none"/"unknown"
+    /// and never garbage with digits or punctuation).
+    fn check_upower(devs: &[PowerDevice]) -> Result<(), proptest::test_runner::TestCaseError> {
+        for d in devs {
+            prop_assert!(!d.name.is_empty(), "empty device name in {:?}", d);
+            match d.level.strip_suffix('%') {
+                Some(p) => prop_assert!(p.parse::<u8>().is_ok(), "level {:?} is not a percent", d.level),
+                None => prop_assert!(
+                    !d.level.is_empty()
+                        && d.level.chars().all(|c| c.is_ascii_alphabetic())
+                        && !matches!(d.level.as_str(), "none" | "unknown"),
+                    "level {:?} is not a coarse level word UPower could report",
+                    d.level
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// upower-dump-shaped blocks: field lines, blocks separated by a blank line.
+    fn upower_blocks() -> impl Strategy<Value = String> {
+        let line = prop_oneof![
+            Just("Device: /org/freedesktop/UPower/devices/bat0".to_string()),
+            Just("Device: /org/freedesktop/UPower/devices/DisplayDevice".to_string()),
+            Just("Device:/".to_string()),
+            Just("Device:".to_string()),
+            Just("Device: /".to_string()),
+            Just("Device: /x".to_string()),
+            "percentage:[ ]?[0-9]{0,3}[%,]?".prop_map(|s| s),
+            "battery-level: [a-z%]{0,8}".prop_map(|s| s),
+            Just("state: charging".to_string()),
+            Just("state: discharging".to_string()),
+            "model: [A-Za-z0-9 ]{0,12}".prop_map(|s| s),
+            Just("online: yes".to_string()),
+            "[A-Za-z: ]{0,20}".prop_map(|s| s),
+        ];
+        proptest::collection::vec(proptest::collection::vec(line, 0..7).prop_map(|ls| ls.join("\n")), 0..5)
+            .prop_map(|blocks| blocks.join("\n\n"))
+    }
+
+    proptest! {
+        #[test]
+        fn parse_headset_never_panics_on_any_text(s in any::<String>()) {
+            let _ = parse_headset(&s);
+        }
+
+        #[test]
+        fn parse_headset_never_panics_on_any_json(v in json_tree()) {
+            let _ = parse_headset(&serde_json::to_string(&v).unwrap());
+        }
+
+        #[test]
+        fn parse_headset_output_never_panics(success in any::<bool>(), out in any::<String>(), err in any::<String>()) {
+            let _ = parse_headset_output(success, &out, &err);
+        }
+
+        #[test]
+        fn headset_battery_maps_the_status_string_not_a_guess(
+            status in prop_oneof![
+                Just("BATTERY_AVAILABLE".to_string()),
+                Just("BATTERY_CHARGING".to_string()),
+                Just("BATTERY_UNAVAILABLE".to_string()),
+                "[A-Z_]{3,20}",
+            ],
+            level in any::<i64>(),
+        ) {
+            let j = format!(r#"{{"devices":[{{"battery":{{"status":"{status}","level":{level}}}}}]}}"#);
+            let h = parse_headset(&j).unwrap().unwrap();
+            let expect = match status.as_str() {
+                "BATTERY_AVAILABLE" => u8::try_from(level).ok().map(Battery::Level).unwrap_or(Battery::Off),
+                "BATTERY_CHARGING" => Battery::Charging(u8::try_from(level).ok()),
+                _ => Battery::Off,
+            };
+            prop_assert_eq!(h.battery, expect, "status {:?} level {}", status, level);
+        }
+
+        #[test]
+        fn parse_upower_never_panics(text in any::<String>()) {
+            let _ = parse_upower(&text);
+        }
+
+        #[test]
+        fn parse_upower_never_panics_on_tool_shaped_text(text in tool_lines()) {
+            check_upower(&parse_upower(&text))?;
+        }
+
+        #[test]
+        fn parse_upower_never_panics_on_dump_shaped_blocks(text in upower_blocks()) {
+            check_upower(&parse_upower(&text))?;
+        }
+
+        #[test]
+        fn parse_amixer_never_panics(text in any::<String>()) {
+            let _ = parse_amixer(&text);
+        }
+
+        #[test]
+        fn parse_amixer_never_panics_on_tool_shaped_text(text in tool_lines()) {
+            let _ = parse_amixer(&text);
+        }
+
+        #[test]
+        fn parse_amixer_never_panics_on_structured_lines(text in amixer_lines()) {
+            let _ = parse_amixer(&text);
+        }
+
+        #[test]
+        fn parse_amixer_reads_a_generated_control_block(
+            pmax in any::<u32>(),
+            cmax in any::<u32>(),
+            pv in any::<u32>(),
+            cv in any::<u32>(),
+            psw in any::<bool>(),
+            csw in any::<bool>(),
+            with_play in any::<bool>(),
+            with_cap in any::<bool>(),
+        ) {
+            let mut limits = String::new();
+            if with_play {
+                limits += &format!("Playback 0 - {pmax} ");
+            }
+            if with_cap {
+                limits += &format!("Capture 0 - {cmax}");
+            }
+            let sw = |on: bool| if on { "[on]" } else { "[off]" };
+            let mut chan = String::new();
+            if with_play {
+                chan += &format!("Playback {pv} [50%] {} ", sw(psw));
+            }
+            if with_cap {
+                chan += &format!("Capture {cv} [50%] {}", sw(csw));
+            }
+            let text = format!("Simple mixer control 'Mic',0\n  Limits:{limits}\n  Mono: {chan}");
+            let (play, cap) = parse_amixer(&text);
+            // a generated Limits line always carries the max when the direction exists
+            let expect_play = with_play.then_some(Level { value: pv, max: pmax, on: psw });
+            let expect_cap = with_cap.then_some(Level { value: cv, max: cmax, on: csw });
+            prop_assert_eq!(play, expect_play);
+            prop_assert_eq!(cap, expect_cap);
+        }
+
+        #[test]
+        fn parse_cards_never_panics_and_returns_the_trimmed_bracket_id(text in any::<String>(), name in any::<String>()) {
+            // the card id is the trimmed text between the first [ and the next ] on the
+            // first line containing the name ("  2 [Yeti   ]: ..." -> "Yeti"); a missing
+            // or empty bracket pair is None, never the rest of the line
+            let expect = text
+                .lines()
+                .find(|l| l.contains(&name))
+                .and_then(|l| l.split_once('['))
+                .and_then(|(_, rest)| rest.split_once(']'))
+                .map(|(id, _)| id.trim().to_string())
+                .filter(|s| !s.is_empty());
+            prop_assert_eq!(parse_cards(&text, &name), expect);
+        }
     }
 }

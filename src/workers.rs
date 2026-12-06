@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 // --------------------------------------------------------------- settings
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: String,
@@ -1542,5 +1542,84 @@ mod tests {
         assert!(s.save_at(&p), "once writable, the save works again");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), serde_json::to_string_pretty(&s).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A Settings with only finite angles (JSON can't hold NaN; an overflow becomes ±inf,
+    /// which serializes to null and loads back as the default — covered separately).
+    fn any_settings() -> impl Strategy<Value = Settings> {
+        (
+            "[A-Za-z0-9 _-]{0,20}",
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            prop::option::of(proptest::collection::vec(any::<char>(), 0..20).prop_map(|cs| PathBuf::from(cs.into_iter().collect::<String>()))),
+            any::<f32>().prop_filter("finite", |f| f.is_finite()),
+            any::<u32>(),
+            any::<u32>(),
+        )
+            .prop_map(
+                |(theme, close_to_tray, notify_dpi, notify_battery, lcd_image, lcd_angle, sidetone, idle_minutes)| Settings {
+                    theme,
+                    close_to_tray,
+                    notify_dpi,
+                    notify_battery,
+                    lcd_image,
+                    lcd_angle,
+                    sidetone,
+                    idle_minutes,
+                },
+            )
+    }
+
+    /// load_from on one explicit path, so all cases of a test share one scratch dir.
+    fn load_bytes(tag: &str, bytes: &[u8]) -> Settings {
+        let dir = std::env::temp_dir().join(format!("rig-hub-prop-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, bytes).unwrap();
+        let s = Settings::load_from(&p);
+        let _ = std::fs::remove_dir_all(&dir);
+        s
+    }
+
+    proptest! {
+        #[test]
+        fn settings_load_never_panics_on_any_file_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
+            let s = load_bytes("bytes", &bytes);
+            // whatever came out must survive a save + load round-trip unchanged, except a
+            // non-finite angle (JSON overflow), which is a known corrupt value handled as 0°
+            if s.lcd_angle.is_finite() {
+                let dir = std::env::temp_dir().join(format!("rig-hub-prop-rt-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let p = dir.join("settings.json");
+                prop_assert!(s.save_at(&p));
+                prop_assert_eq!(Settings::load_from(&p), s);
+                let _ = std::fs::remove_dir_all(&dir);
+            } else {
+                prop_assert!(s.lcd_angle.is_infinite(), "load can only produce ±inf, never NaN");
+            }
+        }
+
+        #[test]
+        fn a_saved_settings_file_always_loads_back_equal(s in any_settings()) {
+            let dir = std::env::temp_dir().join(format!("rig-hub-prop-save-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("settings.json");
+            prop_assert!(s.save_at(&p));
+            prop_assert_eq!(Settings::load_from(&p), s);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_whole_valid_settings_json_loads_verbatim(s in any_settings()) {
+            let bytes = serde_json::to_vec(&s).unwrap();
+            prop_assert_eq!(load_bytes("json", &bytes), s);
+        }
     }
 }
