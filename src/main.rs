@@ -847,10 +847,12 @@ fn toasts(ctx: &egui::Context, p: &Palette, st: &mut State) {
                     });
                 }
                 if let Some(t) = &mut st.toast {
-                    // a new Area runs this callback in an invisible sizing pass first:
-                    // only a visible paint counts as displayed
-                    if ui.is_visible() {
+                    // a new Area runs this callback in an invisible sizing pass first: only a
+                    // visible paint counts as displayed, and the first display starts the
+                    // readable lifetime (a toast created while hidden to tray must not flash)
+                    if ui.is_visible() && !t.shown {
                         t.shown = true;
+                        t.at = Instant::now();
                     }
                     let (icon, c) = if t.error { ("⚠", p.bad) } else { ("✔", p.good) };
                     ui.horizontal(|ui| {
@@ -1854,9 +1856,10 @@ mod tests {
         let shown_old = super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: true };
         assert!(super::toast_expired(&shown_old, false));
         assert!(!super::toast_expired(&shown_old, true));
-        // a fresh toast does not expire
-        let fresh = super::workers::Toast { text: "ok".into(), error: false, at: std::time::Instant::now(), shown: true };
-        assert!(!super::toast_expired(&fresh, false));
+        // a toast first displayed just now (e.g. created while hidden to tray) has a full
+        // readable lifetime ahead of it
+        let shown_fresh = super::workers::Toast { text: "upload failed".into(), error: true, at: std::time::Instant::now(), shown: true };
+        assert!(!super::toast_expired(&shown_fresh, false));
     }
 }
 
