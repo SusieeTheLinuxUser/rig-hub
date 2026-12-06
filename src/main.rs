@@ -1040,9 +1040,17 @@ impl App {
     fn pick_lcd_image(&mut self) {
         // `self.pick` is consumed on the next frame, after that frame's `uploading` gate was
         // read, so re-check under the lock: no second upload while one is still pending
-        if !lcd_queue_open(&self.st.lock().unwrap()) {
+        let mut st = self.st.lock().unwrap();
+        if !lcd_queue_open(&st) {
+            // the click is rejected on purpose, but it must not disappear silently
+            st.toast = Some(Toast {
+                text: "Already uploading to the LCD — wait for it to finish.".into(),
+                error: false,
+                at: Instant::now(),
+            });
             return;
         }
+        drop(st);
         let Some(path) = rfd::FileDialog::new()
             .set_title("Pick an image or GIF for the cooler")
             .add_filter("Images and GIFs", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
