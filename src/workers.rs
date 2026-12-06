@@ -248,6 +248,10 @@ pub struct State {
     /// cleared by the cooler worker in the same update that stores the result, so rotation
     /// and image picking never read a stale `lcd_angle` (`busy` is shared with the mouse).
     pub lcd_pending: bool,
+    /// the cooler worker has taken the pending upload off the channel and is running it. A
+    /// worker crash clears `lcd_pending` only then; an upload still queued survives the
+    /// restart and keeps the controls locked until it's done.
+    pub lcd_running: bool,
     pub toast: Option<Toast>,
     /// newest release tag, when GitHub has one this build doesn't (checked once at startup)
     pub update: Option<String>,
@@ -361,18 +365,23 @@ fn go<C: Send + 'static>(
     tx
 }
 
+fn cooler_reset(s: &mut State) {
+    s.cooler = Dev::Missing("The cooler worker crashed; restarting it.".into());
+    // the crashed upload is gone; one still queued runs after the restart and clears it then
+    if std::mem::take(&mut s.lcd_running) {
+        s.lcd_pending = false;
+    }
+    if s.busy == Some(LCD_BUSY) {
+        s.busy = None;
+    }
+}
+
 pub fn spawn(st: Shared, ctx: Context) -> Workers {
     let cooler = go(
         "cooler",
         &st,
         &ctx,
-        |s| {
-            s.cooler = Dev::Missing("The cooler worker crashed; restarting it.".into());
-            s.lcd_pending = false;
-            if s.busy == Some(LCD_BUSY) {
-                s.busy = None;
-            }
-        },
+        cooler_reset,
         cooler,
     );
     #[cfg(target_os = "linux")]
@@ -495,7 +504,10 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                 r.map(|()| "Showing liquid temperature")
             }
             CoolerCmd::Show(path, angle) => {
-                update(&st, &ctx, |s| s.busy = Some(LCD_BUSY));
+                update(&st, &ctx, |s| {
+                    s.busy = Some(LCD_BUSY);
+                    s.lcd_running = true;
+                });
                 let gif = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
                 let r = if gif { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
                 // one update, so the UI never sees the controls free with the old image/angle
@@ -506,6 +518,7 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                         s.busy = None;
                     }
                     s.lcd_pending = false;
+                    s.lcd_running = false;
                 });
                 r.map(|()| "LCD updated")
             }
@@ -859,6 +872,19 @@ fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooler_crash_keeps_a_queued_upload_pending() {
+        // crash while the upload runs: it's gone, so the controls unlock
+        let mut s = State { lcd_pending: true, lcd_running: true, busy: Some(LCD_BUSY), ..Default::default() };
+        cooler_reset(&mut s);
+        assert!(!s.lcd_pending && !s.lcd_running && s.busy.is_none());
+        // crash before the worker took it: it still runs after the restart, so stay locked
+        let mut s = State { lcd_pending: true, busy: Some(MOUSE_BUSY), ..Default::default() };
+        cooler_reset(&mut s);
+        assert!(s.lcd_pending, "a queued upload must keep the controls locked across a restart");
+        assert_eq!(s.busy, Some(MOUSE_BUSY), "the mouse's marker is not ours to clear");
+    }
 
     /// writes a temp file that looks left behind by a crash: older than `STALE_TMP`
     fn write_stale(p: &Path) {
