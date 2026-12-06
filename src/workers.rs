@@ -477,8 +477,10 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             Err(RecvTimeoutError::Disconnected) => return,
         };
         let Some(k) = &kraken else {
-            // the command is dropped, so no upload is pending any more
-            update(&st, &ctx, |s| s.lcd_pending = false);
+            // a dropped upload is no longer pending; other dropped commands leave a queued one alone
+            if matches!(cmd, CoolerCmd::Show(..)) {
+                update(&st, &ctx, |s| s.lcd_pending = false);
+            }
             continue;
         };
         let r = match cmd {
