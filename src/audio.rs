@@ -31,6 +31,8 @@ pub enum Battery {
     Level(u8),
     Charging(Option<u8>),
     Off,
+    /// available but no usable level (headsetcontrol's -1, missing, or out of range)
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,10 +52,10 @@ pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
     let battery = match d["battery"]["status"].as_str() {
         // headsetcontrol uses -1 for "unknown" (and a missing or huge level isn't a
         // percent). Mapping those to 0% fires the low-battery warning for a headset
-        // that never reported a charge.
+        // that never reported a charge, and to Off mislabels it as powered off.
         Some("BATTERY_AVAILABLE") => match level {
             Some(n) => Battery::Level(n),
-            None => Battery::Off,
+            None => Battery::Unknown,
         },
         Some("BATTERY_CHARGING") => Battery::Charging(level),
         _ => Battery::Off,
@@ -271,15 +273,15 @@ mod tests {
         // an out-of-range level must not be truncated into a plausible one, and it
         // must not become 0% either: that is a real empty battery and warns
         let absurd = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":300}}]}"#;
-        assert_eq!(parse_headset(absurd).unwrap().unwrap().battery, Battery::Off);
+        assert_eq!(parse_headset(absurd).unwrap().unwrap().battery, Battery::Unknown);
         let negative = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":-7}}]}"#;
-        assert_eq!(parse_headset(negative).unwrap().unwrap().battery, Battery::Off);
+        assert_eq!(parse_headset(negative).unwrap().unwrap().battery, Battery::Unknown);
         // 0% is a real reading and stays one
         let empty = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":0}}]}"#;
         assert_eq!(parse_headset(empty).unwrap().unwrap().battery, Battery::Level(0));
         // available but no level yet (headsetcontrol's -1 / omitted percent)
         let unknown = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":-1}}]}"#;
-        assert_eq!(parse_headset(unknown).unwrap().unwrap().battery, Battery::Off);
+        assert_eq!(parse_headset(unknown).unwrap().unwrap().battery, Battery::Unknown);
     }
 
     #[test]
@@ -403,7 +405,7 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         assert_eq!(h.name, "Y");
         // a level of the wrong type is unknown, never 0% (that would warn "battery low")
         let h = parse_headset(r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":"48"}}]}"#).unwrap().unwrap();
-        assert_eq!(h.battery, Battery::Off);
+        assert_eq!(h.battery, Battery::Unknown);
         // charging keeps a real level; with several devices the first one wins
         let h = parse_headset(
             r#"{"devices":[{"battery":{"status":"BATTERY_CHARGING","level":55}},{"battery":{"status":"BATTERY_AVAILABLE","level":10}}]}"#,
@@ -459,7 +461,7 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         assert!(parse_headset(&format!("{real}\ntrailing junk")).is_err());
         // a level far out of range (65535) doesn't fit a byte: unknown, never 0%
         let h = parse_headset(r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":65535}}]}"#).unwrap().unwrap();
-        assert_eq!(h.battery, Battery::Off);
+        assert_eq!(h.battery, Battery::Unknown);
         // a devices array of the wrong type: no device
         assert_eq!(parse_headset(r#"{"devices":3}"#).unwrap(), None);
     }
@@ -689,7 +691,7 @@ mod prop_tests {
             let j = format!(r#"{{"devices":[{{"battery":{{"status":"{status}","level":{level}}}}}]}}"#);
             let h = parse_headset(&j).unwrap().unwrap();
             let expect = match status.as_str() {
-                "BATTERY_AVAILABLE" => u8::try_from(level).ok().map(Battery::Level).unwrap_or(Battery::Off),
+                "BATTERY_AVAILABLE" => u8::try_from(level).ok().map(Battery::Level).unwrap_or(Battery::Unknown),
                 "BATTERY_CHARGING" => Battery::Charging(u8::try_from(level).ok()),
                 _ => Battery::Off,
             };
