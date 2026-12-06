@@ -290,6 +290,7 @@ fn status_rows(st: &State) -> Vec<(String, String)> {
                 audio::Battery::Charging(Some(p)) => format!("{p}% ⚡"),
                 audio::Battery::Charging(None) => "charging ⚡".into(),
                 audio::Battery::Off => "off".into(),
+                audio::Battery::Unknown => "unknown".into(),
             },
             // still looking, or headsetcontrol found nothing: not "off"
             // ("off" is a headset that answered and has no battery)
@@ -345,6 +346,7 @@ fn status_path() -> Option<PathBuf> {
 fn write_status(st: &State, rows: &[(String, String)]) -> bool {
     let panel = match st.headset.ok().map(|h| &h.battery) {
         Some(audio::Battery::Level(p) | audio::Battery::Charging(Some(p))) => format!("{p}%"),
+        Some(audio::Battery::Unknown) => "unknown".to_string(),
         _ => String::new(),
     };
     // nowhere to write yet: false, so the next refresh tries again
@@ -916,6 +918,7 @@ impl App {
                     audio::Battery::Level(n) => format!("🎧 {n}%"),
                     audio::Battery::Charging(_) => "🎧 charging".into(),
                     audio::Battery::Off => "🎧 off".into(),
+                    audio::Battery::Unknown => "🎧 unknown".into(),
                 };
                 ui.label(RichText::new(text).small().color(p.sub));
             }
@@ -1430,6 +1433,7 @@ impl App {
             audio::Battery::Level(n) => (format!("{n}%"), "on battery".to_string(), Some(n)),
             audio::Battery::Charging(n) => (n.map_or("⚡".into(), |n| format!("{n}%")), "charging".into(), n),
             audio::Battery::Off => ("off".into(), "turned off or out of range".into(), None),
+            audio::Battery::Unknown => ("unknown".into(), "no level reported".into(), None),
         };
         let color = match level {
             Some(n) if n <= 15 => p.bad,

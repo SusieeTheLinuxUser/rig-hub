@@ -996,6 +996,9 @@ mod tests {
         assert_eq!(battery_warn(&Charging(Some(80)), false), (false, false));
         // anything else leaves the flag alone
         assert_eq!(battery_warn(&Off, true), (false, true));
+        // an unknown level never notifies, but a real 0% still warns
+        assert_eq!(battery_warn(&Unknown, false), (false, false));
+        assert_eq!(battery_warn(&Level(0), false), (true, true));
         assert_eq!(battery_warn(&Off, false), (false, false));
     }
 
