@@ -1039,13 +1039,21 @@ impl App {
 
     fn pick_lcd_image(&mut self) {
         // `self.pick` is consumed on the next frame, after that frame's `uploading` gate was
-        // read, so re-check under the lock: no second upload while one is still pending
-        if !lcd_queue_open(&self.st.lock().unwrap()) {
-            // keep the request instead of dropping it: the dialog opens on a later frame,
-            // once the pending upload has finished and cleared lcd_pending
+        // read, so re-check under the lock and keep the request until the picker is ready:
+        // no second upload while one is pending, and no dialog while the cooler is gone
+        let mut st = self.st.lock().unwrap();
+        if !picker_ready(&st) {
+            drop(st);
             self.pick = true;
             return;
         }
+        // an upload-error toast must not expire while the modal dialog blocks rendering
+        if let Some(t) = &mut st.toast
+            && t.error
+        {
+            t.at = Instant::now();
+        }
+        drop(st);
         let Some(path) = rfd::FileDialog::new()
             .set_title("Pick an image or GIF for the cooler")
             .add_filter("Images and GIFs", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
@@ -1058,7 +1066,18 @@ impl App {
         self.preview = None;
         // the worker stores the image once the upload has succeeded
         let mut st = self.st.lock().unwrap();
-        st.lcd_pending = self.w.cooler.send(CoolerCmd::Show(path, st.settings.lcd_angle)).is_ok();
+        match self.w.cooler.send(CoolerCmd::Show(path, st.settings.lcd_angle)) {
+            Ok(()) => st.lcd_pending = true,
+            Err(_) => {
+                // the selection must not disappear silently when the cooler is unreachable
+                st.lcd_pending = false;
+                st.toast = Some(Toast {
+                    text: "Cooler is not connected; the image was not uploaded.".into(),
+                    error: true,
+                    at: Instant::now(),
+                });
+            }
+        }
     }
 
     /// Round preview of what the LCD will show.
@@ -1105,10 +1124,10 @@ impl App {
 /// Fold a rotation into the slider's [-180, 180]. `rem_euclid` alone maps +180
 /// onto -180, so a clockwise step from 90° jumps the knob to the opposite end.
 /// A positive input keeps +180. A non-finite angle (corrupt settings) is 0°.
-/// Gate for queueing another LCD upload. Rotation and picking read it from the frame's state;
-/// the picker re-checks it under the lock because its click is consumed one frame later.
-fn lcd_queue_open(st: &State) -> bool {
-    !st.lcd_pending
+/// Gate for opening the image picker: no LCD upload pending, and the cooler connected.
+/// The picker re-checks this under the lock because its click is consumed one frame later.
+fn picker_ready(st: &State) -> bool {
+    !st.lcd_pending && matches!(st.cooler, Dev::Ok(_))
 }
 
 fn wrap_angle(a: f32) -> f32 {
@@ -1785,12 +1804,15 @@ mod tests {
 
     #[test]
     fn a_pending_upload_keeps_the_lcd_queue_locked() {
-        let pending = super::State {
-            lcd_pending: true,
-            ..Default::default()
-        };
-        assert!(!super::lcd_queue_open(&pending));
-        assert!(super::lcd_queue_open(&super::State::default()));
+        let cooler = || super::Dev::Ok(super::workers::Cooler { name: "Kraken", brightness: 100 });
+        // an upload in flight blocks the picker even with the cooler connected
+        let pending = super::State { lcd_pending: true, cooler: cooler(), ..Default::default() };
+        assert!(!super::picker_ready(&pending));
+        // no cooler connected (default Dev::Loading, or Missing after a disconnect)
+        assert!(!super::picker_ready(&super::State::default()));
+        assert!(!super::picker_ready(&super::State { cooler: super::Dev::Missing("gone".into()), ..Default::default() }));
+        // neither pending nor disconnected: the picker may open
+        assert!(super::picker_ready(&super::State { cooler: cooler(), ..Default::default() }));
     }
 }
 
