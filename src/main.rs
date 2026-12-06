@@ -1038,6 +1038,11 @@ impl App {
     }
 
     fn pick_lcd_image(&mut self) {
+        // `self.pick` is consumed on the next frame, after that frame's `uploading` gate was
+        // read, so re-check under the lock: no second upload while one is still pending
+        if !lcd_queue_open(&self.st.lock().unwrap()) {
+            return;
+        }
         let Some(path) = rfd::FileDialog::new()
             .set_title("Pick an image or GIF for the cooler")
             .add_filter("Images and GIFs", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
@@ -1097,6 +1102,12 @@ impl App {
 /// Fold a rotation into the slider's [-180, 180]. `rem_euclid` alone maps +180
 /// onto -180, so a clockwise step from 90° jumps the knob to the opposite end.
 /// A positive input keeps +180. A non-finite angle (corrupt settings) is 0°.
+/// Gate for queueing another LCD upload. Rotation and picking read it from the frame's state;
+/// the picker re-checks it under the lock because its click is consumed one frame later.
+fn lcd_queue_open(st: &State) -> bool {
+    !st.lcd_pending
+}
+
 fn wrap_angle(a: f32) -> f32 {
     if !a.is_finite() {
         return 0.0;
@@ -1767,6 +1778,16 @@ mod tests {
         );
         // no home and no runtime dir: the shared temp dir is the last resort
         assert_eq!(super::socket_path_in(None, temp.clone()), temp.join("rig-hub.sock"));
+    }
+
+    #[test]
+    fn a_pending_upload_keeps_the_lcd_queue_locked() {
+        let pending = super::State {
+            lcd_pending: true,
+            ..Default::default()
+        };
+        assert!(!super::lcd_queue_open(&pending));
+        assert!(super::lcd_queue_open(&super::State::default()));
     }
 }
 
