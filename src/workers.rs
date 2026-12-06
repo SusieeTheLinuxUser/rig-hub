@@ -151,8 +151,12 @@ fn settings_target(path: &Path) -> Option<PathBuf> {
 
 /// A crash mid-write leaves `settings.tmp.<pid>` next to settings.json forever (that's
 /// write_atomic's per-process temp name, main.rs `tmp_path`). On load, sweep the ones whose
-/// pid isn't ours — ours may belong to a write happening right now. Only that exact name
-/// pattern is touched: same stem, `.tmp.`, a numeric pid, a regular file.
+/// pid isn't ours — ours may belong to a write happening right now. Another pid may be a
+/// second instance saving right now too (no exclusive access), so only files untouched for
+/// a minute go; a save takes milliseconds. Only that exact name pattern is touched: same
+/// stem, `.tmp.`, a numeric pid, a regular file.
+const STALE_TMP: Duration = Duration::from_secs(60);
+
 fn clean_tmp(path: &Path) {
     let Some(stem) = path.file_stem() else { return };
     let prefix = format!("{}.tmp.", stem.to_string_lossy());
@@ -162,7 +166,8 @@ fn clean_tmp(path: &Path) {
         let Some(pid) = e.file_name().to_string_lossy().strip_prefix(&prefix).and_then(|p| p.parse::<u32>().ok()) else { continue };
         if pid != me {
             // regular files only: never a directory or a symlink that happens to match
-            if e.file_type().is_ok_and(|t| t.is_file()) {
+            let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE_TMP));
+            if old && e.file_type().is_ok_and(|t| t.is_file()) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -239,6 +244,10 @@ pub struct State {
     pub batteries: Vec<audio::PowerDevice>,
     pub mic: Dev<Mic>,
     pub busy: Option<&'static str>,
+    /// an LCD image/rotation upload is queued or running. Set by the UI when it sends one,
+    /// cleared by the cooler worker in the same update that stores the result, so rotation
+    /// and image picking never read a stale `lcd_angle` (`busy` is shared with the mouse).
+    pub lcd_pending: bool,
     pub toast: Option<Toast>,
     /// newest release tag, when GitHub has one this build doesn't (checked once at startup)
     pub update: Option<String>,
@@ -359,6 +368,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         &ctx,
         |s| {
             s.cooler = Dev::Missing("The cooler worker crashed; restarting it.".into());
+            s.lcd_pending = false;
             if s.busy == Some(LCD_BUSY) {
                 s.busy = None;
             }
@@ -466,7 +476,11 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let Some(k) = &kraken else { continue };
+        let Some(k) = &kraken else {
+            // the command is dropped, so no upload is pending any more
+            update(&st, &ctx, |s| s.lcd_pending = false);
+            continue;
+        };
         let r = match cmd {
             CoolerCmd::Brightness(pct) => {
                 let r = k.set_brightness(pct);
@@ -482,9 +496,15 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                 update(&st, &ctx, |s| s.busy = Some(LCD_BUSY));
                 let gif = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
                 let r = if gif { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
-                update(&st, &ctx, |s| s.busy = None);
-                update(&st, &ctx, |s| lcd_done(s, &r, Some(path.clone())));
-                update(&st, &ctx, |s| angle_done(s, &r, angle));
+                // one update, so the UI never sees the controls free with the old image/angle
+                update(&st, &ctx, |s| {
+                    lcd_done(s, &r, Some(path.clone()));
+                    angle_done(s, &r, angle);
+                    if s.busy == Some(LCD_BUSY) {
+                        s.busy = None;
+                    }
+                    s.lcd_pending = false;
+                });
                 r.map(|()| "LCD updated")
             }
         };
@@ -602,8 +622,13 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     MouseCmd::Activate(path, iface) => rb.set_active(path, iface),
                     };
                 let r = r.and_then(|()| rb.commit(&device));
-                update(&st, &ctx, |s| s.busy = None);
-                update(&st, &ctx, |s| mouse_done(s, &r, &cmd));
+                update(&st, &ctx, |s| {
+                    // only our own marker: an LCD upload may have set it meanwhile
+                    if s.busy == Some(MOUSE_BUSY) {
+                        s.busy = None;
+                    }
+                    mouse_done(s, &r, &cmd);
+                });
                 report(&st, &ctx, r, "Saved to the mouse");
                 reload = true;
                 last = None;
@@ -832,6 +857,13 @@ fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// writes a temp file that looks left behind by a crash: older than `STALE_TMP`
+    fn write_stale(p: &Path) {
+        std::fs::write(p, "stale").unwrap();
+        let old = std::time::SystemTime::now() - STALE_TMP * 2;
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
+    }
 
     #[test]
     fn battery_warn_notifies_once_at_15_and_rearms_above_20_or_on_charging() {
@@ -1292,8 +1324,8 @@ mod tests {
         std::fs::write(&target, r#"{"theme":"Nord"}"#).unwrap();
         let link = cfg.join("settings.json");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        std::fs::write(dots.join("target.tmp.999999"), "stale").unwrap();
-        std::fs::write(cfg.join("settings.tmp.999999"), "keep").unwrap();
+        write_stale(&dots.join("target.tmp.999999"));
+        write_stale(&cfg.join("settings.tmp.999999"));
         let s = Settings::load_from(&link);
         assert!(s.theme == "Nord");
         assert!(!dots.join("target.tmp.999999").exists(), "stale temp beside the target is removed");
@@ -1350,14 +1382,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
         std::fs::write(&p, r#"{"theme":"Nord"}"#).unwrap();
-        std::fs::write(dir.join("settings.tmp.999999"), "stale").unwrap(); // another process
-        std::fs::write(dir.join(format!("settings.tmp.{}", std::process::id())), "ours").unwrap(); // a live write
+        write_stale(&dir.join("settings.tmp.999999")); // another process, long gone
+        std::fs::write(dir.join("settings.tmp.555555"), "live").unwrap(); // another instance saving right now
+        write_stale(&dir.join(format!("settings.tmp.{}", std::process::id()))); // ours: a live write
         std::fs::write(dir.join("settings.json.bak"), "keep").unwrap(); // not the pattern
         std::fs::write(dir.join("settings.tmp.txt"), "keep").unwrap(); // suffix isn't a pid
         std::fs::create_dir_all(dir.join("settings.tmp.888888")).unwrap(); // a directory, not a file
         let s = Settings::load_from(&p);
         assert!(s.theme == "Nord");
         assert!(!dir.join("settings.tmp.999999").exists(), "a stale pid's temp file must be removed on load");
+        assert!(dir.join("settings.tmp.555555").exists(), "a fresh temp file may belong to another instance's save");
         assert!(dir.join(format!("settings.tmp.{}", std::process::id())).exists(), "our own pid's temp file belongs to a live write");
         assert!(dir.join("settings.json.bak").exists(), "only the exact settings.tmp.<pid> pattern is touched");
         assert!(dir.join("settings.tmp.txt").exists(), "a non-pid suffix is not the pattern");
@@ -1372,7 +1406,7 @@ mod tests {
         }
         // also swept when settings.json itself is unparseable (the same load path)
         std::fs::write(&p, "banana").unwrap();
-        std::fs::write(dir.join("settings.tmp.777777"), "stale").unwrap();
+        write_stale(&dir.join("settings.tmp.777777"));
         let _ = Settings::load_from(&p);
         assert!(!dir.join("settings.tmp.777777").exists());
         let _ = std::fs::remove_dir_all(&dir);
