@@ -847,7 +847,11 @@ fn toasts(ctx: &egui::Context, p: &Palette, st: &mut State) {
                     });
                 }
                 if let Some(t) = &mut st.toast {
-                    t.shown = true;
+                    // a new Area runs this callback in an invisible sizing pass first:
+                    // only a visible paint counts as displayed
+                    if ui.is_visible() {
+                        t.shown = true;
+                    }
                     let (icon, c) = if t.error { ("⚠", p.bad) } else { ("✔", p.good) };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(icon).color(c));
@@ -1840,13 +1844,18 @@ mod tests {
     }
 
     #[test]
-    fn a_toast_does_not_expire_while_busy() {
+    fn a_toast_expires_only_after_it_was_shown_and_idle() {
         let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
-        // an old error toast survives while busy (it renders below the spinner) and expires when idle
-        let t = super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: false };
-        assert!(!super::toast_expired(&t, true));
-        assert!(super::toast_expired(&t, false));
-        let fresh = super::workers::Toast { text: "ok".into(), error: false, at: std::time::Instant::now(), shown: false };
+        // an undisplayed error is never expired, even when idle (reopen from tray must show it)
+        let unseen = super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: false };
+        assert!(!super::toast_expired(&unseen, false));
+        assert!(!super::toast_expired(&unseen, true));
+        // once displayed, it expires when idle past its lifetime, but not while busy
+        let shown_old = super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: true };
+        assert!(super::toast_expired(&shown_old, false));
+        assert!(!super::toast_expired(&shown_old, true));
+        // a fresh toast does not expire
+        let fresh = super::workers::Toast { text: "ok".into(), error: false, at: std::time::Instant::now(), shown: true };
         assert!(!super::toast_expired(&fresh, false));
     }
 }

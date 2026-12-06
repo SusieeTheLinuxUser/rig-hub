@@ -280,10 +280,11 @@ fn update(st: &Shared, ctx: &Context, f: impl FnOnce(&mut State)) {
     ctx.request_repaint();
 }
 
-/// A toast expires only while idle: while `busy` is set the toast renders below the spinner,
-/// so it must not expire unseen (an upload error stays visible through a long upload).
+/// A toast expires only once it has been displayed (`shown`, set on a visible paint) and only
+/// while idle: while `busy` is set the toast renders below the spinner, so it must not expire
+/// unseen (an upload error stays visible through a long upload or a tray-hidden window).
 pub fn toast_expired(t: &Toast, busy: bool) -> bool {
-    !busy && t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })
+    !busy && t.shown && t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })
 }
 
 /// Set a toast. An error that has not been displayed yet is preserved: the new message is
