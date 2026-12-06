@@ -34,3 +34,6 @@ codegen-units = 1
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 hidapi = "2.6"
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }

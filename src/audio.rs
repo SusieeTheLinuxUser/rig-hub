@@ -186,12 +186,15 @@ pub fn parse_amixer(text: &str) -> (Option<Level>, Option<Level>) {
 
 /// The card name out of /proc/asound/cards text (e.g. "Yeti" out of
 /// `  2 [Yeti           ]: USB-Audio - Blue Microphones Yeti`), for `amixer -c`.
+/// A line whose brackets are missing or empty ("[" with no "]" after it) is no
+/// card id: None, never the rest of the line.
 fn parse_cards(text: &str, name: &str) -> Option<String> {
     text.lines()
         .find(|l| l.contains(name))
-        .and_then(|l| l.split('[').nth(1))
-        .and_then(|l| l.split(']').next())
-        .map(|s| s.trim().to_string())
+        .and_then(|l| l.split_once('['))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(id, _)| id.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// ALSA card id whose description contains `name`, e.g. "Blue Microphones".
@@ -497,5 +500,115 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         assert_eq!(parse_cards(cards, "usb-0000"), None);
         assert_eq!(parse_cards(cards, "Gone"), None);
         assert_eq!(parse_cards("", "Yeti"), None);
+        // a line whose brackets hold nothing, or never close, is no card id
+        assert_eq!(parse_cards("[", ""), None);
+        assert_eq!(parse_cards("[!", ""), None, "no closing bracket: the rest of the line is not an id");
+        assert_eq!(parse_cards("  2 []: USB-Audio - Yeti\n", "Yeti"), None);
+        assert_eq!(parse_cards("  2 [   ]: USB-Audio - Yeti\n", "Yeti"), None);
+        assert_eq!(parse_cards("  2 [Yet", "Yet"), None);
+        // ...while a real id next to the name still parses
+        assert_eq!(parse_cards("  2 [Yeti]: USB-Audio - Blue Microphones Yeti\n", "Yeti"), Some("Yeti".into()));
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use serde_json::Value as Json;
+
+    /// Arbitrary JSON of any shape, nested a few levels (bounded so shrinking stays sane).
+    fn json_tree() -> impl Strategy<Value = Json> {
+        let leaf = prop_oneof![
+            Just(Json::Null),
+            any::<bool>().prop_map(Json::Bool),
+            any::<i64>().prop_map(Json::from),
+            any::<f64>().prop_map(Json::from), // non-finite becomes Null, like serde_json does
+            "[A-Za-z0-9 _-]{0,12}".prop_map(Json::String),
+        ];
+        leaf.prop_recursive(4, 64, 8, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..5).prop_map(Json::Array),
+                proptest::collection::hash_map("[a-z]{1,8}", inner, 0..5).prop_map(|m| Json::Object(m.into_iter().collect())),
+            ]
+        })
+    }
+
+    /// Lines of amixer/upower-ish tokens.
+    fn tool_lines() -> impl Strategy<Value = String> {
+        proptest::collection::vec("[A-Za-z0-9:%\\[\\]._/-]{0,16}", 0..40).prop_map(|l| l.join("\n"))
+    }
+
+    proptest! {
+        #[test]
+        fn parse_headset_never_panics_on_any_text(s in any::<String>()) {
+            let _ = parse_headset(&s);
+        }
+
+        #[test]
+        fn parse_headset_never_panics_on_any_json(v in json_tree()) {
+            let _ = parse_headset(&serde_json::to_string(&v).unwrap());
+        }
+
+        #[test]
+        fn parse_headset_output_never_panics(success in any::<bool>(), out in any::<String>(), err in any::<String>()) {
+            let _ = parse_headset_output(success, &out, &err);
+        }
+
+        #[test]
+        fn headset_battery_maps_the_status_string_not_a_guess(
+            status in prop_oneof![
+                Just("BATTERY_AVAILABLE".to_string()),
+                Just("BATTERY_CHARGING".to_string()),
+                Just("BATTERY_UNAVAILABLE".to_string()),
+                "[A-Z_]{3,20}",
+            ],
+            level in any::<i64>(),
+        ) {
+            let j = format!(r#"{{"devices":[{{"battery":{{"status":"{status}","level":{level}}}}}]}}"#);
+            let h = parse_headset(&j).unwrap().unwrap();
+            let expect = match status.as_str() {
+                "BATTERY_AVAILABLE" => u8::try_from(level).ok().map(Battery::Level).unwrap_or(Battery::Off),
+                "BATTERY_CHARGING" => Battery::Charging(u8::try_from(level).ok()),
+                _ => Battery::Off,
+            };
+            prop_assert_eq!(h.battery, expect, "status {:?} level {}", status, level);
+        }
+
+        #[test]
+        fn parse_upower_never_panics(text in any::<String>()) {
+            let _ = parse_upower(&text);
+        }
+
+        #[test]
+        fn parse_upower_never_panics_on_tool_shaped_text(text in tool_lines()) {
+            let devs = parse_upower(&text);
+            for d in &devs {
+                prop_assert!(!d.name.is_empty());
+                // a percent level is always a real u8 percent, never a truncated one
+                if let Some(p) = d.level.strip_suffix('%') {
+                    prop_assert!(p.parse::<u8>().is_ok(), "level {:?} is not a percent", d.level);
+                }
+            }
+        }
+
+        #[test]
+        fn parse_amixer_never_panics(text in any::<String>()) {
+            let _ = parse_amixer(&text);
+        }
+
+        #[test]
+        fn parse_amixer_never_panics_on_tool_shaped_text(text in tool_lines()) {
+            let _ = parse_amixer(&text);
+        }
+
+        #[test]
+        fn parse_cards_never_panics(text in any::<String>(), name in any::<String>()) {
+            if let Some(card) = parse_cards(&text, &name) {
+                // the card id is the text between [ ] on a line containing the name
+                let needle = format!("[{card}]");
+                prop_assert!(text.lines().any(|l| l.contains(&name) && l.contains(&needle)));
+            }
+        }
     }
 }

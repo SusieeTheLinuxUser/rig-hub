@@ -282,34 +282,38 @@ fn bulk_write(ep: &mut nusb::Endpoint<Bulk, Out>, data: Vec<u8>) -> Result<()> {
 }
 
 /// Where to put `pages` of data for bucket `index`; None = memory full, wipe and restart.
-/// Straight port of liquidctl's `_get_bucket_memory_offset`.
+/// Straight port of liquidctl's `_get_bucket_memory_offset`. The bucket table comes from
+/// the device, so every read is bounds-checked and the offset math saturates: a corrupt
+/// table must yield None (wipe and restart) or an offset that fits, never a panic or an
+/// offset past the end of the LCD's memory.
 fn memory_offset(buckets: &[[u8; REPORT]], index: usize, pages: usize) -> Option<[u8; 2]> {
-    let cur = &buckets[index];
+    let cur = buckets.get(index)?;
     let field = |b: &[u8; REPORT], at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
     let (cur_off, cur_size) = (field(cur, 17), field(cur, 19));
-    if pages <= cur_size {
+    let cur_end = cur_off.saturating_add(pages);
+    if pages <= cur_size && cur_end <= LCD_TOTAL_MEMORY {
         return Some([cur[17], cur[18]]);
     }
     let (mut min_used, mut max_used, mut overlap) = (cur_off, 0, false);
     for (i, b) in buckets.iter().enumerate() {
         let start = field(b, 17);
-        let end = start + field(b, 19);
+        let end = start.saturating_add(field(b, 19));
         max_used = max_used.max(end);
         min_used = min_used.min(start);
-        if (start > cur_off && start < cur_off + pages)
+        if (start > cur_off && start < cur_end)
             || (start < cur_off && end > cur_off)
             || (start == cur_off && i != index)
         {
             overlap = true;
         }
     }
-    if !overlap && cur_off + pages <= LCD_TOTAL_MEMORY {
+    if !overlap && cur_end <= LCD_TOTAL_MEMORY {
         return Some([cur[17], cur[18]]);
     }
-    if max_used + pages < LCD_TOTAL_MEMORY {
+    if max_used.saturating_add(pages) < LCD_TOTAL_MEMORY {
         return Some((max_used as u16).to_le_bytes());
     }
-    if pages < min_used {
+    if pages < min_used && pages <= LCD_TOTAL_MEMORY {
         return Some([0, 0]);
     }
     None
@@ -452,5 +456,110 @@ mod tests {
         assert_eq!(hwmon_value("inf"), 0.0, "an overflow is not a reading");
         assert_eq!(hwmon_value("-inf"), 0.0);
         assert_eq!(hwmon_value("1e999"), 0.0);
+    }
+
+    #[test]
+    fn memory_offset_out_of_range_index_is_none_not_a_panic() {
+        // the bucket table comes from the device; an index past its end must read as
+        // "no space" (None), never panic
+        let empty = vec![[0u8; REPORT]; 16];
+        assert_eq!(memory_offset(&empty, 16, 10), None);
+        assert_eq!(memory_offset(&empty, usize::MAX, 10), None);
+        assert_eq!(memory_offset(&[], 0, 10), None);
+    }
+
+    #[test]
+    fn memory_offset_huge_page_count_does_not_overflow() {
+        // a garbage/corrupt page count must not overflow the offset math in a debug build
+        let empty = vec![[0u8; REPORT]; 16];
+        assert_eq!(memory_offset(&empty, 0, usize::MAX), None);
+        let mut b = empty.clone();
+        b[2] = bucket(5000, 100);
+        assert_eq!(memory_offset(&b, 2, usize::MAX), None);
+    }
+
+    #[test]
+    fn memory_offset_reuse_never_runs_past_the_end_of_lcd_memory() {
+        // a bucket table claiming space past the end of the LCD's 24 MB: reusing that
+        // slot would write past the end, so the offset must stay inside the memory
+        let empty = vec![[0u8; REPORT]; 16];
+        let mut b = empty.clone();
+        b[2] = bucket(24000, 1000); // claims pages 24000..25000, past the 24320-page end
+        let off = memory_offset(&b, 2, 1000);
+        if let Some(off) = off {
+            let at = u16::from_le_bytes(off) as usize;
+            assert!(at + 1000 <= LCD_TOTAL_MEMORY, "offset {at} + 1000 pages runs past {LCD_TOTAL_MEMORY}");
+        }
+        // a bucket fully inside the memory is still reused as before
+        let mut c = empty.clone();
+        c[2] = bucket(24000, 320);
+        assert_eq!(memory_offset(&c, 2, 320), Some(24000u16.to_le_bytes()));
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn any_bucket() -> impl Strategy<Value = [u8; REPORT]> {
+        proptest::collection::vec(any::<u8>(), REPORT).prop_map(|v| {
+            let mut b = [0u8; REPORT];
+            b.copy_from_slice(&v);
+            b
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn memory_offset_never_panics_on_any_bucket_table(
+            buckets in proptest::collection::vec(any_bucket(), 16..=16),
+            index in any::<usize>(),
+            pages in any::<usize>(),
+        ) {
+            let _ = memory_offset(&buckets, index, pages);
+        }
+
+        #[test]
+        fn memory_offset_never_points_past_lcd_memory(
+            buckets in proptest::collection::vec(any_bucket(), 16..=16),
+            index in 0..16usize,
+            pages in 0..1_000_000usize,
+        ) {
+            if let Some(off) = memory_offset(&buckets, index, pages) {
+                let at = u16::from_le_bytes(off) as usize;
+                prop_assert!(at + pages <= LCD_TOTAL_MEMORY, "offset {} + {} pages runs past {}", at, pages, LCD_TOTAL_MEMORY);
+            }
+        }
+
+        #[test]
+        fn hwmon_value_is_always_a_finite_reading(s in any::<String>()) {
+            prop_assert!(hwmon_value(&s).is_finite(), "{:?} gave {}", s, hwmon_value(&s));
+        }
+
+        #[test]
+        fn prepared_never_panics_and_fills_the_lcd_side(
+            side in 1u32..=256,
+            angle in any::<f32>(),
+            w in 1u32..=32,
+            h in 1u32..=32,
+        ) {
+            let img = RgbaImage::from_pixel(w, h, image::Rgba([9, 8, 7, 255]));
+            let out = prepared(img, side, angle);
+            prop_assert_eq!((out.width(), out.height()), (side, side));
+        }
+
+        #[test]
+        fn a_non_finite_angle_uploads_like_no_rotation(
+            side in 1u32..=64,
+            w in 1u32..=16,
+            h in 1u32..=16,
+        ) {
+            let img = RgbaImage::from_pixel(w, h, image::Rgba([200, 100, 50, 255]));
+            let plain = prepared(img.clone(), side, 0.0);
+            prop_assert_eq!(prepared(img.clone(), side, f32::NAN), plain.clone());
+            prop_assert_eq!(prepared(img.clone(), side, f32::INFINITY), plain.clone());
+            prop_assert_eq!(prepared(img, side, f32::NEG_INFINITY), plain);
+        }
     }
 }

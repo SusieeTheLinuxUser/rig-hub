@@ -196,3 +196,32 @@ mod tests {
         assert_eq!(lookup_svg(&INI.replace('\n', "\r\n"), "usb:046d:c08b:0").as_deref(), Some("g502-hero.svg"));
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn lookup_svg_never_panics_and_the_name_comes_from_an_svg_line(
+            ini in any::<String>(),
+            model in any::<String>(),
+        ) {
+            if let Some(name) = lookup_svg(&ini, &model) {
+                // the returned file name is always some Svg= line's own value, never
+                // anything the model string contributed
+                prop_assert!(
+                    ini.lines().any(|l| l.strip_prefix("Svg=").is_some_and(|s| s.trim() == name)),
+                    "{:?} is not an Svg= line of the ini",
+                    name
+                );
+            }
+        }
+
+        #[test]
+        fn diagram_new_never_panics_on_any_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..400)) {
+            let _ = Diagram::new(&bytes);
+        }
+    }
+}

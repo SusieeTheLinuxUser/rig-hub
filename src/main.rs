@@ -2057,3 +2057,121 @@ mod dir_tests {
         assert_eq!(parse_temp_milli("1e999"), None);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn ver_never_panics(s in any::<String>()) {
+            let _ = ver(&s);
+        }
+
+        #[test]
+        fn ver_accepts_three_numbers_and_only_the_known_pre_release_kinds(
+            a in any::<u32>(),
+            b in any::<u32>(),
+            c in any::<u32>(),
+            pre in prop_oneof![Just(String::new()), Just("-alpha.1".to_string()), Just("-beta.2".to_string()), Just("-rc.3".to_string())],
+        ) {
+            let s = format!("{a}.{b}.{c}{pre}");
+            prop_assert!(ver(&s).is_some());
+        }
+
+        #[test]
+        fn is_newer_is_antisymmetric_and_never_true_for_equal(a in any::<String>(), b in any::<String>()) {
+            prop_assert!(!(is_newer(&a, &b) && is_newer(&b, &a)));
+            prop_assert!(!is_newer(&a, &a), "{:?} is never newer than itself", a);
+        }
+
+        #[test]
+        fn is_newer_orders_pre_releases_below_their_release_and_numerically(
+            n in 0..100u32,
+            m in 0..100u32,
+        ) {
+            prop_assert_eq!(is_newer(&format!("1.0.0-alpha.{n}"), &format!("1.0.0-alpha.{m}")), n > m);
+            prop_assert!(is_newer("1.0.0", "1.0.0-alpha.99"));
+            prop_assert!(is_newer("1.0.0-rc.1", "1.0.0-beta.99"));
+        }
+
+        #[test]
+        fn latest_tag_never_panics_and_only_returns_a_parseable_tag(headers in any::<String>()) {
+            if let Some(tag) = latest_tag(&headers) {
+                prop_assert!(ver(tag).is_some(), "unparseable tag {:?}", tag);
+                prop_assert!(!tag.starts_with('v'), "leading v not stripped: {:?}", tag);
+            }
+        }
+
+        #[test]
+        fn latest_tag_extracts_a_valid_tag_from_a_redirect_header(
+            a in any::<u32>(),
+            b in any::<u32>(),
+            c in any::<u32>(),
+            pre in 0..100u32,
+        ) {
+            let tag = format!("{a}.{b}.{c}-alpha.{pre}");
+            let headers = format!("HTTP/2 302\r\nlocation: https://github.com/x/y/releases/tag/v{tag}\r\n\r\n");
+            prop_assert_eq!(latest_tag(&headers), Some(tag.as_str()));
+        }
+
+        #[test]
+        fn wrap_angle_stays_inside_the_slider_range(a in any::<f32>()) {
+            let w = wrap_angle(a);
+            if a.is_finite() {
+                prop_assert!((-180.0..=180.0).contains(&w), "{} wrapped to {}", a, w);
+            } else {
+                prop_assert_eq!(w, 0.0);
+            }
+        }
+
+        #[test]
+        fn battery_fill_never_leaves_the_track(track in 0.0f32..1e6, level in any::<u8>()) {
+            let w = battery_fill_width(track, level);
+            prop_assert!((0.0..=track).contains(&w), "track {} level {} -> {}", track, level, w);
+        }
+
+        #[test]
+        fn parse_args_never_panics(args in proptest::collection::vec(any::<String>(), 0..8)) {
+            let _ = parse_args(args.into_iter());
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod prop_tests_unix {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn socket_path_in_never_panics(private in prop::option::of(any::<PathBuf>()), temp in any::<PathBuf>()) {
+            let p = socket_path_in(private, temp);
+            prop_assert!(p.ends_with("rig-hub.sock"));
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod prop_tests_linux {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn button_name_never_panics_and_is_never_empty(model in any::<String>(), i in any::<u32>()) {
+            prop_assert!(!button_name(&model, i).is_empty());
+        }
+
+        #[test]
+        fn dpi_slider_index_stays_inside_the_allowed_list(allowed in proptest::collection::vec(any::<u32>(), 0..10), dpi in any::<u32>()) {
+            let i = dpi_slider_index(&allowed, dpi);
+            if allowed.is_empty() {
+                prop_assert_eq!(i, 0);
+            } else {
+                prop_assert!(i < allowed.len(), "index {} outside {} entries", i, allowed.len());
+            }
+        }
+    }
+}
