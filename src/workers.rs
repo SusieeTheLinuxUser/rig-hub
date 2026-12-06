@@ -286,13 +286,14 @@ pub fn toast_expired(t: &Toast, busy: bool) -> bool {
     !busy && t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })
 }
 
-/// Set a toast. An error that has not been displayed yet and has not expired is preserved:
-/// the new message is folded into it, so neither the prior error nor the fresh result is lost
-/// (e.g. the worker finishing before the UI renders the next frame).
+/// Set a toast. An error that has not been displayed yet is preserved: the new message is
+/// folded into it and its timer refreshed, so neither the prior error nor the fresh result
+/// is lost, and the error is still shown even if rendering was delayed past its lifetime
+/// (modal picker dialog, hidden window, or the worker finishing before the next frame).
 pub fn set_toast(s: &mut State, text: impl Into<String>, error: bool) {
     let text = text.into();
     match &mut s.toast {
-        Some(t) if t.error && !t.shown && !toast_expired(t, s.busy.is_some()) => {
+        Some(t) if t.error && !t.shown => {
             if !t.text.contains(&text) {
                 t.text.push_str("; ");
                 t.text.push_str(&text);
@@ -936,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unseen_error_toast_is_preserved_and_a_stale_one_is_not() {
+    fn an_unseen_error_toast_is_preserved_even_when_stale() {
         let st: Shared = Arc::new(Mutex::new(State::default()));
         let ctx = Context(Arc::new(Mutex::new(egui::Context::default())));
         toast(&st, &ctx, "first failure", true);
@@ -952,7 +953,8 @@ mod tests {
         st.lock().unwrap().toast.as_mut().unwrap().shown = true;
         toast(&st, &ctx, "fresh result", false);
         assert_eq!(st.lock().unwrap().toast.as_ref().unwrap().text, "fresh result");
-        // an expired unseen error must not suppress a fresh toast
+        // a stale unseen error (e.g. the dialog stayed open past its lifetime) still folds
+        // in a late worker result and gets a fresh timer, so it is displayed, not lost
         let mut s = State {
             toast: Some(Toast {
                 text: "stale error".into(),
@@ -962,8 +964,10 @@ mod tests {
             }),
             ..Default::default()
         };
-        set_toast(&mut s, "fresh result", true);
-        assert_eq!(s.toast.as_ref().unwrap().text, "fresh result");
+        set_toast(&mut s, "late result", true);
+        let t = s.toast.as_ref().unwrap();
+        assert_eq!(t.text, "stale error; late result");
+        assert!(!toast_expired(t, false), "the folded toast must not expire before it is shown");
     }
 
     /// writes a temp file that looks left behind by a crash: older than `STALE_TMP`
