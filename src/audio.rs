@@ -119,14 +119,21 @@ pub fn parse_upower(text: &str) -> Vec<PowerDevice> {
             }
             // "57%" or, in some locales, "57,5%"
             let percent: u8 = field("percentage:")?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
-            // with a coarse battery-level, UPower's percentage is only a guess
+            // with a coarse battery-level, UPower's percentage is only a guess — but only
+            // a level UPower actually reports counts; garbage from a truncated dump falls
+            // back to the numeric percent
             let level = match field("battery-level:") {
-                Some(l) if !matches!(l, "none" | "unknown") => l.to_string(),
+                Some(l) if matches!(l, "low" | "critical" | "normal" | "high" | "full") => l.to_string(),
                 _ => format!("{percent}%"),
             };
+            // no model: the object name (e.g. "mouse_hidpp_battery_0") at least tells two
+            // apart. A path with no usable final component ("Device:/", "Device:") has no
+            // name at all: not a device.
+            let name = field("model:")
+                .filter(|m| !m.is_empty())
+                .or_else(|| path.rsplit('/').find(|s| !s.is_empty()))?;
             Some(PowerDevice {
-                // no model: the object name (e.g. "mouse_hidpp_battery_0") at least tells two apart
-                name: field("model:").filter(|m| !m.is_empty()).unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path)).to_string(),
+                name: name.to_string(),
                 level,
                 charging: field("state:") == Some("charging"),
             })
@@ -470,6 +477,33 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
     }
 
     #[test]
+    fn upower_rejects_a_path_without_a_usable_name() {
+        // "Device:/" has no final path component: no name, so not a device
+        assert_eq!(parse_upower("Device:/\n  percentage: 0\n"), Vec::<PowerDevice>::new());
+        assert_eq!(parse_upower("Device:\n  percentage: 0\n"), Vec::<PowerDevice>::new());
+        assert_eq!(parse_upower("Device: /\n  percentage: 0\n"), Vec::<PowerDevice>::new());
+        // a valid path keeps its last component as the name
+        let d = parse_upower("Device: /x\n  percentage: 0\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].name, "x");
+    }
+
+    #[test]
+    fn upower_ignores_a_garbage_coarse_level_and_keeps_the_percent() {
+        // battery-level "x%" is not a level UPower reports: the numeric percent stands
+        let d = parse_upower("Device: /x\n  percentage: 0\n  battery-level: x%\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].level, "0%");
+        let d = parse_upower("Device: /x\n  percentage: 55%\n  battery-level: 5%\n");
+        assert_eq!(d[0].level, "55%");
+        // the real coarse levels still win over the guessed percent
+        let d = parse_upower("Device: /x\n  percentage: 3%\n  battery-level: critical\n");
+        assert_eq!(d[0].level, "critical");
+        let d = parse_upower("Device: /x\n  percentage: 90%\n  battery-level: full\n");
+        assert_eq!(d[0].level, "full");
+    }
+
+    #[test]
     fn amixer_survives_junk_and_extra_spaces() {
         // extra spaces everywhere still parse
         let spaced = "Simple mixer control 'Mic',0\n  Limits:   Playback   0  -  20   Capture  0 - 22\n  Front Left:   Playback    11   [55%]   [on]    Capture    21   [95%]   [off]";
@@ -536,9 +570,74 @@ mod prop_tests {
         })
     }
 
-    /// Lines of amixer/upower-ish tokens.
+    /// Lines of amixer/upower-ish tokens (no whitespace within a line).
     fn tool_lines() -> impl Strategy<Value = String> {
         proptest::collection::vec("[A-Za-z0-9:%\\[\\]._/-]{0,16}", 0..40).prop_map(|l| l.join("\n"))
+    }
+
+    /// amixer-shaped lines with real whitespace between the fields, so `Limits:` windows
+    /// and channel values are actually exercised: tokens like "Limits:", "Playback 0 - 20",
+    /// "Mono: Playback 5 [55%] [on]", with varied values, switches and missing tokens.
+    fn amixer_lines() -> impl Strategy<Value = String> {
+        let token = prop_oneof![
+            Just("Limits:".to_string()),
+            Just("Playback".to_string()),
+            Just("Capture".to_string()),
+            Just("Front".to_string()),
+            Just("Left:".to_string()),
+            Just("Right:".to_string()),
+            Just("Mono:".to_string()),
+            Just("Simple".to_string()),
+            Just("mixer".to_string()),
+            Just("control".to_string()),
+            Just("-".to_string()),
+            Just("[on]".to_string()),
+            Just("[off]".to_string()),
+            any::<u32>().prop_map(|n| n.to_string()),
+            "[0-9]{0,3}%".prop_map(|p| format!("[{p}]")),
+            "[-0-9.a-zA-Z]{0,8}dB".prop_map(|d| format!("[{d}]")),
+            "[A-Za-z0-9',.:_]{0,10}".prop_map(|s| s),
+        ];
+        proptest::collection::vec(proptest::collection::vec(token, 1..14).prop_map(|t| t.join(" ")), 0..10)
+            .prop_map(|lines| lines.join("\n"))
+    }
+
+    /// Every device parse_upower returns has a usable name, and its level is either a
+    /// real u8 percent or one of the coarse levels UPower reports — never garbage.
+    fn check_upower(devs: &[PowerDevice]) -> Result<(), proptest::test_runner::TestCaseError> {
+        for d in devs {
+            prop_assert!(!d.name.is_empty(), "empty device name in {:?}", d);
+            match d.level.strip_suffix('%') {
+                Some(p) => prop_assert!(p.parse::<u8>().is_ok(), "level {:?} is not a percent", d.level),
+                None => prop_assert!(
+                    matches!(d.level.as_str(), "low" | "critical" | "normal" | "high" | "full"),
+                    "level {:?} is not a coarse level UPower reports",
+                    d.level
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// upower-dump-shaped blocks: field lines, blocks separated by a blank line.
+    fn upower_blocks() -> impl Strategy<Value = String> {
+        let line = prop_oneof![
+            Just("Device: /org/freedesktop/UPower/devices/bat0".to_string()),
+            Just("Device: /org/freedesktop/UPower/devices/DisplayDevice".to_string()),
+            Just("Device:/".to_string()),
+            Just("Device:".to_string()),
+            Just("Device: /".to_string()),
+            Just("Device: /x".to_string()),
+            "percentage:[ ]?[0-9]{0,3}[%,]?".prop_map(|s| s),
+            "battery-level: [a-z%]{0,8}".prop_map(|s| s),
+            Just("state: charging".to_string()),
+            Just("state: discharging".to_string()),
+            "model: [A-Za-z0-9 ]{0,12}".prop_map(|s| s),
+            Just("online: yes".to_string()),
+            "[A-Za-z: ]{0,20}".prop_map(|s| s),
+        ];
+        proptest::collection::vec(proptest::collection::vec(line, 0..7).prop_map(|ls| ls.join("\n")), 0..5)
+            .prop_map(|blocks| blocks.join("\n\n"))
     }
 
     proptest! {
@@ -584,14 +683,12 @@ mod prop_tests {
 
         #[test]
         fn parse_upower_never_panics_on_tool_shaped_text(text in tool_lines()) {
-            let devs = parse_upower(&text);
-            for d in &devs {
-                prop_assert!(!d.name.is_empty());
-                // a percent level is always a real u8 percent, never a truncated one
-                if let Some(p) = d.level.strip_suffix('%') {
-                    prop_assert!(p.parse::<u8>().is_ok(), "level {:?} is not a percent", d.level);
-                }
-            }
+            check_upower(&parse_upower(&text))?;
+        }
+
+        #[test]
+        fn parse_upower_never_panics_on_dump_shaped_blocks(text in upower_blocks()) {
+            check_upower(&parse_upower(&text))?;
         }
 
         #[test]
@@ -602,6 +699,46 @@ mod prop_tests {
         #[test]
         fn parse_amixer_never_panics_on_tool_shaped_text(text in tool_lines()) {
             let _ = parse_amixer(&text);
+        }
+
+        #[test]
+        fn parse_amixer_never_panics_on_structured_lines(text in amixer_lines()) {
+            let _ = parse_amixer(&text);
+        }
+
+        #[test]
+        fn parse_amixer_reads_a_generated_control_block(
+            pmax in any::<u32>(),
+            cmax in any::<u32>(),
+            pv in any::<u32>(),
+            cv in any::<u32>(),
+            psw in any::<bool>(),
+            csw in any::<bool>(),
+            with_play in any::<bool>(),
+            with_cap in any::<bool>(),
+        ) {
+            let mut limits = String::new();
+            if with_play {
+                limits += &format!("Playback 0 - {pmax} ");
+            }
+            if with_cap {
+                limits += &format!("Capture 0 - {cmax}");
+            }
+            let sw = |on: bool| if on { "[on]" } else { "[off]" };
+            let mut chan = String::new();
+            if with_play {
+                chan += &format!("Playback {pv} [50%] {} ", sw(psw));
+            }
+            if with_cap {
+                chan += &format!("Capture {cv} [50%] {}", sw(csw));
+            }
+            let text = format!("Simple mixer control 'Mic',0\n  Limits:{limits}\n  Mono: {chan}");
+            let (play, cap) = parse_amixer(&text);
+            // a generated Limits line always carries the max when the direction exists
+            let expect_play = with_play.then_some(Level { value: pv, max: pmax, on: psw });
+            let expect_cap = with_cap.then_some(Level { value: cv, max: cmax, on: csw });
+            prop_assert_eq!(play, expect_play);
+            prop_assert_eq!(cap, expect_cap);
         }
 
         #[test]
