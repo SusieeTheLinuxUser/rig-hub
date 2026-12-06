@@ -10,7 +10,8 @@ PlasmoidItem {
     // { panel: "85%", rows: [[label, value], …] } written by Rig Hub; null while it isn't running
     property var status: null
     // pgrep first: the file outlives Rig Hub, and stale numbers would look live
-    readonly property string poll: `pgrep -x rig-hub >/dev/null && cat "\${XDG_RUNTIME_DIR:-\${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub}/rig-hub-status.json"`
+    // same dir as Rig Hub's private_dir(): XDG_RUNTIME_DIR only when it's an absolute path to a directory
+    readonly property string poll: `d="\${XDG_RUNTIME_DIR:-}"; [ "\${d#/}" != "$d" ] && [ -d "$d" ] || d="\${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub"; pgrep -x rig-hub >/dev/null && cat "$d/rig-hub-status.json"`
     // a second launch just brings the running one to the front
     readonly property string open: `PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH" setsid -f rig-hub`
 
@@ -25,7 +26,12 @@ PlasmoidItem {
             if (source !== root.poll)
                 return
             try {
-                root.status = data.stdout ? JSON.parse(data.stdout) : null
+                const s = data.stdout ? JSON.parse(data.stdout) : null
+                // only Rig Hub's own shape gets through: no "undefined" in the panel, no throwing tooltip
+                root.status = s && Array.isArray(s.rows) ? {
+                    panel: typeof s.panel === "string" ? s.panel : "",
+                    rows: s.rows.filter(r => Array.isArray(r) && typeof r[0] === "string" && typeof r[1] === "string")
+                } : null
             } catch (e) {
                 root.status = null
             }

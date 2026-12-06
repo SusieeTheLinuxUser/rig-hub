@@ -5,7 +5,7 @@ use std::process::Command;
 
 /// Rig Hub has no console on Windows, so a console child would flash a black window
 /// (headsetcontrol is polled every 30 s).
-fn command(cmd: &str) -> Command {
+pub(crate) fn command(cmd: &str) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(cmd);
     #[cfg(windows)]
@@ -31,6 +31,8 @@ pub enum Battery {
     Level(u8),
     Charging(Option<u8>),
     Off,
+    /// available but no usable level (headsetcontrol's -1, missing, or out of range)
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,7 +50,13 @@ pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
     };
     let level = d["battery"]["level"].as_i64().and_then(|l| u8::try_from(l).ok());
     let battery = match d["battery"]["status"].as_str() {
-        Some("BATTERY_AVAILABLE") => Battery::Level(level.unwrap_or(0)),
+        // headsetcontrol uses -1 for "unknown" (and a missing or huge level isn't a
+        // percent). Mapping those to 0% fires the low-battery warning for a headset
+        // that never reported a charge, and to Off mislabels it as powered off.
+        Some("BATTERY_AVAILABLE") => match level {
+            Some(n) => Battery::Level(n),
+            None => Battery::Unknown,
+        },
         Some("BATTERY_CHARGING") => Battery::Charging(level),
         _ => Battery::Off,
     };
@@ -70,7 +78,15 @@ pub fn headset() -> Result<Option<Headset>> {
         .args(["-b", "-o", "json"])
         .output()
         .context("headsetcontrol not found")?;
-    parse_headset(&String::from_utf8_lossy(&out.stdout))
+    parse_headset_output(out.status.success(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
+}
+
+fn parse_headset_output(success: bool, stdout: &str, stderr: &str) -> Result<Option<Headset>> {
+    let headset = parse_headset(stdout)?;
+    if !success && headset.is_some() {
+        bail!("headsetcontrol: {}", stderr.trim());
+    }
+    Ok(headset)
 }
 
 /// `flag` is "-s" (sidetone 0-128) or "-i" (auto-off minutes 0-90).
@@ -94,7 +110,9 @@ pub struct PowerDevice {
 
 /// Battery-powered devices UPower knows about (UPS, wireless mice, controllers…) from `upower --dump`.
 pub fn parse_upower(text: &str) -> Vec<PowerDevice> {
-    text.split("\n\n")
+    // blocks are separated by an empty line; normalize \r\n so the split still finds them
+    text.replace("\r\n", "\n")
+        .split("\n\n")
         .filter_map(|block| {
             let field = |k: &str| block.lines().find_map(|l| l.trim().strip_prefix(k)).map(str::trim);
             let path = field("Device:")?;
@@ -103,14 +121,26 @@ pub fn parse_upower(text: &str) -> Vec<PowerDevice> {
             }
             // "57%" or, in some locales, "57,5%"
             let percent: u8 = field("percentage:")?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
-            // with a coarse battery-level, UPower's percentage is only a guess
+            // With a coarse battery-level, UPower's percentage is only a guess, so the word
+            // is shown instead. `upower --dump` prints `battery-level:` from the BatteryLevel
+            // enum ("low", "critical", "normal", "high", "full", …) and older versions from
+            // WarningLevel ("discharging", "action", …) — the exact set differs by version,
+            // so accept any plain alphabetic word. "none"/"unknown" mean "no coarse level",
+            // and anything with digits or punctuation (e.g. "x%" from a truncated dump) is
+            // garbage: the numeric percent stands.
             let level = match field("battery-level:") {
-                Some(l) if !matches!(l, "none" | "unknown") => l.to_string(),
+                // (the is_empty check matters: "".chars().all(..) is vacuously true)
+                Some(l) if !l.is_empty() && !matches!(l, "none" | "unknown") && l.chars().all(|c| c.is_ascii_alphabetic()) => l.to_string(),
                 _ => format!("{percent}%"),
             };
+            // no model: the object name (e.g. "mouse_hidpp_battery_0") at least tells two
+            // apart. A path with no usable final component ("Device:/", "Device:") has no
+            // name at all: not a device.
+            let name = field("model:")
+                .filter(|m| !m.is_empty())
+                .or_else(|| path.rsplit('/').find(|s| !s.is_empty()))?;
             Some(PowerDevice {
-                // no model: the object name (e.g. "mouse_hidpp_battery_0") at least tells two apart
-                name: field("model:").filter(|m| !m.is_empty()).unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path)).to_string(),
+                name: name.to_string(),
                 level,
                 charging: field("state:") == Some("charging"),
             })
@@ -150,8 +180,13 @@ pub fn parse_amixer(text: &str) -> (Option<Level>, Option<Level>) {
             let words: Vec<&str> = line.split_whitespace().collect();
             for (i, w) in words.iter().enumerate() {
                 let Some(value) = words.get(i + 1).and_then(|v| v.parse::<u32>().ok()) else { continue };
-                // the [on]/[off] switch is the first bracket after the value that says on/off
-                let on = words[i + 2..].iter().take(4).find(|s| **s == "[on]" || **s == "[off]") != Some(&"[off]");
+                // the [on]/[off] switch is the first bracket after the value that says
+                // on/off, within this channel's own tokens: never the next channel's switch
+                let next = words[i + 2..].iter().position(|s| *s == "Playback" || *s == "Capture");
+                let on = words[i + 2..next.map_or(words.len(), |p| i + 2 + p)]
+                    .iter()
+                    .find(|s| **s == "[on]" || **s == "[off]")
+                    != Some(&"[off]");
                 match *w {
                     "Playback" => play = Some(Level { value, max: max.0.unwrap_or(value), on }),
                     "Capture" => cap = Some(Level { value, max: max.1.unwrap_or(value), on }),
@@ -163,15 +198,22 @@ pub fn parse_amixer(text: &str) -> (Option<Level>, Option<Level>) {
     (play, cap)
 }
 
+/// The card name out of /proc/asound/cards text (e.g. "Yeti" out of
+/// `  2 [Yeti           ]: USB-Audio - Blue Microphones Yeti`), for `amixer -c`.
+/// A line whose brackets are missing or empty ("[" with no "]" after it) is no
+/// card id: None, never the rest of the line.
+fn parse_cards(text: &str, name: &str) -> Option<String> {
+    text.lines()
+        .find(|l| l.contains(name))
+        .and_then(|l| l.split_once('['))
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(id, _)| id.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// ALSA card id whose description contains `name`, e.g. "Blue Microphones".
 pub fn find_card(name: &str) -> Option<String> {
-    let cards = std::fs::read_to_string("/proc/asound/cards").ok()?;
-    cards
-        .lines()
-        .find(|l| l.contains(name))
-        .and_then(|l| l.split('[').nth(1))
-        .and_then(|l| l.split(']').next())
-        .map(|s| s.trim().to_string())
+    parse_cards(&std::fs::read_to_string("/proc/asound/cards").ok()?, name)
 }
 
 pub fn mixer_get(card: &str, control: &str) -> (Option<Level>, Option<Level>) {
@@ -228,11 +270,25 @@ mod tests {
         let off = r#"{"devices":[{"battery":{"status":"BATTERY_UNAVAILABLE"}}]}"#;
         assert_eq!(parse_headset(off).unwrap().unwrap().battery, Battery::Off);
         assert_eq!(parse_headset(r#"{"devices":[]}"#).unwrap(), None);
-        // an out-of-range level must not be truncated into a plausible one
+        // an out-of-range level must not be truncated into a plausible one, and it
+        // must not become 0% either: that is a real empty battery and warns
         let absurd = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":300}}]}"#;
-        assert_eq!(parse_headset(absurd).unwrap().unwrap().battery, Battery::Level(0));
+        assert_eq!(parse_headset(absurd).unwrap().unwrap().battery, Battery::Unknown);
         let negative = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":-7}}]}"#;
-        assert_eq!(parse_headset(negative).unwrap().unwrap().battery, Battery::Level(0));
+        assert_eq!(parse_headset(negative).unwrap().unwrap().battery, Battery::Unknown);
+        // 0% is a real reading and stays one
+        let empty = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":0}}]}"#;
+        assert_eq!(parse_headset(empty).unwrap().unwrap().battery, Battery::Level(0));
+        // available but no level yet (headsetcontrol's -1 / omitted percent)
+        let unknown = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":-1}}]}"#;
+        assert_eq!(parse_headset(unknown).unwrap().unwrap().battery, Battery::Unknown);
+    }
+
+    #[test]
+    fn headset_command_status() {
+        assert_eq!(parse_headset_output(false, r#"{"devices":[]}"#, "no device").unwrap(), None);
+        assert!(parse_headset_output(false, "", "device query failed").is_err());
+        assert!(parse_headset_output(false, r#"{"devices":[{}]}"#, "device query failed").is_err());
     }
 
     #[test]
@@ -280,6 +336,17 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
     }
 
     #[test]
+    fn amixer_switch_belongs_to_its_own_channel() {
+        // playback has no switch of its own here, so capture's [off] behind it
+        // must not mute the playback
+        let mixed = "Simple mixer control 'Mic',0\n  Limits: Capture 0 - 30\n  Front Left: Playback 11 [55%] Capture 21 [off]";
+        assert_eq!(
+            parse_amixer(mixed),
+            (Some(Level { value: 11, max: 11, on: true }), Some(Level { value: 21, max: 30, on: false }))
+        );
+    }
+
+    #[test]
     fn amixer_handles_one_direction_and_the_switch() {
         // capture-only control (no Playback in Limits)
         let cap = "Simple mixer control 'Mic',0\n  Limits: Capture 0 - 30\n  Front Left: Capture 15 [50%] [on]";
@@ -309,11 +376,406 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
     }
 
     #[test]
+    fn upower_crlf_keeps_every_block() {
+        // a dump with \r\n line endings must not collapse into one block
+        let crlf = "Device: /org/freedesktop/UPower/devices/ups_a\r\n  percentage:          40%\r\n  state:               discharging\r\n\r\nDevice: /org/freedesktop/UPower/devices/mouse_b\r\n  percentage:          60%\r\n  state:               charging\r\n";
+        assert_eq!(
+            parse_upower(crlf),
+            [
+                PowerDevice { name: "ups_a".into(), level: "40%".into(), charging: false },
+                PowerDevice { name: "mouse_b".into(), level: "60%".into(), charging: true },
+            ]
+        );
+    }
+
+    #[test]
     fn headset_json_without_battery_or_devices() {
         // a headset whose reply has no battery object at all
         let h = parse_headset(r#"{"devices":[{"product":"X"}]}"#).unwrap().unwrap();
         assert_eq!(h.battery, Battery::Off);
         assert_eq!(parse_headset("{}").unwrap(), None); // no devices key
         assert!(parse_headset("not json").is_err()); // unparseable output
+    }
+
+    #[test]
+    fn headset_json_odd_fields() {
+        // a battery object of the wrong type: no crash, the battery reads as off
+        let h = parse_headset(r#"{"devices":[{"battery":"x","product":"Y"}]}"#).unwrap().unwrap();
+        assert_eq!(h.battery, Battery::Off);
+        assert_eq!(h.name, "Y");
+        // a level of the wrong type is unknown, never 0% (that would warn "battery low")
+        let h = parse_headset(r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":"48"}}]}"#).unwrap().unwrap();
+        assert_eq!(h.battery, Battery::Unknown);
+        // charging keeps a real level; with several devices the first one wins
+        let h = parse_headset(
+            r#"{"devices":[{"battery":{"status":"BATTERY_CHARGING","level":55}},{"battery":{"status":"BATTERY_AVAILABLE","level":10}}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(h.battery, Battery::Charging(Some(55)));
+        // devices of the wrong shape: no headset rather than a guess
+        assert_eq!(parse_headset(r#"{"devices":{}}"#).unwrap(), None);
+        assert_eq!(parse_headset("[]").unwrap(), None);
+        // a null entry yields the defaults, never a panic
+        let h = parse_headset(r#"{"devices":[null]}"#).unwrap().unwrap();
+        assert_eq!(h.name, "Headset");
+        assert_eq!(h.battery, Battery::Off);
+        // a level over 100 fits a byte and is shown as the device reported it
+        let h = parse_headset(r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":101}}]}"#).unwrap().unwrap();
+        assert_eq!(h.battery, Battery::Level(101));
+    }
+
+    #[test]
+    fn amixer_survives_crlf_and_both_channels_on_one_line() {
+        // \r\n line endings parse the same as \n
+        let (play, cap) = parse_amixer(&MIC.replace('\n', "\r\n"));
+        assert_eq!(play, Some(Level { value: 11, max: 20, on: true }));
+        assert_eq!(cap, Some(Level { value: 21, max: 22, on: false }));
+        // both directions on one Mono line, capture listed first
+        let both = "Simple mixer control 'Mic',0\n  Limits: Capture 0 - 30 Playback 0 - 20\n  Mono: Capture 3 [30%] [off] Playback 5 [50%] [on]";
+        assert_eq!(
+            parse_amixer(both),
+            (Some(Level { value: 5, max: 20, on: true }), Some(Level { value: 3, max: 30, on: false }))
+        );
+    }
+
+    #[test]
+    fn upower_tight_and_missing_percentage() {
+        // percentage without the space after the colon
+        let tight = "Device: /org/freedesktop/UPower/devices/bat\n  percentage:55%\n  state:               discharging\n";
+        assert_eq!(parse_upower(tight)[0].level, "55%");
+        // a block without any percentage is not a battery
+        let none = "Device: /org/freedesktop/UPower/devices/line_power_AC\n  online:              yes\n";
+        assert_eq!(parse_upower(none), Vec::<PowerDevice>::new());
+    }
+
+    #[test]
+    fn headset_json_junk_input() {
+        // empty and tiny inputs: an error the worker shows as "missing", never a crash
+        assert!(parse_headset("").is_err(), "empty output is an error, not a device");
+        assert!(parse_headset("x").is_err(), "one byte that isn't JSON is an error, not a device");
+        // what invalid UTF-8 becomes after run()'s from_utf8_lossy: still just unparseable
+        assert!(parse_headset("\u{fffd}\u{fffd}").is_err());
+        // the longest real reply plus trailing junk: unparseable, so no headset is guessed
+        let real = r#"{"devices":[{"product":"A","battery":{"status":"BATTERY_AVAILABLE","level":48}}]}"#;
+        assert!(parse_headset(&format!("{real}\ntrailing junk")).is_err());
+        // a level far out of range (65535) doesn't fit a byte: unknown, never 0%
+        let h = parse_headset(r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":65535}}]}"#).unwrap().unwrap();
+        assert_eq!(h.battery, Battery::Unknown);
+        // a devices array of the wrong type: no device
+        assert_eq!(parse_headset(r#"{"devices":3}"#).unwrap(), None);
+    }
+
+    #[test]
+    fn upower_junk_blocks_are_skipped() {
+        // a percentage out of u8 range (300%) can't be a level: the device is skipped
+        let absurd = "Device: /org/freedesktop/UPower/devices/bat\n  percentage:          300%\n  state:               discharging\n";
+        assert_eq!(parse_upower(absurd), Vec::<PowerDevice>::new());
+        // a negative percentage isn't a percentage either
+        let negative = "Device: /org/freedesktop/UPower/devices/bat\n  percentage:          -5%\n  state:               discharging\n";
+        assert_eq!(parse_upower(negative), Vec::<PowerDevice>::new());
+        // a state nobody knows just isn't "charging"
+        let odd = "Device: /org/freedesktop/UPower/devices/bat\n  percentage:          55%\n  state:               charging-discharging\n";
+        let d = &parse_upower(odd)[0];
+        assert!(!d.charging);
+        assert_eq!(d.level, "55%");
+        // blank lines only: no devices
+        assert_eq!(parse_upower("\n\n"), Vec::<PowerDevice>::new());
+    }
+
+    #[test]
+    fn upower_rejects_a_path_without_a_usable_name() {
+        // "Device:/" has no final path component: no name, so not a device
+        assert_eq!(parse_upower("Device:/\n  percentage: 0\n"), Vec::<PowerDevice>::new());
+        assert_eq!(parse_upower("Device:\n  percentage: 0\n"), Vec::<PowerDevice>::new());
+        assert_eq!(parse_upower("Device: /\n  percentage: 0\n"), Vec::<PowerDevice>::new());
+        // a valid path keeps its last component as the name
+        let d = parse_upower("Device: /x\n  percentage: 0\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].name, "x");
+    }
+
+    #[test]
+    fn upower_ignores_a_garbage_coarse_level_and_keeps_the_percent() {
+        // battery-level "x%" is not a level UPower reports: the numeric percent stands
+        let d = parse_upower("Device: /x\n  percentage: 0\n  battery-level: x%\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].level, "0%");
+        let d = parse_upower("Device: /x\n  percentage: 55%\n  battery-level: 5%\n");
+        assert_eq!(d[0].level, "55%");
+        // the real coarse levels still win over the guessed percent: words from both the
+        // BatteryLevel enum (low/critical/normal/high/full) and the older WarningLevel
+        // (discharging/action) are kept, whatever the upower version prints
+        for word in ["low", "critical", "action", "discharging", "normal", "high", "full"] {
+            let d = parse_upower(&format!("Device: /x\n  percentage: 3%\n  battery-level: {word}\n"));
+            assert_eq!(d[0].level, word, "battery-level {word:?} must be kept");
+        }
+        // "none"/"unknown" mean no coarse level: the percent stands
+        for word in ["none", "unknown"] {
+            let d = parse_upower(&format!("Device: /x\n  percentage: 90%\n  battery-level: {word}\n"));
+            assert_eq!(d[0].level, "90%");
+        }
+        // an empty battery-level value is no level either (not an empty string)
+        let d = parse_upower("Device: /x\n  percentage: 55%\n  battery-level:\n");
+        assert_eq!(d[0].level, "55%");
+        let d = parse_upower("Device: /x\n  percentage: 55%\n  battery-level:   \n");
+        assert_eq!(d[0].level, "55%");
+    }
+
+    #[test]
+    fn amixer_survives_junk_and_extra_spaces() {
+        // extra spaces everywhere still parse
+        let spaced = "Simple mixer control 'Mic',0\n  Limits:   Playback   0  -  20   Capture  0 - 22\n  Front Left:   Playback    11   [55%]   [on]    Capture    21   [95%]   [off]";
+        assert_eq!(
+            parse_amixer(spaced),
+            (Some(Level { value: 11, max: 20, on: true }), Some(Level { value: 21, max: 22, on: false }))
+        );
+        // a value that isn't a number: no reading, not a crash
+        assert_eq!(parse_amixer("Front Left: Playback abc [55%] [on]"), (None, None));
+        // a huge value doesn't fit a u32: no reading
+        assert_eq!(parse_amixer("Front Left: Playback 99999999999999999999 [55%] [on]"), (None, None));
+        // junk in the Limits line: the value stands in as its own max
+        let limits = "  Limits: Playback 0 - abc\n  Mono: Playback 5 [50%] [on]";
+        assert_eq!(parse_amixer(limits).0, Some(Level { value: 5, max: 5, on: true }));
+        // a channel line with nothing after the colon
+        assert_eq!(parse_amixer("Front Left:"), (None, None));
+        // the longest real reply plus junk lines after it
+        let (play, cap) = parse_amixer(&format!("{MIC}\n  some future line with 0x1F bytes\nFront Left: Playback 99 [x%]"));
+        assert_eq!(play, Some(Level { value: 11, max: 20, on: true }));
+        assert_eq!(cap, Some(Level { value: 21, max: 22, on: false }));
+    }
+
+    #[test]
+    fn card_lookup_parses_proc_asound_cards() {
+        let cards = "  0 [PCH            ]: HDA-Intel - HDA Intel PCH\n                      HDA Intel PCH at 0xffffff\n  2 [Yeti           ]: USB-Audio - Blue Microphones Yeti\n                      USB Audio at usb-0000:00:14.0-2\n";
+        assert_eq!(parse_cards(cards, "Yeti"), Some("Yeti".into()));
+        // a name that first appears on a card's second line (no [ ] there) is no card id
+        assert_eq!(parse_cards(cards, "usb-0000"), None);
+        assert_eq!(parse_cards(cards, "Gone"), None);
+        assert_eq!(parse_cards("", "Yeti"), None);
+        // a line whose brackets hold nothing, or never close, is no card id
+        assert_eq!(parse_cards("[", ""), None);
+        assert_eq!(parse_cards("[!", ""), None, "no closing bracket: the rest of the line is not an id");
+        assert_eq!(parse_cards("  2 []: USB-Audio - Yeti\n", "Yeti"), None);
+        assert_eq!(parse_cards("  2 [   ]: USB-Audio - Yeti\n", "Yeti"), None);
+        assert_eq!(parse_cards("  2 [Yet", "Yet"), None);
+        // ...while a real id next to the name still parses, padding trimmed
+        assert_eq!(parse_cards("  2 [Yeti]: USB-Audio - Blue Microphones Yeti\n", "Yeti"), Some("Yeti".into()));
+        assert_eq!(parse_cards("  2 [ Yeti  ]: USB-Audio - Blue Microphones Yeti\n", "Yeti"), Some("Yeti".into()));
+        assert_eq!(parse_cards("  2 [ a ]: x\n", ""), Some("a".into()));
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use serde_json::Value as Json;
+
+    /// Arbitrary JSON of any shape, nested a few levels (bounded so shrinking stays sane).
+    fn json_tree() -> impl Strategy<Value = Json> {
+        let leaf = prop_oneof![
+            Just(Json::Null),
+            any::<bool>().prop_map(Json::Bool),
+            any::<i64>().prop_map(Json::from),
+            any::<f64>().prop_map(Json::from), // non-finite becomes Null, like serde_json does
+            "[A-Za-z0-9 _-]{0,12}".prop_map(Json::String),
+        ];
+        leaf.prop_recursive(4, 64, 8, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..5).prop_map(Json::Array),
+                proptest::collection::hash_map("[a-z]{1,8}", inner, 0..5).prop_map(|m| Json::Object(m.into_iter().collect())),
+            ]
+        })
+    }
+
+    /// Lines of amixer/upower-ish tokens (no whitespace within a line).
+    fn tool_lines() -> impl Strategy<Value = String> {
+        proptest::collection::vec("[A-Za-z0-9:%\\[\\]._/-]{0,16}", 0..40).prop_map(|l| l.join("\n"))
+    }
+
+    /// amixer-shaped lines with real whitespace between the fields, so `Limits:` windows
+    /// and channel values are actually exercised: tokens like "Limits:", "Playback 0 - 20",
+    /// "Mono: Playback 5 [55%] [on]", with varied values, switches and missing tokens.
+    fn amixer_lines() -> impl Strategy<Value = String> {
+        let token = prop_oneof![
+            Just("Limits:".to_string()),
+            Just("Playback".to_string()),
+            Just("Capture".to_string()),
+            Just("Front".to_string()),
+            Just("Left:".to_string()),
+            Just("Right:".to_string()),
+            Just("Mono:".to_string()),
+            Just("Simple".to_string()),
+            Just("mixer".to_string()),
+            Just("control".to_string()),
+            Just("-".to_string()),
+            Just("[on]".to_string()),
+            Just("[off]".to_string()),
+            any::<u32>().prop_map(|n| n.to_string()),
+            "[0-9]{0,3}%".prop_map(|p| format!("[{p}]")),
+            "[-0-9.a-zA-Z]{0,8}dB".prop_map(|d| format!("[{d}]")),
+            "[A-Za-z0-9',.:_]{0,10}".prop_map(|s| s),
+        ];
+        proptest::collection::vec(proptest::collection::vec(token, 1..14).prop_map(|t| t.join(" ")), 0..10)
+            .prop_map(|lines| lines.join("\n"))
+    }
+
+    /// Every device parse_upower returns has a usable name, and its level is either a
+    /// real u8 percent or a plain alphabetic coarse-level word (never "none"/"unknown"
+    /// and never garbage with digits or punctuation).
+    fn check_upower(devs: &[PowerDevice]) -> Result<(), proptest::test_runner::TestCaseError> {
+        for d in devs {
+            prop_assert!(!d.name.is_empty(), "empty device name in {:?}", d);
+            match d.level.strip_suffix('%') {
+                Some(p) => prop_assert!(p.parse::<u8>().is_ok(), "level {:?} is not a percent", d.level),
+                None => prop_assert!(
+                    !d.level.is_empty()
+                        && d.level.chars().all(|c| c.is_ascii_alphabetic())
+                        && !matches!(d.level.as_str(), "none" | "unknown"),
+                    "level {:?} is not a coarse level word UPower could report",
+                    d.level
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// upower-dump-shaped blocks: field lines, blocks separated by a blank line.
+    fn upower_blocks() -> impl Strategy<Value = String> {
+        let line = prop_oneof![
+            Just("Device: /org/freedesktop/UPower/devices/bat0".to_string()),
+            Just("Device: /org/freedesktop/UPower/devices/DisplayDevice".to_string()),
+            Just("Device:/".to_string()),
+            Just("Device:".to_string()),
+            Just("Device: /".to_string()),
+            Just("Device: /x".to_string()),
+            "percentage:[ ]?[0-9]{0,3}[%,]?".prop_map(|s| s),
+            "battery-level: [a-z%]{0,8}".prop_map(|s| s),
+            Just("state: charging".to_string()),
+            Just("state: discharging".to_string()),
+            "model: [A-Za-z0-9 ]{0,12}".prop_map(|s| s),
+            Just("online: yes".to_string()),
+            "[A-Za-z: ]{0,20}".prop_map(|s| s),
+        ];
+        proptest::collection::vec(proptest::collection::vec(line, 0..7).prop_map(|ls| ls.join("\n")), 0..5)
+            .prop_map(|blocks| blocks.join("\n\n"))
+    }
+
+    proptest! {
+        #[test]
+        fn parse_headset_never_panics_on_any_text(s in any::<String>()) {
+            let _ = parse_headset(&s);
+        }
+
+        #[test]
+        fn parse_headset_never_panics_on_any_json(v in json_tree()) {
+            let _ = parse_headset(&serde_json::to_string(&v).unwrap());
+        }
+
+        #[test]
+        fn parse_headset_output_never_panics(success in any::<bool>(), out in any::<String>(), err in any::<String>()) {
+            let _ = parse_headset_output(success, &out, &err);
+        }
+
+        #[test]
+        fn headset_battery_maps_the_status_string_not_a_guess(
+            status in prop_oneof![
+                Just("BATTERY_AVAILABLE".to_string()),
+                Just("BATTERY_CHARGING".to_string()),
+                Just("BATTERY_UNAVAILABLE".to_string()),
+                "[A-Z_]{3,20}",
+            ],
+            level in any::<i64>(),
+        ) {
+            let j = format!(r#"{{"devices":[{{"battery":{{"status":"{status}","level":{level}}}}}]}}"#);
+            let h = parse_headset(&j).unwrap().unwrap();
+            let expect = match status.as_str() {
+                "BATTERY_AVAILABLE" => u8::try_from(level).ok().map(Battery::Level).unwrap_or(Battery::Unknown),
+                "BATTERY_CHARGING" => Battery::Charging(u8::try_from(level).ok()),
+                _ => Battery::Off,
+            };
+            prop_assert_eq!(h.battery, expect, "status {:?} level {}", status, level);
+        }
+
+        #[test]
+        fn parse_upower_never_panics(text in any::<String>()) {
+            let _ = parse_upower(&text);
+        }
+
+        #[test]
+        fn parse_upower_never_panics_on_tool_shaped_text(text in tool_lines()) {
+            check_upower(&parse_upower(&text))?;
+        }
+
+        #[test]
+        fn parse_upower_never_panics_on_dump_shaped_blocks(text in upower_blocks()) {
+            check_upower(&parse_upower(&text))?;
+        }
+
+        #[test]
+        fn parse_amixer_never_panics(text in any::<String>()) {
+            let _ = parse_amixer(&text);
+        }
+
+        #[test]
+        fn parse_amixer_never_panics_on_tool_shaped_text(text in tool_lines()) {
+            let _ = parse_amixer(&text);
+        }
+
+        #[test]
+        fn parse_amixer_never_panics_on_structured_lines(text in amixer_lines()) {
+            let _ = parse_amixer(&text);
+        }
+
+        #[test]
+        fn parse_amixer_reads_a_generated_control_block(
+            pmax in any::<u32>(),
+            cmax in any::<u32>(),
+            pv in any::<u32>(),
+            cv in any::<u32>(),
+            psw in any::<bool>(),
+            csw in any::<bool>(),
+            with_play in any::<bool>(),
+            with_cap in any::<bool>(),
+        ) {
+            let mut limits = String::new();
+            if with_play {
+                limits += &format!("Playback 0 - {pmax} ");
+            }
+            if with_cap {
+                limits += &format!("Capture 0 - {cmax}");
+            }
+            let sw = |on: bool| if on { "[on]" } else { "[off]" };
+            let mut chan = String::new();
+            if with_play {
+                chan += &format!("Playback {pv} [50%] {} ", sw(psw));
+            }
+            if with_cap {
+                chan += &format!("Capture {cv} [50%] {}", sw(csw));
+            }
+            let text = format!("Simple mixer control 'Mic',0\n  Limits:{limits}\n  Mono: {chan}");
+            let (play, cap) = parse_amixer(&text);
+            // a generated Limits line always carries the max when the direction exists
+            let expect_play = with_play.then_some(Level { value: pv, max: pmax, on: psw });
+            let expect_cap = with_cap.then_some(Level { value: cv, max: cmax, on: csw });
+            prop_assert_eq!(play, expect_play);
+            prop_assert_eq!(cap, expect_cap);
+        }
+
+        #[test]
+        fn parse_cards_never_panics_and_returns_the_trimmed_bracket_id(text in any::<String>(), name in any::<String>()) {
+            // the card id is the trimmed text between the first [ and the next ] on the
+            // first line containing the name ("  2 [Yeti   ]: ..." -> "Yeti"); a missing
+            // or empty bracket pair is None, never the rest of the line
+            let expect = text
+                .lines()
+                .find(|l| l.contains(&name))
+                .and_then(|l| l.split_once('['))
+                .and_then(|(_, rest)| rest.split_once(']'))
+                .map(|(id, _)| id.trim().to_string())
+                .filter(|s| !s.is_empty());
+            prop_assert_eq!(parse_cards(&text, &name), expect);
+        }
     }
 }

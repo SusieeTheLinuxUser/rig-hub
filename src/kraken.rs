@@ -125,7 +125,9 @@ impl Kraken {
         let file = std::io::BufReader::new(std::fs::File::open(path)?);
         // Decode one frame at a time so a huge GIF can't be pulled into RAM whole.
         let frames = GifDecoder::new(file)?.into_frames();
-        let mut out = Vec::new();
+        // Encode into a sink that fails as soon as the size passes the LCD limit, so a
+        // GIF with thousands of frames aborts mid-encode instead of growing without bound.
+        let mut out = LimitedWriter::default();
         {
             let mut enc = GifEncoder::new_with_speed(&mut out, 10);
             enc.set_repeat(Repeat::Infinite)?;
@@ -136,6 +138,7 @@ impl Kraken {
                 enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay))?;
             }
         }
+        let out = out.buf;
         ensure!(
             out.len() / 1000 < LCD_TOTAL_MEMORY,
             "GIF is {} MB after resizing; the LCD holds 24 MB",
@@ -145,19 +148,7 @@ impl Kraken {
     }
 
     fn prepare(&self, img: RgbaImage, angle: f32) -> RgbaImage {
-        let img = DynamicImage::ImageRgba8(img)
-            .resize_to_fill(self.side, self.side, FilterType::CatmullRom)
-            .to_rgba8();
-        let angle = angle.rem_euclid(360.0);
-        if angle == 0.0 {
-            return img;
-        }
-        imageproc::geometric_transformations::rotate_about_center(
-            &img,
-            angle.to_radians(),
-            imageproc::geometric_transformations::Interpolation::Bilinear,
-            imageproc::geometric_transformations::Border::Constant(image::Rgba([0, 0, 0, 255])),
-        )
+        prepared(img, self.side, angle)
     }
 
     // ---- bucket memory management (liquidctl `_send_data` and friends) ----
@@ -236,6 +227,52 @@ impl Kraken {
     }
 }
 
+/// Resize to the LCD and rotate clockwise by `angle` degrees. A non-finite angle (a corrupt
+/// settings.json can hold one: JSON has no NaN, but an overflow like 1e999 parses to
+/// infinity) counts as no rotation — `rem_euclid` would turn it into NaN and the upload
+/// into a black screen. `prepared` instead of the `prepare` method so tests can run it
+/// without hardware.
+fn prepared(img: RgbaImage, side: u32, angle: f32) -> RgbaImage {
+    let img = DynamicImage::ImageRgba8(img)
+        .resize_to_fill(side, side, FilterType::CatmullRom)
+        .to_rgba8();
+    let angle = if angle.is_finite() { angle.rem_euclid(360.0) } else { 0.0 };
+    if angle == 0.0 {
+        return img;
+    }
+    imageproc::geometric_transformations::rotate_about_center(
+        &img,
+        angle.to_radians(),
+        imageproc::geometric_transformations::Interpolation::Bilinear,
+        imageproc::geometric_transformations::Border::Constant(image::Rgba([0, 0, 0, 255])),
+    )
+}
+
+/// `Write` sink for the re-encoded GIF: keeps the bytes and fails once the encoded size
+/// passes the LCD limit (same math as the final check in `show_gif`), so a huge GIF
+/// aborts mid-encode instead of growing the buffer without bound.
+#[derive(Default)]
+struct LimitedWriter {
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for LimitedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() / 1000 >= LCD_TOTAL_MEMORY {
+            return Err(std::io::Error::other(format!(
+                "GIF is {} MB after resizing; the LCD holds 24 MB",
+                self.buf.len() / 1_000_000
+            )));
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn bulk_write(ep: &mut nusb::Endpoint<Bulk, Out>, data: Vec<u8>) -> Result<()> {
     ep.submit(data.into());
     ep.wait_next_complete(Duration::from_secs(5))
@@ -245,34 +282,38 @@ fn bulk_write(ep: &mut nusb::Endpoint<Bulk, Out>, data: Vec<u8>) -> Result<()> {
 }
 
 /// Where to put `pages` of data for bucket `index`; None = memory full, wipe and restart.
-/// Straight port of liquidctl's `_get_bucket_memory_offset`.
+/// Straight port of liquidctl's `_get_bucket_memory_offset`. The bucket table comes from
+/// the device, so every read is bounds-checked and the offset math saturates: a corrupt
+/// table must yield None (wipe and restart) or an offset that fits, never a panic or an
+/// offset past the end of the LCD's memory.
 fn memory_offset(buckets: &[[u8; REPORT]], index: usize, pages: usize) -> Option<[u8; 2]> {
-    let cur = &buckets[index];
+    let cur = buckets.get(index)?;
     let field = |b: &[u8; REPORT], at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
     let (cur_off, cur_size) = (field(cur, 17), field(cur, 19));
-    if pages <= cur_size {
+    let cur_end = cur_off.saturating_add(pages);
+    if pages <= cur_size && cur_end <= LCD_TOTAL_MEMORY {
         return Some([cur[17], cur[18]]);
     }
     let (mut min_used, mut max_used, mut overlap) = (cur_off, 0, false);
     for (i, b) in buckets.iter().enumerate() {
         let start = field(b, 17);
-        let end = start + field(b, 19);
+        let end = start.saturating_add(field(b, 19));
         max_used = max_used.max(end);
         min_used = min_used.min(start);
-        if (start > cur_off && start < cur_off + pages)
+        if (start > cur_off && start < cur_end)
             || (start < cur_off && end > cur_off)
             || (start == cur_off && i != index)
         {
             overlap = true;
         }
     }
-    if !overlap && cur_off + pages <= LCD_TOTAL_MEMORY {
+    if !overlap && cur_end <= LCD_TOTAL_MEMORY {
         return Some([cur[17], cur[18]]);
     }
-    if max_used + pages < LCD_TOTAL_MEMORY {
+    if max_used.saturating_add(pages) < LCD_TOTAL_MEMORY {
         return Some((max_used as u16).to_le_bytes());
     }
-    if pages < min_used {
+    if pages < min_used && pages <= LCD_TOTAL_MEMORY {
         return Some([0, 0]);
     }
     None
@@ -286,7 +327,7 @@ pub fn status() -> Result<Status> {
         .or_else(|| crate::hwmon("x53"))
         .context("nzxt-kraken3 kernel driver not loaded")?;
     let read = |f: &str| -> f32 {
-        std::fs::read_to_string(dir.join(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0)
+        std::fs::read_to_string(dir.join(f)).ok().map(|s| hwmon_value(&s)).unwrap_or(0.0)
     };
     Ok(Status {
         liquid_c: read("temp1_input") / 1000.0,
@@ -295,6 +336,13 @@ pub fn status() -> Result<Status> {
         fan_rpm: read("fan2_input") as u32,
         fan_pct: read("pwm2") * 100.0 / 255.0,
     })
+}
+
+/// One hwmon reading. `f32::from_str` also accepts "nan"/"inf", and a NaN liquid
+/// temperature or pump duty would reach the tray, the widget and the UI as text;
+/// anything unreadable or non-finite counts as 0.0, like every other bad reading.
+fn hwmon_value(text: &str) -> f32 {
+    text.trim().parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -360,5 +408,158 @@ mod tests {
         e[1] = bucket(0, (LCD_TOTAL_MEMORY - 320) as u16);
         e[2] = bucket((LCD_TOTAL_MEMORY - 320) as u16, 0);
         assert_eq!(memory_offset(&e, 2, 320), Some(((LCD_TOTAL_MEMORY - 320) as u16).to_le_bytes()));
+    }
+
+    #[test]
+    fn offset_edges_last_bucket_and_zero_pages() {
+        let empty = vec![[0u8; REPORT]; 16];
+        // zero pages reuse the slot's own offset (an upload is never 0 pages, but
+        // the math must not panic or wrap)
+        assert_eq!(memory_offset(&empty, 0, 0), Some([0, 0]));
+        // the LAST bucket as the write target: its own space is reused
+        let mut b = empty.clone();
+        b[15] = bucket(20000, 1000);
+        assert_eq!(memory_offset(&b, 15, 500), Some(20000u16.to_le_bytes()));
+        // too big for the slot with an overlapping bucket in the way: append after
+        // the last used byte
+        let mut c = empty.clone();
+        c[15] = bucket(0, 100);
+        c[5] = bucket(50, 100);
+        assert_eq!(memory_offset(&c, 15, 200), Some(150u16.to_le_bytes()));
+    }
+
+    #[test]
+    fn a_broken_angle_reaches_the_lcd_as_a_normal_rotation() {
+        // a corrupt settings.json can hold a non-finite lcd_angle (JSON has no NaN, but an
+        // overflow like 1e999 parses to infinity): it must count as no rotation instead of
+        // feeding NaN into the rotation and uploading a black screen
+        let img = RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255]));
+        let plain = prepared(img.clone(), 32, 0.0);
+        assert!(prepared(img.clone(), 32, f32::NAN) == plain, "NaN counts as no rotation");
+        assert!(prepared(img.clone(), 32, f32::INFINITY) == plain, "infinity counts as no rotation");
+        // whole turns and overshoot wrap into range, like the UI slider's ±180°
+        assert!(prepared(img.clone(), 32, 360.0) == plain);
+        assert!(prepared(img.clone(), 32, 390.0) == prepared(img.clone(), 32, 30.0));
+        assert!(prepared(img.clone(), 32, -90.0) == prepared(img.clone(), 32, 270.0));
+    }
+
+    #[test]
+    fn hwmon_readings_reject_non_finite() {
+        // f32::from_str also accepts "nan"/"inf"; a NaN liquid temperature or pump duty
+        // would reach the tray, the widget and the UI as "NaN °C" / "NaN%"
+        assert_eq!(hwmon_value("  45000\n"), 45000.0);
+        assert_eq!(hwmon_value("-12000"), -12000.0, "a sub-zero coolant temp is a real reading");
+        // anything unreadable counts as 0, like every other bad reading
+        assert_eq!(hwmon_value(""), 0.0);
+        assert_eq!(hwmon_value("garbage"), 0.0);
+        assert_eq!(hwmon_value("nan"), 0.0, "NaN is not a reading");
+        assert_eq!(hwmon_value("inf"), 0.0, "an overflow is not a reading");
+        assert_eq!(hwmon_value("-inf"), 0.0);
+        assert_eq!(hwmon_value("1e999"), 0.0);
+    }
+
+    #[test]
+    fn memory_offset_out_of_range_index_is_none_not_a_panic() {
+        // the bucket table comes from the device; an index past its end must read as
+        // "no space" (None), never panic
+        let empty = vec![[0u8; REPORT]; 16];
+        assert_eq!(memory_offset(&empty, 16, 10), None);
+        assert_eq!(memory_offset(&empty, usize::MAX, 10), None);
+        assert_eq!(memory_offset(&[], 0, 10), None);
+    }
+
+    #[test]
+    fn memory_offset_huge_page_count_does_not_overflow() {
+        // a garbage/corrupt page count must not overflow the offset math in a debug build
+        let empty = vec![[0u8; REPORT]; 16];
+        assert_eq!(memory_offset(&empty, 0, usize::MAX), None);
+        let mut b = empty.clone();
+        b[2] = bucket(5000, 100);
+        assert_eq!(memory_offset(&b, 2, usize::MAX), None);
+    }
+
+    #[test]
+    fn memory_offset_reuse_never_runs_past_the_end_of_lcd_memory() {
+        // a bucket table claiming space past the end of the LCD's 24 MB: reusing that
+        // slot would write past the end, so the offset must stay inside the memory
+        let empty = vec![[0u8; REPORT]; 16];
+        let mut b = empty.clone();
+        b[2] = bucket(24000, 1000); // claims pages 24000..25000, past the 24320-page end
+        let off = memory_offset(&b, 2, 1000);
+        if let Some(off) = off {
+            let at = u16::from_le_bytes(off) as usize;
+            assert!(at + 1000 <= LCD_TOTAL_MEMORY, "offset {at} + 1000 pages runs past {LCD_TOTAL_MEMORY}");
+        }
+        // a bucket fully inside the memory is still reused as before
+        let mut c = empty.clone();
+        c[2] = bucket(24000, 320);
+        assert_eq!(memory_offset(&c, 2, 320), Some(24000u16.to_le_bytes()));
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn any_bucket() -> impl Strategy<Value = [u8; REPORT]> {
+        proptest::collection::vec(any::<u8>(), REPORT).prop_map(|v| {
+            let mut b = [0u8; REPORT];
+            b.copy_from_slice(&v);
+            b
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn memory_offset_never_panics_on_any_bucket_table(
+            buckets in proptest::collection::vec(any_bucket(), 16..=16),
+            index in any::<usize>(),
+            pages in any::<usize>(),
+        ) {
+            let _ = memory_offset(&buckets, index, pages);
+        }
+
+        #[test]
+        fn memory_offset_never_points_past_lcd_memory(
+            buckets in proptest::collection::vec(any_bucket(), 16..=16),
+            index in 0..16usize,
+            pages in 0..1_000_000usize,
+        ) {
+            if let Some(off) = memory_offset(&buckets, index, pages) {
+                let at = u16::from_le_bytes(off) as usize;
+                prop_assert!(at + pages <= LCD_TOTAL_MEMORY, "offset {} + {} pages runs past {}", at, pages, LCD_TOTAL_MEMORY);
+            }
+        }
+
+        #[test]
+        fn hwmon_value_is_always_a_finite_reading(s in any::<String>()) {
+            prop_assert!(hwmon_value(&s).is_finite(), "{:?} gave {}", s, hwmon_value(&s));
+        }
+
+        #[test]
+        fn prepared_never_panics_and_fills_the_lcd_side(
+            side in 1u32..=256,
+            angle in any::<f32>(),
+            w in 1u32..=32,
+            h in 1u32..=32,
+        ) {
+            let img = RgbaImage::from_pixel(w, h, image::Rgba([9, 8, 7, 255]));
+            let out = prepared(img, side, angle);
+            prop_assert_eq!((out.width(), out.height()), (side, side));
+        }
+
+        #[test]
+        fn a_non_finite_angle_uploads_like_no_rotation(
+            side in 1u32..=64,
+            w in 1u32..=16,
+            h in 1u32..=16,
+        ) {
+            let img = RgbaImage::from_pixel(w, h, image::Rgba([200, 100, 50, 255]));
+            let plain = prepared(img.clone(), side, 0.0);
+            prop_assert_eq!(prepared(img.clone(), side, f32::NAN), plain.clone());
+            prop_assert_eq!(prepared(img.clone(), side, f32::INFINITY), plain.clone());
+            prop_assert_eq!(prepared(img, side, f32::NEG_INFINITY), plain);
+        }
     }
 }

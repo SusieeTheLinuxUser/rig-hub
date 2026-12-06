@@ -4,14 +4,14 @@
 use crate::{audio, kraken};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // --------------------------------------------------------------- settings
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: String,
@@ -46,21 +46,149 @@ fn settings_path() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Self {
-        settings_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        match settings_path() {
+            Some(p) => Self::load_from(&p),
+            None => Default::default(),
+        }
     }
 
-    pub fn save(&self) {
-        let Some(p) = settings_path() else { return };
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
-        // Atomic: a crash mid-write would otherwise leave a file `load` can't parse, and every
-        // setting would silently reset to its default.
-        // rename() would replace a symlinked settings.json (dotfiles) instead of its target.
-        let p = std::fs::canonicalize(&p).unwrap_or(p);
-        let _ = crate::write_atomic(&p, &serde_json::to_string_pretty(self).unwrap(), true);
+    /// What load() does with a file it found: parse it field by field, or fall back to defaults.
+    /// `load_from` instead of `load` so tests can point at a temp dir.
+    fn load_from(path: &Path) -> Self {
+        // Temp files from a crashed save sit next to the write target. For a
+        // symlinked settings.json that is the target's directory, not the link's.
+        clean_tmp(&settings_target(path).unwrap_or_else(|| path.to_path_buf()));
+        // bytes, not read_to_string: a file with invalid UTF-8 is unparseable all the same
+        // and must be kept as .bad before the next save overwrites it
+        let Ok(bytes) = std::fs::read(path) else { return Default::default() };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if std::str::from_utf8(&bytes).is_err() {
+            // lossy decoding may still parse (a bad byte inside a string), but it changed the data
+            keep_bad_copy(path, &bytes);
+        }
+        // anything that isn't a JSON object can't be recovered field by field
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            keep_bad_copy(path, &bytes);
+            return Default::default();
+        };
+        let serde_json::Value::Object(map) = v else {
+            keep_bad_copy(path, &bytes);
+            return Default::default();
+        };
+        // the normal case: every field is fine, so serde takes the whole struct
+        if let Ok(s) = serde_json::from_value::<Self>(serde_json::Value::Object(map.clone())) {
+            return s;
+        }
+        let mut s = Self::default();
+        let mut dropped = false;
+        // take one known field at a time: a wrong-typed (or null) one falls back to its
+        // default while every good field survives. Unknown fields stay ignored.
+        macro_rules! field {
+            ($name:ident) => {
+                match map.get(stringify!($name)).map(|v| serde_json::from_value::<_>(v.clone())) {
+                    Some(Ok(value)) => s.$name = value,
+                    Some(Err(_)) => dropped = true, // the default from Self::default() stands
+                    None => {}
+                }
+            };
+        }
+        field!(theme);
+        field!(close_to_tray);
+        field!(notify_dpi);
+        field!(notify_battery);
+        field!(lcd_image);
+        field!(lcd_angle);
+        field!(sidetone);
+        field!(idle_minutes);
+        if dropped {
+            // the file was readable, but something in it was lost: keep the original so
+            // what was dropped can be recovered by hand (first copy wins, like below)
+            keep_bad_copy(path, &bytes);
+        }
+        s
     }
+
+    /// True when the settings reached the disk. A full disk or a read-only config dir
+    /// would otherwise fail silently forever; the UI shows a one-time notice on false.
+    pub fn save(&self) -> bool {
+        let Some(p) = settings_path() else { return false };
+        // create_dir_all failing means the same thing as the write failing: false
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        self.save_at(&p)
+    }
+
+    /// save() on an explicit path, so tests can use a temp dir. Atomic: a crash mid-write
+    /// would otherwise leave a file `load` can't parse, and every setting would silently
+    /// reset to its default. rename() would replace a symlinked settings.json (dotfiles)
+    /// instead of its target, so the write goes to the resolved target: canonicalize when
+    /// the target exists, otherwise read_link hops for a dangling link, which canonicalize
+    /// fails on.
+    fn save_at(&self, path: &Path) -> bool {
+        let Some(p) = settings_target(path) else { return false };
+        let Ok(body) = serde_json::to_string_pretty(self) else { return false };
+        crate::write_atomic(&p, &body, true)
+    }
+}
+
+/// The file a settings write actually replaces. Follows a symlinked
+/// settings.json (dotfiles) to its target, including a dangling link.
+/// None when the chain cycles or is too long: the caller must not replace a link.
+fn settings_target(path: &Path) -> Option<PathBuf> {
+    let mut p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for _ in 0..40 {
+        if !p.is_symlink() {
+            return Some(p);
+        }
+        let next = std::fs::read_link(&p).ok()?;
+        p = if next.is_absolute() {
+            next
+        } else {
+            p.parent().unwrap_or(Path::new(".")).join(next)
+        };
+    }
+    None
+}
+
+/// A crash mid-write leaves `settings.tmp.<pid>` next to settings.json forever (that's
+/// write_atomic's per-process temp name, main.rs `tmp_path`). On load, sweep the ones whose
+/// pid isn't ours — ours may belong to a write happening right now. Another pid may be a
+/// second instance saving right now too (no exclusive access), so only files untouched for
+/// a minute go; a save takes milliseconds. Only that exact name pattern is touched: same
+/// stem, `.tmp.`, a numeric pid, a regular file.
+const STALE_TMP: Duration = Duration::from_secs(60);
+
+fn clean_tmp(path: &Path) {
+    let Some(stem) = path.file_stem() else { return };
+    let prefix = format!("{}.tmp.", stem.to_string_lossy());
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir(path.parent().unwrap_or(Path::new("."))) else { return };
+    for e in entries.flatten() {
+        let Some(pid) = e.file_name().to_string_lossy().strip_prefix(&prefix).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        if pid != me {
+            // regular files only: never a directory or a symlink that happens to match
+            let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE_TMP));
+            if old && e.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// An unparseable settings.json (half-written by a crash, hand-edit typo) falls back to
+/// defaults, and the next save would overwrite the file — the user's settings would be gone
+/// for good. Keep the first unreadable copy next to the file as settings.json.bad so it can
+/// be recovered by hand; a later bad file never replaces it, because the first copy is the
+/// user's own file and the later ones are ours. A symlinked settings.json (dotfiles) gets
+/// its copy next to the link, not into the dotfiles target.
+fn keep_bad_copy(path: &Path, bytes: &[u8]) {
+    let Some(name) = path.file_name() else { return };
+    let mut name = name.to_os_string();
+    name.push(".bad");
+    let bad = path.with_file_name(name);
+    if bad.exists() {
+        return;
+    }
+    let _ = crate::write_atomic(&bad, bytes, true);
 }
 
 // ------------------------------------------------------------------ state
@@ -98,6 +226,8 @@ pub struct Toast {
     pub text: String,
     pub error: bool,
     pub at: Instant,
+    /// set by the UI once the toast has been rendered; an undisplayed error is never replaced
+    pub shown: bool,
 }
 
 #[derive(Default)]
@@ -116,6 +246,14 @@ pub struct State {
     pub batteries: Vec<audio::PowerDevice>,
     pub mic: Dev<Mic>,
     pub busy: Option<&'static str>,
+    /// an LCD image/rotation upload is queued or running. Set by the UI when it sends one,
+    /// cleared by the cooler worker in the same update that stores the result, so rotation
+    /// and image picking never read a stale `lcd_angle` (`busy` is shared with the mouse).
+    pub lcd_pending: bool,
+    /// the cooler worker has taken the pending upload off the channel and is running it. A
+    /// worker crash clears `lcd_pending` only then; an upload still queued survives the
+    /// restart and keeps the controls locked until it's done.
+    pub lcd_running: bool,
     pub toast: Option<Toast>,
     /// newest release tag, when GitHub has one this build doesn't (checked once at startup)
     pub update: Option<String>,
@@ -142,8 +280,33 @@ fn update(st: &Shared, ctx: &Context, f: impl FnOnce(&mut State)) {
     ctx.request_repaint();
 }
 
+/// A toast expires only once it has been displayed (`shown`, set on a visible paint) and only
+/// while idle: while `busy` is set the toast renders below the spinner, so it must not expire
+/// unseen (an upload error stays visible through a long upload or a tray-hidden window).
+pub fn toast_expired(t: &Toast, busy: bool) -> bool {
+    !busy && t.shown && t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })
+}
+
+/// Set a toast. An error that has not been displayed yet is preserved: the new message is
+/// folded into it and its timer refreshed, so neither the prior error nor the fresh result
+/// is lost, and the error is still shown even if rendering was delayed past its lifetime
+/// (modal picker dialog, hidden window, or the worker finishing before the next frame).
+pub fn set_toast(s: &mut State, text: impl Into<String>, error: bool) {
+    let text = text.into();
+    match &mut s.toast {
+        Some(t) if t.error && !t.shown => {
+            if !t.text.contains(&text) {
+                t.text.push_str("; ");
+                t.text.push_str(&text);
+            }
+            t.at = Instant::now();
+        }
+        _ => s.toast = Some(Toast { text, error, at: Instant::now(), shown: false }),
+    }
+}
+
 fn toast(st: &Shared, ctx: &Context, text: impl Into<String>, error: bool) {
-    update(st, ctx, |s| s.toast = Some(Toast { text: text.into(), error, at: Instant::now() }));
+    update(st, ctx, |s| set_toast(s, text, error));
 }
 
 /// Report the result of a user action as a toast.
@@ -199,18 +362,97 @@ pub struct Workers {
     pub mic: Sender<MicCmd>,
 }
 
-pub fn spawn(st: Shared, ctx: Context) -> Workers {
-    fn go<C: Send + 'static>(name: &str, st: &Shared, ctx: &Context, f: fn(Shared, Context, Receiver<C>)) -> Sender<C> {
-        let (tx, rx) = channel();
-        let (st, ctx) = (st.clone(), ctx.clone());
-        std::thread::Builder::new().name(name.into()).spawn(move || f(st, ctx, rx)).unwrap();
-        tx
+// `busy` is one shared field; a crashed worker's reset clears only its own marker, so a
+// headset panic can't re-enable the LCD controls mid-upload.
+const LCD_BUSY: &str = "Uploading to the LCD…";
+const MOUSE_BUSY: &str = "Saving to the mouse…";
+
+/// One device worker thread. Only the worker ever moves its device out of `Loading`, so a
+/// panic in it would leave that page on "Looking for the device…" forever: the run is
+/// wrapped in `catch_unwind`, the device is marked Missing (like "not found") and the
+/// worker starts from scratch. `f` borrows the receiver (a `Receiver` can't be cloned), so
+/// it survives a panicking run and commands sent meanwhile queue up for the restart.
+/// A worker only returns on its own when its channel is gone (app shutting down).
+fn go<C: Send + 'static>(
+    name: &str,
+    st: &Shared,
+    ctx: &Context,
+    reset: fn(&mut State),
+    f: fn(Shared, Context, &Receiver<C>),
+) -> Sender<C> {
+    let (tx, rx) = channel();
+    let (st, ctx) = (st.clone(), ctx.clone());
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(st.clone(), ctx.clone(), &rx))).is_err() {
+            update(&st, &ctx, reset);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    })
+    .unwrap();
+    tx
+}
+
+/// A command the worker cannot run (no cooler) is dropped. A dropped upload is no longer
+/// pending, and it must still be reported: a picker selection is never lost silently.
+/// Other dropped commands leave a queued upload alone.
+fn dropped(st: &Shared, ctx: &Context, cmd: &CoolerCmd) {
+    if matches!(cmd, CoolerCmd::Show(..)) {
+        update(st, ctx, |s| s.lcd_pending = false);
+        toast(st, ctx, "Cooler is not connected; the image was not uploaded.", true);
     }
-    let cooler = go("cooler", &st, &ctx, cooler);
+}
+
+fn cooler_reset(s: &mut State) {
+    s.cooler = Dev::Missing("The cooler worker crashed; restarting it.".into());
+    // the crashed upload is gone; one still queued runs after the restart and clears it then
+    if std::mem::take(&mut s.lcd_running) {
+        s.lcd_pending = false;
+    }
+    if s.busy == Some(LCD_BUSY) {
+        s.busy = None;
+    }
+}
+
+pub fn spawn(st: Shared, ctx: Context) -> Workers {
+    let cooler = go(
+        "cooler",
+        &st,
+        &ctx,
+        cooler_reset,
+        cooler,
+    );
     #[cfg(target_os = "linux")]
-    let mouse = go("mouse", &st, &ctx, mouse);
-    let headset = go("headset", &st, &ctx, headset);
-    let mic = go("mic", &st, &ctx, mic);
+    let mouse = go(
+        "mouse",
+        &st,
+        &ctx,
+        |s| {
+            s.mouse = Dev::Missing("The mouse worker crashed; restarting it.".into());
+            s.dpi_stage = None; // the next mouse may not report one
+            if s.busy == Some(MOUSE_BUSY) {
+                s.busy = None;
+            }
+        },
+        mouse,
+    );
+    let headset = go(
+        "headset",
+        &st,
+        &ctx,
+        |s| {
+            s.headset = Dev::Missing("The headset worker crashed; restarting it.".into());
+        },
+        headset,
+    );
+    let mic = go(
+        "mic",
+        &st,
+        &ctx,
+        |s| {
+            s.mic = Dev::Missing("The microphone worker crashed; restarting it.".into());
+        },
+        mic,
+    );
     // one shot at startup; silent on any failure (curl missing, offline, odd output)
     {
         let (st, ctx) = (st.clone(), ctx.clone());
@@ -228,11 +470,9 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
 /// Ask GitHub where /releases/latest redirects and compare that tag with this build. No HTTP
 /// client here: curl ships with Linux and Windows 10+. Not the API — it allows 60 req/hour.
 fn check_update(st: Shared, ctx: Context) {
-    let mut curl = std::process::Command::new("curl");
+    // audio::command also sets CREATE_NO_WINDOW on Windows, so no black window flashes
+    let mut curl = audio::command("curl");
     curl.args(["-sSI", "--max-time", "10"]).arg(format!("{}/releases/latest", crate::REPO));
-    // Rig Hub has no console on Windows, so a console child would flash a black window.
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut curl, 0x0800_0000); // CREATE_NO_WINDOW
     let Ok(out) = curl.output() else {
         return;
     };
@@ -246,7 +486,7 @@ fn check_update(st: Shared, ctx: Context) {
 
 // ----------------------------------------------------------------- cooler
 
-fn cooler(st: Shared, ctx: Context, rx: Receiver<CoolerCmd>) {
+fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
     let mut api = hidapi::HidApi::new().ok();
     let mut kraken: Option<kraken::Kraken> = None;
     loop {
@@ -282,22 +522,38 @@ fn cooler(st: Shared, ctx: Context, rx: Receiver<CoolerCmd>) {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let Some(k) = &kraken else { continue };
+        let Some(k) = &kraken else {
+            dropped(&st, &ctx, &cmd);
+            continue;
+        };
         let r = match cmd {
-            CoolerCmd::Brightness(pct) => k.set_brightness(pct).map(|()| {
-                update(&st, &ctx, |s| {
-                    if let Dev::Ok(c) = &mut s.cooler {
-                        c.brightness = pct;
-                    }
-                });
-                "Brightness set"
-            }),
-            CoolerCmd::Liquid => k.show_liquid().map(|()| "Showing liquid temperature"),
+            CoolerCmd::Brightness(pct) => {
+                let r = k.set_brightness(pct);
+                update(&st, &ctx, |s| brightness_done(s, &r, pct));
+                r.map(|()| "Brightness set")
+            }
+            CoolerCmd::Liquid => {
+                let r = k.show_liquid();
+                update(&st, &ctx, |s| lcd_done(s, &r, None));
+                r.map(|()| "Showing liquid temperature")
+            }
             CoolerCmd::Show(path, angle) => {
-                update(&st, &ctx, |s| s.busy = Some("Uploading to the LCD…"));
+                update(&st, &ctx, |s| {
+                    s.busy = Some(LCD_BUSY);
+                    s.lcd_running = true;
+                });
                 let gif = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
                 let r = if gif { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
-                update(&st, &ctx, |s| s.busy = None);
+                // one update, so the UI never sees the controls free with the old image/angle
+                update(&st, &ctx, |s| {
+                    lcd_done(s, &r, Some(path.clone()));
+                    angle_done(s, &r, angle);
+                    if s.busy == Some(LCD_BUSY) {
+                        s.busy = None;
+                    }
+                    s.lcd_pending = false;
+                    s.lcd_running = false;
+                });
                 r.map(|()| "LCD updated")
             }
         };
@@ -308,6 +564,34 @@ fn cooler(st: Shared, ctx: Context, rx: Receiver<CoolerCmd>) {
                 kraken = None; // reopen next round in case it was unplugged
             }
         }
+    }
+}
+
+/// The slider moves to `pct` only when the device accepted it, so it never shows a
+/// brightness the cooler refused.
+fn brightness_done(st: &mut State, r: &anyhow::Result<()>, pct: u8) {
+    if r.is_ok()
+        && let Dev::Ok(c) = &mut st.cooler
+    {
+        c.brightness = pct;
+    }
+}
+
+/// `settings.lcd_image` moves to what the LCD now shows, but only when the device took the
+/// content; on failure it keeps the old image, the thing the screen is still showing. The UI
+/// saves settings to disk when they drift from its last saved copy, so this persists.
+fn lcd_done(st: &mut State, r: &anyhow::Result<()>, new: Option<PathBuf>) {
+    if r.is_ok() {
+        st.settings.lcd_image = new;
+    }
+}
+
+/// The rotation reaches settings only when the LCD accepted it, so a failed upload keeps
+/// the angle the screen is still showing. The UI saves settings to disk when they drift
+/// from its last saved copy, so this persists.
+fn angle_done(st: &mut State, r: &anyhow::Result<()>, angle: f32) {
+    if r.is_ok() {
+        st.settings.lcd_angle = angle;
     }
 }
 
@@ -324,7 +608,7 @@ fn cant_open(e: &anyhow::Error) -> String {
 // ------------------------------------------------------------------ mouse
 
 #[cfg(target_os = "linux")]
-fn mouse(st: Shared, ctx: Context, rx: Receiver<MouseCmd>) {
+fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
     use crate::mouse::{HidppDpi, Ratbag};
 
     let missing = |msg: String| update(&st, &ctx, |s| {
@@ -380,14 +664,20 @@ fn mouse(st: Shared, ctx: Context, rx: Receiver<MouseCmd>) {
                     Some(m) => m.path.clone(),
                     None => continue,
                 };
-                update(&st, &ctx, |s| s.busy = Some("Saving to the mouse…"));
-                let r = match cmd {
-                    MouseCmd::Action(button, action) => rb.set_action(&button, &action),
-                    MouseCmd::Dpi(res, dpi) => rb.set_dpi(&res, dpi),
-                    MouseCmd::Activate(path, iface) => rb.set_active(&path, iface),
+                update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
+                let r = match &cmd {
+                    MouseCmd::Action(button, action) => rb.set_action(button, action),
+                    MouseCmd::Dpi(res, dpi) => rb.set_dpi(res, *dpi),
+                    MouseCmd::Activate(path, iface) => rb.set_active(path, iface),
                     };
                 let r = r.and_then(|()| rb.commit(&device));
-                update(&st, &ctx, |s| s.busy = None);
+                update(&st, &ctx, |s| {
+                    // only our own marker: an LCD upload may have set it meanwhile
+                    if s.busy == Some(MOUSE_BUSY) {
+                        s.busy = None;
+                    }
+                    mouse_done(s, &r, &cmd);
+                });
                 report(&st, &ctx, r, "Saved to the mouse");
                 reload = true;
                 last = None;
@@ -450,27 +740,69 @@ fn mouse(st: Shared, ctx: Context, rx: Receiver<MouseCmd>) {
     }
 }
 
+/// The mouse keeps a change only when ratbagd took it; the UI reads `State`, so it never
+/// shows a button or DPI the mouse refused.
+#[cfg(target_os = "linux")]
+fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
+    if r.is_err() {
+        return;
+    }
+    let Dev::Ok(m) = &mut st.mouse else { return };
+    match cmd {
+        MouseCmd::Action(path, action) => {
+            for p in &mut m.profiles {
+                for b in &mut p.buttons {
+                    if b.path == *path {
+                        b.action = action.clone();
+                    }
+                }
+            }
+        }
+        MouseCmd::Dpi(res, dpi) => {
+            for p in &mut m.profiles {
+                for x in &mut p.resolutions {
+                    if x.path == res.path {
+                        x.dpi = *dpi;
+                    }
+                }
+            }
+        }
+        MouseCmd::Activate(..) => {} // the next reload picks up the new active flags from ratbagd
+    }
+}
+
 // ---------------------------------------------------------------- headset
 
-fn headset(st: Shared, ctx: Context, rx: Receiver<HeadsetCmd>) {
+/// The low-battery warning decision: (notify now, new warned flag). Warn once at 15% or
+/// below, re-arm above 20% or while charging, leave everything else unchanged.
+fn battery_warn(b: &audio::Battery, warned: bool) -> (bool, bool) {
+    match b {
+        audio::Battery::Level(p) if *p <= 15 && !warned => (true, true),
+        audio::Battery::Level(p) if *p > 20 => (false, false),
+        audio::Battery::Charging(_) => (false, false),
+        _ => (false, warned),
+    }
+}
+
+fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
     loop {
         let dev = match audio::headset() {
             Ok(Some(h)) => Dev::Ok(h),
             Ok(None) => Dev::Missing("No headset found by headsetcontrol.".into()),
-            Err(_) => Dev::Missing("Needs HeadsetControl (github.com/Sapd/HeadsetControl).".into()),
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
+                Dev::Missing("Needs HeadsetControl (github.com/Sapd/HeadsetControl).".into())
+            }
+            Err(e) => Dev::Missing(format!("{e:#}")),
         };
         if let Dev::Ok(h) = &dev {
-            match h.battery {
-                audio::Battery::Level(p) if p <= 15 && !warned => {
-                    warned = true;
-                    if st.lock().unwrap().settings.notify_battery {
-                        notify("Headset battery low", &format!("{} is at {p}%", h.name));
-                    }
-                }
-                audio::Battery::Level(p) if p > 20 => warned = false,
-                audio::Battery::Charging(_) => warned = false,
-                _ => {}
+            let (notify_low, new_warned) = battery_warn(&h.battery, warned);
+            warned = new_warned;
+            if notify_low
+                && let audio::Battery::Level(p) = h.battery
+                && st.lock().unwrap().settings.notify_battery
+            {
+                notify("Headset battery low", &format!("{} is at {p}%", h.name));
             }
         }
         let batteries = audio::batteries();
@@ -504,7 +836,7 @@ fn set_or_revert(st: &Shared, ctx: &Context, flag: &str, v: u32, prev: u32, fiel
 
 // -------------------------------------------------------------------- mic
 
-fn mic(st: Shared, ctx: Context, rx: Receiver<MicCmd>) {
+fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
     loop {
         let dev = match audio::find_card("Yeti").or_else(|| audio::find_card("Blue Microphones")) {
             Some(card) => {
@@ -520,10 +852,12 @@ fn mic(st: Shared, ctx: Context, rx: Receiver<MicCmd>) {
         // short poll: the mute button on the mic flips the capture switch
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(cmd) => {
-                if let Some(card) = card
-                    && let Err(e) = audio::mixer_set(&card, cmd.control, cmd.direction, &cmd.value)
-                {
-                    toast(&st, &ctx, format!("Mic: {e:#}"), true);
+                if let Some(card) = card {
+                    let r = audio::mixer_set(&card, cmd.control, cmd.direction, &cmd.value);
+                    update(&st, &ctx, |s| mic_done(s, &r, &cmd));
+                    if let Err(e) = r {
+                        toast(&st, &ctx, format!("Mic: {e:#}"), true);
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -532,9 +866,141 @@ fn mic(st: Shared, ctx: Context, rx: Receiver<MicCmd>) {
     }
 }
 
+/// The Yeti's controls change in `State` only when amixer took the value; the UI reads
+/// `State`, so it never shows a switch or level the mic refused.
+fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
+    if r.is_err() {
+        return;
+    }
+    let Dev::Ok(m) = &mut st.mic else { return };
+    match (cmd.control, cmd.direction, cmd.value.as_str()) {
+        ("Mic", "capture", "cap") => {
+            if let Some(g) = &mut m.gain {
+                g.on = true;
+            }
+        }
+        ("Mic", "capture", "nocap") => {
+            if let Some(g) = &mut m.gain {
+                g.on = false;
+            }
+        }
+        ("Mic", "capture", v) => {
+            if let (Some(g), Ok(v)) = (&mut m.gain, v.parse()) {
+                g.value = v;
+            }
+        }
+        ("Mic", "playback", v) => {
+            if let (Some(l), Ok(v)) = (&mut m.monitor, v.parse()) {
+                l.value = v;
+            }
+        }
+        ("Speaker", "playback", v) => {
+            if let (Some(l), Ok(v)) = (&mut m.speaker, v.parse()) {
+                l.value = v;
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooler_crash_keeps_a_queued_upload_pending() {
+        // crash while the upload runs: it's gone, so the controls unlock
+        let mut s = State { lcd_pending: true, lcd_running: true, busy: Some(LCD_BUSY), ..Default::default() };
+        cooler_reset(&mut s);
+        assert!(!s.lcd_pending && !s.lcd_running && s.busy.is_none());
+        // crash before the worker took it: it still runs after the restart, so stay locked
+        let mut s = State { lcd_pending: true, busy: Some(MOUSE_BUSY), ..Default::default() };
+        cooler_reset(&mut s);
+        assert!(s.lcd_pending, "a queued upload must keep the controls locked across a restart");
+        assert_eq!(s.busy, Some(MOUSE_BUSY), "the mouse's marker is not ours to clear");
+    }
+
+    #[test]
+    fn a_dropped_upload_without_cooler_is_reported() {
+        let ctx = Context(Arc::new(Mutex::new(egui::Context::default())));
+        // a Show dropped because the cooler is gone clears pending and raises an error toast
+        let st: Shared = Arc::new(Mutex::new(State { lcd_pending: true, ..Default::default() }));
+        dropped(&st, &ctx, &CoolerCmd::Show("img.png".into(), 90.0));
+        let s = st.lock().unwrap();
+        assert!(!s.lcd_pending);
+        let t = s.toast.as_ref().expect("a dropped upload must be reported");
+        assert!(t.error && t.text.contains("not uploaded"));
+        // other dropped commands leave a queued upload alone
+        let st: Shared = Arc::new(Mutex::new(State { lcd_pending: true, ..Default::default() }));
+        dropped(&st, &ctx, &CoolerCmd::Brightness(50));
+        let s = st.lock().unwrap();
+        assert!(s.lcd_pending && s.toast.is_none());
+    }
+
+    #[test]
+    fn an_unseen_error_toast_is_preserved_even_when_stale() {
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let ctx = Context(Arc::new(Mutex::new(egui::Context::default())));
+        toast(&st, &ctx, "first failure", true);
+        // the worker can finish before the UI renders: both messages must survive
+        toast(&st, &ctx, "second failure", true);
+        {
+            let s = st.lock().unwrap();
+            let t = s.toast.as_ref().unwrap();
+            assert!(t.error && !t.shown);
+            assert_eq!(t.text, "first failure; second failure");
+        }
+        // once the UI has shown it, a new toast replaces it normally
+        st.lock().unwrap().toast.as_mut().unwrap().shown = true;
+        toast(&st, &ctx, "fresh result", false);
+        assert_eq!(st.lock().unwrap().toast.as_ref().unwrap().text, "fresh result");
+        // a stale unseen error (e.g. the dialog stayed open past its lifetime) still folds
+        // in a late worker result and gets a fresh timer, so it is displayed, not lost
+        let mut s = State {
+            toast: Some(Toast {
+                text: "stale error".into(),
+                error: true,
+                at: Instant::now() - Duration::from_secs(60),
+                shown: false,
+            }),
+            ..Default::default()
+        };
+        set_toast(&mut s, "late result", true);
+        let t = s.toast.as_ref().unwrap();
+        assert_eq!(t.text, "stale error; late result");
+        assert!(!toast_expired(t, false), "the folded toast must not expire before it is shown");
+    }
+
+    /// writes a temp file that looks left behind by a crash: older than `STALE_TMP`
+    fn write_stale(p: &Path) {
+        std::fs::write(p, "stale").unwrap();
+        let old = std::time::SystemTime::now() - STALE_TMP * 2;
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
+    }
+
+    #[test]
+    fn battery_warn_notifies_once_at_15_and_rearms_above_20_or_on_charging() {
+        use audio::Battery::*;
+        // at or below 15% and not warned yet: notify and remember
+        assert_eq!(battery_warn(&Level(10), false), (true, true));
+        assert_eq!(battery_warn(&Level(15), false), (true, true));
+        // already warned: no repeat notification
+        assert_eq!(battery_warn(&Level(10), true), (false, true));
+        // 16-20% is the hysteresis band: no notify, no re-arm
+        assert_eq!(battery_warn(&Level(17), true), (false, true));
+        assert_eq!(battery_warn(&Level(20), true), (false, true));
+        // above 20% re-arms the warning
+        assert_eq!(battery_warn(&Level(21), true), (false, false));
+        // charging re-arms too
+        assert_eq!(battery_warn(&Charging(None), true), (false, false));
+        assert_eq!(battery_warn(&Charging(Some(80)), false), (false, false));
+        // anything else leaves the flag alone
+        assert_eq!(battery_warn(&Off, true), (false, true));
+        // an unknown level never notifies, but a real 0% still warns
+        assert_eq!(battery_warn(&Unknown, false), (false, false));
+        assert_eq!(battery_warn(&Level(0), false), (true, true));
+        assert_eq!(battery_warn(&Off, false), (false, false));
+    }
 
     #[test]
     fn settings_roundtrip() {
@@ -566,5 +1032,597 @@ mod tests {
         // no directory to write into: false, not a panic
         assert!(!crate::write_atomic(&dir.join("no/such/dir/f"), "x", false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_temp_name_is_per_process() {
+        // the single-instance guard isn't guaranteed (AGENTS.md): two instances writing the
+        // same file must not race on one shared temp name and publish interleaved bytes
+        let p = std::env::temp_dir().join("rig-hub-test-name.json");
+        let tmp = crate::tmp_path(&p);
+        assert!(
+            tmp.to_string_lossy().ends_with(&format!(".tmp.{}", std::process::id())),
+            "the temp name must carry our pid so a second instance can't collide with it"
+        );
+    }
+
+    #[test]
+    fn write_atomic_leaves_no_tmp_behind_when_rename_fails() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // the target is a directory, so the final rename can never succeed
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(!crate::write_atomic(&target, "x", false), "renaming onto a directory fails");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "target")
+            .collect();
+        assert!(leftovers.is_empty(), "failed write left temp litter: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.json");
+        assert!(crate::write_atomic(&p, "one", false));
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "settings and status files must be private to the user");
+        // also when overwriting an existing file
+        assert!(crate::write_atomic(&p, "two", true));
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brightness_sticks_only_when_the_device_takes_it() {
+        let mut st = State { cooler: Dev::Ok(Cooler { name: "Kraken Elite", brightness: 30 }), ..Default::default() };
+        // refused: the slider keeps the value the cooler still runs at
+        brightness_done(&mut st, &Err(anyhow::anyhow!("unplugged")), 80);
+        assert!(st.cooler.ok().unwrap().brightness == 30, "a refused brightness must not move the slider");
+        // accepted: now it moves
+        brightness_done(&mut st, &Ok(()), 80);
+        assert!(st.cooler.ok().unwrap().brightness == 80);
+    }
+
+    #[test]
+    fn rotation_sticks_only_when_the_device_takes_it() {
+        let mut st = State { settings: Settings { lcd_angle: 0.0, ..Default::default() }, ..Default::default() };
+        // refused rotation: settings keep the angle the LCD is still showing
+        angle_done(&mut st, &Err(anyhow::anyhow!("unplugged")), 90.0);
+        assert!(st.settings.lcd_angle == 0.0, "a refused rotation must not move the stored angle");
+        // accepted rotation: now it moves
+        angle_done(&mut st, &Ok(()), 90.0);
+        assert!(st.settings.lcd_angle == 90.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mouse_action_sticks_only_when_ratbagd_takes_it() {
+        use crate::mouse::{Action, Button, Mouse, Profile};
+        let btn_path: zbus::OwnedObjectPath = "/org/ratbag/profile0/button4".try_into().unwrap();
+        let mut st = State {
+            mouse: Dev::Ok(Mouse {
+                path: "/org/ratbag/device0".try_into().unwrap(),
+                name: "G502 HERO".into(),
+                model: "g502-hero".into(),
+                profiles: vec![Profile {
+                    path: "/org/ratbag/profile0".try_into().unwrap(),
+                    index: 0,
+                    active: true,
+                    resolutions: vec![],
+                    buttons: vec![Button { path: btn_path.clone(), index: 4, action: Action::None, types: vec![] }],
+                }],
+            }),
+            ..Default::default()
+        };
+        // refused action: the button keeps what the mouse still does
+        let act = MouseCmd::Action(btn_path.clone(), Action::Button(5));
+        mouse_done(&mut st, &Err(anyhow::anyhow!("commit failed")), &act);
+        assert!(st.mouse.ok().unwrap().profiles[0].buttons[0].action == Action::None, "a refused action must not change the button");
+        // accepted action: now it changes
+        mouse_done(&mut st, &Ok(()), &act);
+        assert!(st.mouse.ok().unwrap().profiles[0].buttons[0].action == Action::Button(5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mouse_dpi_sticks_only_when_ratbagd_takes_it() {
+        use crate::mouse::{Mouse, Profile, Resolution};
+        let res_path: zbus::OwnedObjectPath = "/org/ratbag/profile0/resolution0".try_into().unwrap();
+        let mut st = State {
+            mouse: Dev::Ok(Mouse {
+                path: "/org/ratbag/device0".try_into().unwrap(),
+                name: "G502 HERO".into(),
+                model: "g502-hero".into(),
+                profiles: vec![Profile {
+                    path: "/org/ratbag/profile0".try_into().unwrap(),
+                    index: 0,
+                    active: true,
+                    resolutions: vec![Resolution { path: res_path.clone(), index: 0, dpi: 800, pair: true, allowed: vec![400, 800, 1600], active: true, default: false }],
+                    buttons: vec![],
+                }],
+            }),
+            ..Default::default()
+        };
+        // refused DPI: the stage keeps the value the mouse still runs at
+        let dpi = MouseCmd::Dpi(Resolution { path: res_path, index: 0, dpi: 800, pair: true, allowed: vec![400, 800, 1600], active: true, default: false }, 1600);
+        mouse_done(&mut st, &Err(anyhow::anyhow!("commit failed")), &dpi);
+        assert!(st.mouse.ok().unwrap().profiles[0].resolutions[0].dpi == 800, "a refused DPI must not move the stage");
+        // accepted DPI: now it changes
+        mouse_done(&mut st, &Ok(()), &dpi);
+        assert!(st.mouse.ok().unwrap().profiles[0].resolutions[0].dpi == 1600);
+    }
+
+    #[test]
+    fn mic_mute_sticks_only_when_amixer_takes_it() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: true }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            ..Default::default()
+        };
+        // refused mute: the switch stays where the mic has it
+        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into() };
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused mute must not flip the switch");
+        // accepted mute: now it flips
+        mic_done(&mut st, &Ok(()), &mute);
+        assert!(!st.mic.ok().unwrap().gain.as_ref().unwrap().on);
+        // and back the other way
+        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into() };
+        mic_done(&mut st, &Ok(()), &unmute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
+    }
+
+    #[test]
+    fn mic_levels_stick_only_when_amixer_takes_it() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: true }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            ..Default::default()
+        };
+        // refused gain: the slider keeps what the mic still runs at
+        let gain = MicCmd { control: "Mic", direction: "capture", value: "80".into() };
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &gain);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 60, "a refused gain must not move the slider");
+        // accepted gain: now it moves
+        mic_done(&mut st, &Ok(()), &gain);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 80);
+        // monitor and headphone jack volume: same rule
+        let mon = MicCmd { control: "Mic", direction: "playback", value: "40".into() };
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mon);
+        assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 0);
+        mic_done(&mut st, &Ok(()), &mon);
+        assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 40);
+        let spk = MicCmd { control: "Speaker", direction: "playback", value: "25".into() };
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &spk);
+        assert!(st.mic.ok().unwrap().speaker.as_ref().unwrap().value == 10);
+        mic_done(&mut st, &Ok(()), &spk);
+        assert!(st.mic.ok().unwrap().speaker.as_ref().unwrap().value == 25);
+    }
+
+    #[test]
+    fn lcd_image_sticks_only_when_the_device_takes_it() {
+        let old = std::env::temp_dir().join("rig-hub-test-old.png");
+        let new = std::env::temp_dir().join("rig-hub-test-new.gif");
+        let mut st = State { settings: Settings { lcd_image: Some(old.clone()), ..Default::default() }, ..Default::default() };
+        // refused switch back to the liquid temperature: the stored image stays
+        lcd_done(&mut st, &Err(anyhow::anyhow!("unplugged")), None);
+        assert!(st.settings.lcd_image == Some(old.clone()), "a refused change must keep the stored image");
+        // accepted switch: now it clears
+        lcd_done(&mut st, &Ok(()), None);
+        assert!(st.settings.lcd_image.is_none());
+        // same for storing a picked image: refused keeps nothing stored, accepted stores it
+        lcd_done(&mut st, &Err(anyhow::anyhow!("upload failed")), Some(new.clone()));
+        assert!(st.settings.lcd_image.is_none());
+        lcd_done(&mut st, &Ok(()), Some(new.clone()));
+        assert!(st.settings.lcd_image == Some(new));
+    }
+
+    #[test]
+    fn unparseable_settings_are_kept_as_a_bad_copy() {
+        // settings.json that doesn't parse (half-written by a crash, hand-edit typo):
+        // load falls back to defaults and the next save would overwrite the file,
+        // so the unreadable original must be kept for recovery.
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, "banana").unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s == Settings::default(), "unparseable settings fall back to defaults");
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), "banana",
+            "the unreadable original must be kept as settings.json.bad before a save overwrites it");
+        // a later bad file doesn't clobber the first copy (that one is the user's own file)
+        std::fs::write(&p, "{").unwrap();
+        let _ = Settings::load_from(&p);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), "banana");
+        // a readable file in a fresh dir creates no copy
+        let dir2 = std::env::temp_dir().join(format!("rig-hub-test-bad2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let p2 = dir2.join("settings.json");
+        std::fs::write(&p2, r#"{"theme":"Nord"}"#).unwrap();
+        let s = Settings::load_from(&p2);
+        assert!(s.theme == "Nord", "readable settings are used as they are");
+        assert!(!dir2.join("settings.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn a_panicking_worker_marks_missing_and_comes_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static RESETS: AtomicUsize = AtomicUsize::new(0);
+        // panics on its first run, works on its second
+        fn flaky(st: Shared, ctx: Context, rx: &Receiver<()>) {
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("first run dies");
+            }
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            let _ = rx.recv(); // stay until the test drops the sender
+        }
+        fn reset(s: &mut State) {
+            RESETS.fetch_add(1, Ordering::SeqCst);
+            s.cooler = Dev::Missing("restarting".into());
+        }
+        let st: Shared = Arc::default();
+        let ctx = Context::default();
+        let tx = go("test-cooler", &st, &ctx, reset, flaky);
+        drop(tx); // let the worker end once it has recovered
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(st.lock().unwrap().cooler, Dev::Ok(_)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "a panicking worker must restart, not hang on Loading");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(RESETS.load(Ordering::SeqCst) >= 1, "the panic must mark the device Missing first");
+    }
+
+    #[test]
+    fn a_wrong_typed_field_only_resets_itself() {
+        // {"theme": 5, "sidetone": 40}: the whole struct used to fail and every setting
+        // reset to its default; only the wrong-typed field may fall back to its default
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-field-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, r#"{"theme": 5, "sidetone": 40}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Midnight", "the wrong-typed field falls back to its default");
+        assert!(s.sidetone == 40, "the good field must survive");
+        assert!(s.close_to_tray, "untouched fields keep their defaults");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(),
+            r#"{"theme": 5, "sidetone": 40}"#,
+            "what was dropped must be kept next to the file for recovery"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_field_wrong_means_defaults_and_a_bad_copy() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-fields-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x"}"#;
+        std::fs::write(&p, bad).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s == Settings::default(), "no good field is left, so all defaults");
+        // this file names every field; a new Settings field must also join load_from's field! list
+        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), 8);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), bad);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn null_field_falls_back_but_an_optional_null_is_a_value() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-null-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        // null for a plain field is not a value: default, and kept as .bad
+        std::fs::write(&p, r#"{"theme": null, "sidetone": 30}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Midnight");
+        assert!(s.sidetone == 30);
+        assert!(dir.join("settings.json.bad").exists(), "the dropped field is kept for recovery");
+        // null is a real value for an optional field: kept, nothing dropped
+        let dir2 = std::env::temp_dir().join(format!("rig-hub-test-null2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let p2 = dir2.join("settings.json");
+        std::fs::write(&p2, r#"{"lcd_image": null, "theme": "Nord"}"#).unwrap();
+        let s = Settings::load_from(&p2);
+        assert!(s.lcd_image.is_none());
+        assert!(s.theme == "Nord");
+        assert!(!dir2.join("settings.json.bad").exists(), "nothing was dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn a_saved_file_loads_back_unchanged() {
+        // round-trip through a real file on disk, not just through a string
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-round-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let s = Settings { theme: "Nord".into(), lcd_angle: -90.0, lcd_image: Some(dir.clone()), ..Default::default() };
+        s.save_at(&p);
+        assert!(Settings::load_from(&p) == s, "a valid file round-trips unchanged");
+        assert!(!dir.join("settings.json.bad").exists(), "nothing was dropped");
+        // unknown extra fields (a future version) are still ignored, not dropped
+        std::fs::write(&p, r#"{"theme":"Nord","nonsense":{"a":[1]}}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Nord");
+        assert!(!dir.join("settings.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_follows_a_symlinked_settings_json() {
+        // dotfiles: settings.json is a symlink into the dotfiles repo, and a save must
+        // replace the target, not the link
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.json");
+        std::fs::write(&target, "old").unwrap();
+        let link = dir.join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        Settings { theme: "Nord".into(), ..Default::default() }.save_at(&link);
+        let saved = std::fs::read_to_string(&target).unwrap();
+        assert!(saved.contains("\"theme\": \"Nord\""), "the symlink target got the settings");
+        assert!(
+            std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+            "the link itself is still a link"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_follows_a_dangling_symlinked_settings_json() {
+        // A dotfiles link may point to a not-yet-created settings file. Saving must
+        // create the target instead of replacing the link when canonicalize fails.
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-dangling-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.json");
+        let link = dir.join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(Settings { theme: "Nord".into(), ..Default::default() }.save_at(&link));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("\"theme\": \"Nord\""));
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_follows_a_relative_dangling_symlink_target() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-relative-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.json");
+        let link = dir.join("settings.json");
+        std::os::unix::fs::symlink("target.json", &link).unwrap();
+
+        assert!(Settings { theme: "Nord".into(), ..Default::default() }.save_at(&link));
+        assert!(std::fs::read_to_string(&target).unwrap().contains("\"theme\": \"Nord\""));
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_cleans_a_stale_temp_beside_the_symlink_target() {
+        // a crashed save writes settings.tmp.<pid> next to the resolved target.
+        // load used to sweep the link's directory, so a dotfiles target kept the
+        // temp file forever.
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-link-tmp-{}", std::process::id()));
+        let dots = dir.join("dotfiles");
+        let cfg = dir.join("config");
+        std::fs::create_dir_all(&dots).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        let target = dots.join("target.json");
+        std::fs::write(&target, r#"{"theme":"Nord"}"#).unwrap();
+        let link = cfg.join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_stale(&dots.join("target.tmp.999999"));
+        write_stale(&cfg.join("settings.tmp.999999"));
+        let s = Settings::load_from(&link);
+        assert!(s.theme == "Nord");
+        assert!(!dots.join("target.tmp.999999").exists(), "stale temp beside the target is removed");
+        assert!(cfg.join("settings.tmp.999999").exists(), "the link's directory is not where the write goes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_rejects_a_symlink_cycle() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-symlink-cycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.json");
+        let second = dir.join("second.json");
+        std::os::unix::fs::symlink("second.json", &first).unwrap();
+        std::os::unix::fs::symlink("first.json", &second).unwrap();
+
+        assert!(!Settings::default().save_at(&first));
+        assert!(std::fs::symlink_metadata(&first).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&second).unwrap().file_type().is_symlink());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_utf8_settings_are_kept_as_a_bad_copy() {
+        // settings.json with invalid UTF-8: read_to_string used to fail -> plain defaults,
+        // and the broken file was silently overwritten by the next save
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, [0xff, 0xfe]).unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s == Settings::default(), "unparseable bytes fall back to defaults");
+        assert!(
+            dir.join("settings.json.bad").exists(),
+            "the unreadable original must be kept as settings.json.bad"
+        );
+        assert_eq!(std::fs::read(dir.join("settings.json.bad")).unwrap(), [0xff, 0xfe], "the .bad copy keeps the original bytes");
+        // a bad byte inside a JSON string decodes lossily into valid JSON: the original is still kept
+        let _ = std::fs::remove_file(dir.join("settings.json.bad"));
+        std::fs::write(&p, b"{\"theme\":\"\xff\",\"sidetone\":7}").unwrap();
+        let s = Settings::load_from(&p);
+        assert!(s.sidetone == 7);
+        assert_eq!(std::fs::read(dir.join("settings.json.bad")).unwrap(), b"{\"theme\":\"\xff\",\"sidetone\":7}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_tmp_files_from_older_processes_are_cleaned_on_load() {
+        // a crash mid-write leaves settings.tmp.<oldpid> next to settings.json forever
+        // (write_atomic's temp name carries the pid); load must sweep those, and only those
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-tmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, r#"{"theme":"Nord"}"#).unwrap();
+        write_stale(&dir.join("settings.tmp.999999")); // another process, long gone
+        std::fs::write(dir.join("settings.tmp.555555"), "live").unwrap(); // another instance saving right now
+        write_stale(&dir.join(format!("settings.tmp.{}", std::process::id()))); // ours: a live write
+        std::fs::write(dir.join("settings.json.bak"), "keep").unwrap(); // not the pattern
+        std::fs::write(dir.join("settings.tmp.txt"), "keep").unwrap(); // suffix isn't a pid
+        std::fs::create_dir_all(dir.join("settings.tmp.888888")).unwrap(); // a directory, not a file
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Nord");
+        assert!(!dir.join("settings.tmp.999999").exists(), "a stale pid's temp file must be removed on load");
+        assert!(dir.join("settings.tmp.555555").exists(), "a fresh temp file may belong to another instance's save");
+        assert!(dir.join(format!("settings.tmp.{}", std::process::id())).exists(), "our own pid's temp file belongs to a live write");
+        assert!(dir.join("settings.json.bak").exists(), "only the exact settings.tmp.<pid> pattern is touched");
+        assert!(dir.join("settings.tmp.txt").exists(), "a non-pid suffix is not the pattern");
+        assert!(dir.join("settings.tmp.888888").exists(), "a directory with that name is left alone");
+        #[cfg(unix)]
+        {
+            // a symlink with that name is left alone too (its target least of all)
+            std::os::unix::fs::symlink(dir.join("settings.json.bak"), dir.join("settings.tmp.666666")).unwrap();
+            let _ = Settings::load_from(&p);
+            assert!(dir.join("settings.tmp.666666").symlink_metadata().is_ok(), "a matching symlink is not removed");
+            assert!(dir.join("settings.json.bak").exists());
+        }
+        // also swept when settings.json itself is unparseable (the same load path)
+        std::fs::write(&p, "banana").unwrap();
+        write_stale(&dir.join("settings.tmp.777777"));
+        let _ = Settings::load_from(&p);
+        assert!(!dir.join("settings.tmp.777777").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_reports_failure_and_later_success() {
+        // a full disk or a read-only config dir used to fail silently: save must say so,
+        // and report success again once the directory is writable
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-readonly-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let s = Settings { theme: "Nord".into(), ..Default::default() };
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(!s.save_at(&p), "a read-only dir must report a failed save");
+        assert!(!p.exists(), "a failed save must leave no half-written file");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(s.save_at(&p), "once writable, the save works again");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), serde_json::to_string_pretty(&s).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A Settings with only finite angles (JSON can't hold NaN; an overflow becomes ±inf,
+    /// which serializes to null and loads back as the default — covered separately).
+    fn any_settings() -> impl Strategy<Value = Settings> {
+        (
+            "[A-Za-z0-9 _-]{0,20}",
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            prop::option::of(proptest::collection::vec(any::<char>(), 0..20).prop_map(|cs| PathBuf::from(cs.into_iter().collect::<String>()))),
+            any::<f32>().prop_filter("finite", |f| f.is_finite()),
+            any::<u32>(),
+            any::<u32>(),
+        )
+            .prop_map(
+                |(theme, close_to_tray, notify_dpi, notify_battery, lcd_image, lcd_angle, sidetone, idle_minutes)| Settings {
+                    theme,
+                    close_to_tray,
+                    notify_dpi,
+                    notify_battery,
+                    lcd_image,
+                    lcd_angle,
+                    sidetone,
+                    idle_minutes,
+                },
+            )
+    }
+
+    /// load_from on one explicit path, so all cases of a test share one scratch dir.
+    fn load_bytes(tag: &str, bytes: &[u8]) -> Settings {
+        let dir = std::env::temp_dir().join(format!("rig-hub-prop-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, bytes).unwrap();
+        let s = Settings::load_from(&p);
+        let _ = std::fs::remove_dir_all(&dir);
+        s
+    }
+
+    proptest! {
+        #[test]
+        fn settings_load_never_panics_on_any_file_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
+            let s = load_bytes("bytes", &bytes);
+            // whatever came out must survive a save + load round-trip unchanged, except a
+            // non-finite angle (JSON overflow), which is a known corrupt value handled as 0°
+            if s.lcd_angle.is_finite() {
+                let dir = std::env::temp_dir().join(format!("rig-hub-prop-rt-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let p = dir.join("settings.json");
+                prop_assert!(s.save_at(&p));
+                prop_assert_eq!(Settings::load_from(&p), s);
+                let _ = std::fs::remove_dir_all(&dir);
+            } else {
+                prop_assert!(s.lcd_angle.is_infinite(), "load can only produce ±inf, never NaN");
+            }
+        }
+
+        #[test]
+        fn a_saved_settings_file_always_loads_back_equal(s in any_settings()) {
+            let dir = std::env::temp_dir().join(format!("rig-hub-prop-save-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("settings.json");
+            prop_assert!(s.save_at(&p));
+            prop_assert_eq!(Settings::load_from(&p), s);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_whole_valid_settings_json_loads_verbatim(s in any_settings()) {
+            let bytes = serde_json::to_vec(&s).unwrap();
+            prop_assert_eq!(load_bytes("json", &bytes), s);
+        }
     }
 }

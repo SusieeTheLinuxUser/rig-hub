@@ -2,6 +2,13 @@
 
 Handoff notes for coding agents and fresh sessions. Keep this current after meaningful work.
 
+## Branches (since 2026-11-28)
+
+- `dev` is the default branch. Branch from `origin/dev` and open PRs into `dev` (`gh pr create --base dev`).
+- `main` is prod: `v*` tags on it trigger the release build. A release is a PR from `dev` into `main`, merged with a merge commit.
+- Both branches are protected by the ruleset "Protect dev and prod": no deletion, no force push, changes only through a PR, and CI `test (ubuntu-22.04)`, `test (windows-latest)`, `test (macos-15)` must pass.
+- Nothing else lives on GitHub: delete a feature branch once its PR is merged (`gh pr merge --delete-branch`). Never pass `--delete-branch` on a release PR (`dev` into prod): its head branch is `dev`.
+
 ## What it is
 
 Rig Hub: one native Rust/egui app for a mouse (via ratbagd), NZXT Kraken cooler (temps + LCD), headset (via HeadsetControl) and Blue Yeti mic (via ALSA `amixer`). Tray icon, KDE Plasma 6 widget, six themes. Linux first; Windows/macOS only get the cooler LCD and headset (see the platform table in `README.md`). Alpha. License GPL-3.0-or-later (Kraken LCD code is ported from liquidctl).
@@ -30,12 +37,14 @@ Scope: keyboards and RGB are out (OpenRGB does that).
 
 ```sh
 # Debian/Ubuntu deps: sudo apt install libudev-dev pkg-config
-cargo build
-cargo test
-cargo clippy --all-targets -- -D warnings
+nice -n 19 env CARGO_BUILD_JOBS=4 cargo build
+nice -n 19 env CARGO_BUILD_JOBS=4 cargo test
+nice -n 19 env CARGO_BUILD_JOBS=4 cargo clippy --all-targets -- -D warnings
 ```
 
-Tests are small unit tests (parsers, version compare, single-instance lock, key table, Kraken bucket math). Run all three before a PR. CI fails on any clippy warning.
+Windows (PowerShell has no `nice` or `env`): run the same three as plain `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`.
+
+Tests are unit tests for command output parsing, version handling, single-instance behavior, key codes, Kraken math, settings persistence and recovery, and device-setting rollback. The parsers of outside data (HID++ reports, Kraken bucket packets/hwmon, headsetcontrol/amixer/upower output, settings.json, the update-tag header, the Piper ini/SVG) also have `proptest` property tests in `mod prop_tests` in each file — the rule is never panic, and odd input reads as "unknown", not a wrong value. `proptest` is a dev-dependency with `default-features = false, features = ["std"]` (no fork/tempfile); failing seeds are saved in `proptest-regressions/` and checked in so CI replays them. Run all three commands before a PR. CI fails on any clippy warning, but clippy runs only on the Linux (ubuntu) job, so only Linux clippy warnings fail CI — see the CI section below.
 
 ## CI and releases
 
@@ -61,8 +70,11 @@ At startup a worker thread runs `curl -sSI --max-time 10 <repo>/releases/latest`
 - **HID++ replies:** an error report shifts the bytes by one (`[id, dev, 0x8F|0xFF, feature, function|swid, code]`), so match it on byte 3 = feature and byte 4 = our software id (`mouse::reply`). When HID++ reads stop, the worker clears `dpi_stage` so the UI falls back to ratbagd's active stage instead of showing a stale one.
 - **resvg 0.50 bbox:** usvg's bbox methods (`abs_bounding_box`, `abs_layer_bounding_box`) return `Option` (empty nodes have none). `src/diagram.rs` skips such boxes (label/hit-rect) instead of unwrapping — don't reintroduce `unwrap`.
 - **Kraken LCD buckets:** reuse a slot only when the upload fits; a bad overlap check once wiped other stored screens. GIFs are decoded one frame at a time.
+- **LCD pending flag:** `State::lcd_pending` (not the shared `busy` label, which the mouse worker also sets) gates rotation and image picking. The UI sets it when it queues `CoolerCmd::Show`; the cooler worker clears it in the same update that stores the new image/angle, or when it drops the command. `lcd_running` marks the upload the worker has taken, so a worker crash clears `lcd_pending` only for that one, not for an upload still queued. The picker re-checks `picker_ready` (no pending upload, cooler connected) under the lock before opening the dialog, because its click is consumed one frame after the `uploading` gate was read; while not ready it keeps the request and opens the dialog on a later frame instead of dropping the click. Around the dialog (open and close, cancel or select) an error toast's timer is refreshed so a failed upload can't expire unseen; a `Show` the worker drops because the cooler is gone, or a failed send, raises an error toast. `toasts()` renders the toast below the busy spinner and marks it `shown` only on a visible paint (`ui.is_visible()`, not the Area sizing pass), restarting `at` on that first display so a toast created while hidden to tray gets a full readable lifetime; it expires only once shown and idle (`toast_expired`); all toast sites go through `set_toast`, which folds a new message into any undisplayed error (refreshing its timer) instead of replacing it, so a worker result that arrives before the next frame — or while the picker dialog is still open — can neither hide a prior failure nor be lost itself. Each worker clears only its own `busy` marker.
+- **Settings temp sweep:** `clean_tmp` deletes another pid's `settings.tmp.<pid>` only when it's over a minute old, since a second instance may be mid-save.
 - **Private files** (widget status file `rig-hub-status.json`, KWin raise script) go only in `$XDG_RUNTIME_DIR` or an owner-only `~/.cache/rig-hub`, never shared `/tmp`. The widget reads the same path.
 - **Wayland close-to-tray:** winit can't hide a window, so on Linux closing destroys the window while `App`, workers and tray live on; `main()` reruns `eframe::run_native` to reopen. Raising the window goes through a KWin script over D-Bus.
+- **Tray menu event handler:** with `tray-icon` 0.27 (muda 0.22), `MenuEvent::set_event_handler` needs an `Arc` closure; `TrayIconEvent::set_event_handler` still accepts a plain closure.
 - **Single instance (Unix only):** a Unix socket `rig-hub.sock` in the runtime dir (or the system temp dir when there's none, e.g. macOS); a second launch pokes the first to show itself and exits. Not guaranteed: Windows has no guard, `--screenshot` runs skip it, and a failed bind still starts the app. So don't assume exclusive access to settings or devices.
 - **CLI flags:** `--page cooler|mouse|headset|mic|settings`, `--screenshot <file>` (saves the window to an image after ~4 s and exits; no tray, no lock), `--version`. `--page` only applies to a fresh start: a second launch just shows the running window on its current page.
 - **Windows:** the app has no console, so every child process (`headsetcontrol`, `curl`, …) needs `CREATE_NO_WINDOW` or a black window flashes.

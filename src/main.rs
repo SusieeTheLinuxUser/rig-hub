@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{Palette, bold};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use workers::{CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Workers};
+use workers::{set_toast, toast_expired, CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Workers};
 
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -37,10 +37,18 @@ pub fn hwmon(prefix: &str) -> Option<PathBuf> {
     })
 }
 
+/// One hwmon temperature in millidegrees. `f32::from_str` also accepts "nan" and
+/// "inf"; those are not readings (same rule as `kraken::hwmon_value`).
+#[cfg(target_os = "linux")]
+fn parse_temp_milli(text: &str) -> Option<f32> {
+    let v = text.trim().parse::<f32>().ok()?;
+    v.is_finite().then_some(v)
+}
+
 #[cfg(target_os = "linux")]
 pub fn cpu_temp() -> Option<f32> {
     let dir = hwmon("k10temp").or_else(|| hwmon("coretemp"))?;
-    let milli: f32 = std::fs::read_to_string(dir.join("temp1_input")).ok()?.trim().parse().ok()?;
+    let milli = parse_temp_milli(&std::fs::read_to_string(dir.join("temp1_input")).ok()?)?;
     Some(milli / 1000.0)
 }
 
@@ -82,7 +90,20 @@ fn setup_fonts(ctx: &egui::Context) {
 /// One window only: a second launch pokes the running app to show itself and exits.
 #[cfg(unix)]
 fn single_instance() -> Result<Option<std::os::unix::net::UnixListener>, ()> {
-    lock_socket(&dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("rig-hub.sock"))
+    lock_socket(&socket_path())
+}
+
+/// The single-instance socket. Prefer the per-user runtime/cache dir: on macOS
+/// (no XDG_RUNTIME_DIR) the old path was `/tmp/rig-hub.sock`, and another user
+/// binding that name makes `connect` succeed so this launch exits.
+#[cfg(unix)]
+fn socket_path() -> PathBuf {
+    socket_path_in(private_dir(), std::env::temp_dir())
+}
+
+#[cfg(unix)]
+fn socket_path_in(private: Option<PathBuf>, temp: PathBuf) -> PathBuf {
+    private.unwrap_or(temp).join("rig-hub.sock")
 }
 
 #[cfg(unix)]
@@ -216,10 +237,10 @@ impl Tray {
             .build()
             .ok()?;
         let (c, t) = (ctx.clone(), tx.clone());
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let _ = t.send(TrayMsg::Menu(e.id));
             c.request_repaint();
-        }));
+        })));
         let c = ctx.clone();
         tray_icon::TrayIconEvent::set_event_handler(Some(move |e| {
             if let tray_icon::TrayIconEvent::Click { button: tray_icon::MouseButton::Left, .. } = e {
@@ -263,11 +284,17 @@ impl Tray {
 fn status_rows(st: &State) -> Vec<(String, String)> {
     let mut rows = vec![(
         "🎧 Headset".to_string(),
-        match st.headset.ok().map(|h| &h.battery) {
-            Some(audio::Battery::Level(p)) => format!("{p}%"),
-            Some(audio::Battery::Charging(Some(p))) => format!("{p}% ⚡"),
-            Some(audio::Battery::Charging(None)) => "charging ⚡".into(),
-            _ => "off".into(),
+        match &st.headset {
+            Dev::Ok(h) => match &h.battery {
+                audio::Battery::Level(p) => format!("{p}%"),
+                audio::Battery::Charging(Some(p)) => format!("{p}% ⚡"),
+                audio::Battery::Charging(None) => "charging ⚡".into(),
+                audio::Battery::Off => "off".into(),
+                audio::Battery::Unknown => "unknown".into(),
+            },
+            // still looking, or headsetcontrol found nothing: not "off"
+            // ("off" is a headset that answered and has no battery)
+            _ => "–".into(),
         },
     )];
     for b in &st.batteries {
@@ -286,11 +313,21 @@ fn status_rows(st: &State) -> Vec<(String, String)> {
 /// Somewhere only this user can write, never a shared /tmp where another user could plant files
 /// or symlinks. None if there's no such place: the status file and window raising are skipped.
 fn private_dir() -> Option<PathBuf> {
-    if let Some(dir) = dirs::runtime_dir() {
-        return Some(dir); // the system makes it owner-only
+    private_dir_in(dirs::runtime_dir(), dirs::cache_dir())
+}
+
+/// `private_dir` with the environment sources as parameters, so tests can point it at temp
+/// dirs. `runtime` is the value of XDG_RUNTIME_DIR as `dirs` reports it (None when unset or
+/// relative, Some otherwise — even when it doesn't name a directory).
+fn private_dir_in(runtime: Option<PathBuf>, cache: Option<PathBuf>) -> Option<PathBuf> {
+    // the system makes a real XDG_RUNTIME_DIR owner-only; one that isn't even a directory
+    // (a stale or wrong env value) can't be written, so fall back instead of failing every
+    // status write forever
+    if let Some(dir) = runtime.filter(|d| d.is_dir()) {
+        return Some(dir);
     }
     // ~/.cache can be group-writable under a loose umask, so use our own owner-only folder in it
-    let dir = dirs::cache_dir()?.join("rig-hub");
+    let dir = cache?.join("rig-hub");
     std::fs::create_dir_all(&dir).ok()?;
     #[cfg(unix)]
     {
@@ -301,7 +338,7 @@ fn private_dir() -> Option<PathBuf> {
 }
 
 /// For the KDE widget (`plasmoid/`), which polls this file while Rig Hub runs. The widget looks in
-/// the same place: `${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub}`.
+/// the same place: XDG_RUNTIME_DIR when it is a directory, else `${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub`.
 fn status_path() -> Option<PathBuf> {
     Some(private_dir()?.join("rig-hub-status.json"))
 }
@@ -309,34 +346,53 @@ fn status_path() -> Option<PathBuf> {
 fn write_status(st: &State, rows: &[(String, String)]) -> bool {
     let panel = match st.headset.ok().map(|h| &h.battery) {
         Some(audio::Battery::Level(p) | audio::Battery::Charging(Some(p))) => format!("{p}%"),
+        Some(audio::Battery::Unknown) => "unknown".to_string(),
         _ => String::new(),
     };
     // nowhere to write yet: false, so the next refresh tries again
     let Some(path) = status_path() else { return false };
-    write_atomic(&path, &serde_json::json!({ "panel": panel, "rows": rows }).to_string(), false)
+    write_atomic(&path, serde_json::json!({ "panel": panel, "rows": rows }).to_string(), false)
 }
 
 /// Write then rename, so readers (the widget, Plasma) never see half a file. `durable`
 /// syncs first, so a power cut can't leave the renamed file empty: for settings, not for the
 /// status file, which is rewritten constantly (under the State lock) and regenerated anyway.
-pub(crate) fn write_atomic(path: &Path, body: &str, durable: bool) -> bool {
+pub(crate) fn write_atomic(path: &Path, body: impl AsRef<[u8]>, durable: bool) -> bool {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let written = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(body.as_bytes())?;
+    let tmp = tmp_path(path);
+    let written = open_private(&tmp).and_then(|mut f| {
+        f.write_all(body.as_ref())?;
         if durable { f.sync_all() } else { Ok(()) }
     });
-    written.is_ok() && std::fs::rename(&tmp, path).is_ok()
+    if written.is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp); // no temp litter next to the file on a failed write
+    false
+}
+
+/// Temp file name for `write_atomic`: next to the target, with our pid in it. The
+/// single-instance guard isn't guaranteed (AGENTS.md), so two instances writing the same
+/// file must not race on one shared name and publish interleaved bytes.
+fn tmp_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("tmp.{}", std::process::id()))
+}
+
+/// Owner-only file: settings and the widget's status file are nobody else's business.
+#[cfg(unix)]
+fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+}
+
+#[cfg(not(unix))]
+fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::create(path)
 }
 
 #[cfg(target_os = "linux")]
 fn current_dpi(st: &State) -> Option<u32> {
-    let res = &st.mouse.ok()?.active()?.resolutions;
-    match st.dpi_stage {
-        Some(i) => res.iter().find(|r| r.index == i as u32),
-        None => res.iter().find(|r| r.active),
-    }
-    .map(|r| r.dpi)
+    st.mouse.ok()?.active()?.dpi_at(st.dpi_stage).map(|r| r.dpi)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -454,7 +510,7 @@ fn pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
 
 // --------------------------------------------------------------------- app
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Page {
     Cooler,
     Mouse,
@@ -469,6 +525,8 @@ struct App {
     repaint: workers::Context,
     page: Page,
     saved: Settings,
+    /// a settings save already failed and the user has been told; stay quiet until one works again
+    save_failed: bool,
     theme: String,
     logo: TextureHandle,
     tray: Option<Tray>,
@@ -477,6 +535,9 @@ struct App {
     selected: Option<usize>,
     capture: bool,
     preview: Option<(PathBuf, f32, Option<TextureHandle>)>,
+    /// decoded + downscaled once per file version (path + mtime); only the rotation re-runs
+    /// when the angle changes
+    preview_base: Option<(PathBuf, Option<std::time::SystemTime>, Option<image::RgbaImage>)>,
     draft_angle: Option<f32>,
     pick: bool,
     screenshot: Option<(PathBuf, Instant)>,
@@ -512,12 +573,14 @@ impl App {
             page,
             theme: settings.theme.clone(),
             saved: settings,
+            save_failed: false,
             logo: load_logo(ctx),
             tray_rx,
             diagram: None,
             selected: None,
             capture: false,
             preview: None,
+            preview_base: None,
             draft_angle: None,
             pick: false,
             screenshot: screenshot.map(|p| (p, Instant::now())),
@@ -532,6 +595,7 @@ impl App {
         self.logo = load_logo(ctx);
         self.diagram = None;
         self.preview = None;
+        self.preview_base = None;
         self.repaint.set(ctx);
         kwin_raise();
     }
@@ -696,8 +760,13 @@ impl eframe::App for App {
                 self.screenshot = None;
                 ctx.request_screenshot(move |img| {
                     let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-                    let _ = image::save_buffer(&path, &rgba, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8);
-                    std::process::exit(0);
+                    match image::save_buffer(&path, &rgba, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8) {
+                        Ok(()) => std::process::exit(0),
+                        Err(e) => {
+                            eprintln!("screenshot: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 });
             }
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -744,14 +813,21 @@ impl eframe::App for App {
         let pending = (st.settings != self.saved).then(|| st.settings.clone());
         drop(st);
         if let Some(settings) = pending {
-            settings.save();
-            self.saved = settings;
+            if settings.save() {
+                self.saved = settings;
+                self.save_failed = false;
+            } else if !std::mem::replace(&mut self.save_failed, true) {
+                // first failure only: plain one-time notice, no spam while the disk stays broken;
+                // saved stays behind so the retry happens once the disk works again
+                let mut st = self.st.lock().unwrap();
+                set_toast(&mut st, "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?", true);
+            }
         }
     }
 }
 
 fn toasts(ctx: &egui::Context, p: &Palette, st: &mut State) {
-    if st.toast.as_ref().is_some_and(|t| t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })) {
+    if st.toast.as_ref().is_some_and(|t| toast_expired(t, st.busy.is_some())) {
         st.toast = None;
     }
     if st.busy.is_none() && st.toast.is_none() {
@@ -771,7 +847,15 @@ fn toasts(ctx: &egui::Context, p: &Palette, st: &mut State) {
                         ui.spinner();
                         ui.label(b);
                     });
-                } else if let Some(t) = &st.toast {
+                }
+                if let Some(t) = &mut st.toast {
+                    // a new Area runs this callback in an invisible sizing pass first: only a
+                    // visible paint counts as displayed, and the first display starts the
+                    // readable lifetime (a toast created while hidden to tray must not flash)
+                    if ui.is_visible() && !t.shown {
+                        t.shown = true;
+                        t.at = Instant::now();
+                    }
                     let (icon, c) = if t.error { ("⚠", p.bad) } else { ("✔", p.good) };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(icon).color(c));
@@ -834,6 +918,7 @@ impl App {
                     audio::Battery::Level(n) => format!("🎧 {n}%"),
                     audio::Battery::Charging(_) => "🎧 charging".into(),
                     audio::Battery::Off => "🎧 off".into(),
+                    audio::Battery::Unknown => "🎧 unknown".into(),
                 };
                 ui.label(RichText::new(text).small().color(p.sub));
             }
@@ -873,6 +958,9 @@ impl App {
         });
         ui.add_space(4.0);
 
+        // rotation and a new image read the confirmed angle, so wait for a queued upload first
+        let uploading = st.lcd_pending;
+        let mut queued = false;
         let c = match &mut st.cooler {
             Dev::Ok(c) => c,
             Dev::Missing(why) => return missing(ui, p, "LCD unavailable", why, &[]),
@@ -889,31 +977,33 @@ impl App {
                     ui.label(RichText::new("Show").color(p.sub));
                     ui.horizontal(|ui| {
                         if ui.selectable_label(settings.lcd_image.is_none(), "💧 Liquid temperature").clicked() {
-                            settings.lcd_image = None;
+                            // the worker clears the stored image once the LCD has switched
                             let _ = self.w.cooler.send(CoolerCmd::Liquid);
                         }
                         let label = match &settings.lcd_image {
                             Some(path) => format!("🖼 {}", path.file_name().unwrap_or_default().to_string_lossy()),
                             None => "🖼 Image or GIF…".into(),
                         };
-                        if ui.selectable_label(settings.lcd_image.is_some(), label).clicked() {
-                            self.pick = true;
-                        }
-                        if settings.lcd_image.is_some() && ui.button("Change…").clicked() {
-                            self.pick = true;
-                        }
+                        ui.add_enabled_ui(!uploading, |ui| {
+                            if ui.selectable_label(settings.lcd_image.is_some(), label).clicked() {
+                                self.pick = true;
+                            }
+                            if settings.lcd_image.is_some() && ui.button("Change…").clicked() {
+                                self.pick = true;
+                            }
+                        });
                     });
                     ui.add_space(8.0);
 
                     ui.label(RichText::new("Brightness").color(p.sub));
                     if let Some(v) = live_slider(ui, "brightness", c.brightness as u32, 0..=100, |v| format!("{v}%")) {
-                        c.brightness = v as u8;
+                        // the worker moves the slider once the cooler has taken the value
                         let _ = self.w.cooler.send(CoolerCmd::Brightness(v as u8));
                     }
                     ui.add_space(8.0);
 
                     ui.label(RichText::new("Rotation").color(p.sub));
-                    ui.add_enabled_ui(settings.lcd_image.is_some(), |ui| {
+                    ui.add_enabled_ui(settings.lcd_image.is_some() && !uploading, |ui| {
                         let id = ui.scope_id().with("angle");
                         let mut a = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(settings.lcd_angle);
                         let mut commit = None;
@@ -936,9 +1026,10 @@ impl App {
                         });
                         if let Some(a) = commit {
                             ui.data_mut(|d| d.remove::<f32>(id));
-                            settings.lcd_angle = (a + 180.0).rem_euclid(360.0) - 180.0;
+                            let angle = wrap_angle(a);
+                            // the worker stores the angle once the LCD has taken the rotation
                             if let Some(path) = &settings.lcd_image {
-                                let _ = self.w.cooler.send(CoolerCmd::Show(path.clone(), settings.lcd_angle));
+                                queued = self.w.cooler.send(CoolerCmd::Show(path.clone(), angle)).is_ok();
                             }
                         }
                     });
@@ -948,20 +1039,49 @@ impl App {
                 });
             });
         });
+        // the State lock is held for the whole frame, so the worker can't clear this first
+        if queued {
+            st.lcd_pending = true;
+        }
     }
 
     fn pick_lcd_image(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+        // `self.pick` is consumed on the next frame, after that frame's `uploading` gate was
+        // read, so re-check under the lock and keep the request until the picker is ready:
+        // no second upload while one is pending, and no dialog while the cooler is gone
+        let mut st = self.st.lock().unwrap();
+        if !picker_ready(&st) {
+            drop(st);
+            self.pick = true;
+            return;
+        }
+        keep_error_toast(&mut st);
+        drop(st);
+        let path = rfd::FileDialog::new()
             .set_title("Pick an image or GIF for the cooler")
             .add_filter("Images and GIFs", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
-            .pick_file()
-        else {
+            .pick_file();
+        // the dialog blocked rendering: restart an error toast's timer so a failed upload
+        // (set before or during the dialog) cannot expire unseen, on cancel or select
+        let mut st = self.st.lock().unwrap();
+        keep_error_toast(&mut st);
+        drop(st);
+        let Some(path) = path else {
             return;
         };
+        // picking a file (even the same one again) always reloads the preview
+        self.preview_base = None;
+        self.preview = None;
+        // the worker stores the image once the upload has succeeded
         let mut st = self.st.lock().unwrap();
-        let angle = st.settings.lcd_angle;
-        st.settings.lcd_image = Some(path.clone());
-        let _ = self.w.cooler.send(CoolerCmd::Show(path, angle));
+        match self.w.cooler.send(CoolerCmd::Show(path, st.settings.lcd_angle)) {
+            Ok(()) => st.lcd_pending = true,
+            Err(_) => {
+                // the selection must not disappear silently when the cooler is unreachable
+                st.lcd_pending = false;
+                set_toast(&mut st, "Cooler is not connected; the image was not uploaded.", true);
+            }
+        }
     }
 
     /// Round preview of what the LCD will show.
@@ -977,8 +1097,16 @@ impl App {
             }
             Some(path) => {
                 let angle = self.draft_angle.unwrap_or(settings.lcd_angle);
+                // a file replaced or repaired at the same path counts as a new file
+                let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                if self.preview_base.as_ref().is_none_or(|(pp, t, _)| pp != path || *t != mtime) {
+                    self.preview_base = Some((path.clone(), mtime, preview_base(path)));
+                    self.preview = None;
+                }
                 if self.preview.as_ref().is_none_or(|(pp, a, _)| pp != path || *a != angle) {
-                    let tex = preview_image(path, angle).map(|img| ui.ctx().load_texture("lcd", img, egui::TextureOptions::LINEAR));
+                    let tex = self.preview_base.as_ref().unwrap().2.as_ref().map(|img| {
+                        ui.ctx().load_texture("lcd", rotated(img, angle), egui::TextureOptions::LINEAR)
+                    });
                     self.preview = Some((path.clone(), angle, tex));
                 }
                 match &self.preview.as_ref().unwrap().2 {
@@ -997,16 +1125,56 @@ impl App {
     }
 }
 
-fn preview_image(path: &Path, angle: f32) -> Option<egui::ColorImage> {
+/// Fold a rotation into the slider's [-180, 180]. `rem_euclid` alone maps +180
+/// onto -180, so a clockwise step from 90° jumps the knob to the opposite end.
+/// A positive input keeps +180. A non-finite angle (corrupt settings) is 0°.
+/// Gate for opening the image picker: no LCD upload pending, and the cooler connected.
+/// The picker re-checks this under the lock because its click is consumed one frame later.
+fn picker_ready(st: &State) -> bool {
+    !st.lcd_pending && matches!(st.cooler, Dev::Ok(_))
+}
+
+/// Restart an error toast's timer around the modal picker dialog, so a failed upload cannot
+/// expire unseen while the dialog blocks rendering (whether it was set before or during it).
+fn keep_error_toast(st: &mut State) {
+    if let Some(t) = &mut st.toast
+        && t.error
+    {
+        t.at = Instant::now();
+    }
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    let wrapped = (a + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped == -180.0 && a > 0.0 { 180.0 } else { wrapped }
+}
+
+/// Width of the battery bar. A level over 100 (some headsets report one) must
+/// not paint past the track.
+fn battery_fill_width(track: f32, level: u8) -> f32 {
+    track * (level as f32 / 100.0).min(1.0)
+}
+
+/// Decode + downscale once per file; only the rotation below re-runs when the angle changes.
+fn preview_base(path: &Path) -> Option<image::RgbaImage> {
     let img = image::open(path).ok()?;
-    let img = img.resize_to_fill(220, 220, image::imageops::FilterType::Triangle).to_rgba8();
+    Some(img.resize_to_fill(220, 220, image::imageops::FilterType::Triangle).to_rgba8())
+}
+
+fn rotated(img: &image::RgbaImage, angle: f32) -> egui::ColorImage {
+    // Same rule as the LCD upload: a non-finite angle is no rotation, and whole
+    // turns wrap, so the preview matches what `kraken::prepared` sends.
+    let angle = if angle.is_finite() { angle.rem_euclid(360.0) } else { 0.0 };
     let img = imageproc::geometric_transformations::rotate_about_center(
-        &img,
+        img,
         angle.to_radians(),
         imageproc::geometric_transformations::Interpolation::Bilinear,
         imageproc::geometric_transformations::Border::Constant(image::Rgba([0, 0, 0, 255])),
     );
-    Some(egui::ColorImage::from_rgba_unmultiplied([220, 220], img.as_raw()))
+    egui::ColorImage::from_rgba_unmultiplied([220, 220], img.as_raw())
 }
 
 fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, status: Option<Color32>) -> bool {
@@ -1050,6 +1218,25 @@ fn button_name(model: &str, i: u32) -> String {
     format!("Extra button {}", i - 4)
 }
 
+/// Index into `allowed` for the DPI slider. An exact step wins even when the
+/// list isn't sorted; a DPI above every step stays on the highest, not the lowest.
+#[cfg(target_os = "linux")]
+fn dpi_slider_index(allowed: &[u32], dpi: u32) -> usize {
+    if let Some(i) = allowed.iter().position(|&d| d == dpi) {
+        return i;
+    }
+    if let Some(i) = allowed.iter().position(|&d| d >= dpi) {
+        return i;
+    }
+    // above every step: the highest value, not the last slot (the list may be unsorted)
+    allowed
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, &d)| d)
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
 #[cfg(target_os = "linux")]
 impl App {
     fn mouse(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
@@ -1086,13 +1273,7 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dpi = m.active().and_then(|prof| {
-                    let res = &prof.resolutions;
-                    match stage {
-                        Some(i) => res.iter().find(|r| r.index == i as u32),
-                        None => res.iter().find(|r| r.active),
-                    }
-                });
+                let dpi = m.active().and_then(|prof| prof.dpi_at(stage));
                 if let Some(r) = dpi {
                     pill(ui, &format!("{} DPI", r.dpi), p.accent, theme::on(p.accent));
                     ui.label(RichText::new("now").color(p.sub));
@@ -1189,8 +1370,8 @@ impl App {
                 });
             });
             if let Some(a) = set {
-                let _ = self.w.mouse.send(MouseCmd::Action(b.path.clone(), a.clone()));
-                b.action = a; // optimistic; the worker reloads after saving
+                // the worker applies the action once ratbagd has taken it
+                let _ = self.w.mouse.send(MouseCmd::Action(b.path.clone(), a));
             }
         }
 
@@ -1204,7 +1385,7 @@ impl App {
                     let (fill, fg) = if active { (p.accent, theme::on(p.accent)) } else { (p.surface2, p.sub) };
                     pill(ui, &format!("{}", i + 1), fill, fg);
                     let new = if r.allowed.len() > 1 {
-                        let at = r.allowed.iter().position(|&d| d >= r.dpi).unwrap_or(0) as u32;
+                        let at = dpi_slider_index(&r.allowed, r.dpi) as u32;
                         let allowed = r.allowed.clone();
                         live_slider(ui, &format!("dpi{i}"), at, 0..=allowed.len() as u32 - 1, move |n| format!("{} DPI", allowed[n as usize]))
                             .map(|n| r.allowed[n as usize])
@@ -1213,8 +1394,8 @@ impl App {
                         None
                     };
                     if let Some(dpi) = new.filter(|&d| d != r.dpi) {
+                        // the worker applies the DPI once ratbagd has taken it
                         let _ = self.w.mouse.send(MouseCmd::Dpi(r.clone(), dpi));
-                        r.dpi = dpi;
                     }
                     if r.default {
                         ui.label(RichText::new("default").small().color(p.sub));
@@ -1252,6 +1433,7 @@ impl App {
             audio::Battery::Level(n) => (format!("{n}%"), "on battery".to_string(), Some(n)),
             audio::Battery::Charging(n) => (n.map_or("⚡".into(), |n| format!("{n}%")), "charging".into(), n),
             audio::Battery::Off => ("off".into(), "turned off or out of range".into(), None),
+            audio::Battery::Unknown => ("unknown".into(), "no level reported".into(), None),
         };
         let color = match level {
             Some(n) if n <= 15 => p.bad,
@@ -1267,7 +1449,7 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
             ui.painter().rect_filled(rect, 5.0, p.surface2);
             if let Some(n) = level {
-                let w = rect.width() * n as f32 / 100.0;
+                let w = battery_fill_width(rect.width(), n);
                 ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(w, rect.height())), 5.0, color);
             }
         });
@@ -1315,7 +1497,7 @@ impl App {
                 .corner_radius(14)
                 .min_size(vec2(200.0, 56.0));
             if ui.add(btn).on_hover_text("Same as the mute button on the mic").clicked() {
-                g.on = !live;
+                // the worker flips the switch once amixer has taken it
                 send("Mic", "capture", if live { "nocap" } else { "cap" }.into());
             }
             ui.add_space(6.0);
@@ -1323,7 +1505,7 @@ impl App {
                 ui.label(RichText::new("How loud you are to others.").color(p.sub));
                 let max = g.max;
                 if let Some(v) = live_slider(ui, "gain", g.value, 0..=max, move |v| format!("{}%", v * 100 / max.max(1))) {
-                    g.value = v;
+                    // the worker moves the slider once amixer has taken the value
                     send("Mic", "capture", v.to_string());
                 }
             });
@@ -1333,7 +1515,7 @@ impl App {
                 ui.label(RichText::new("Hear yourself through the headphone jack on the mic.").color(p.sub));
                 let max = l.max;
                 if let Some(v) = live_slider(ui, "monitor", l.value, 0..=max, move |v| format!("{}%", v * 100 / max.max(1))) {
-                    l.value = v;
+                    // the worker moves the slider once amixer has taken the value
                     send("Mic", "playback", v.to_string());
                 }
             });
@@ -1342,7 +1524,7 @@ impl App {
             card(ui, p, "Headphone jack volume", |ui| {
                 let max = l.max;
                 if let Some(v) = live_slider(ui, "speaker", l.value, 0..=max, move |v| format!("{}%", v * 100 / max.max(1))) {
-                    l.value = v;
+                    // the worker moves the slider once amixer has taken the value
                     send("Speaker", "playback", v.to_string());
                 }
             });
@@ -1400,8 +1582,15 @@ impl App {
 
 // -------------------------------------------------------------------- main
 
-fn main() -> eframe::Result {
-    let mut args = std::env::args().skip(1);
+/// What the command line asks for: run (with an optional start page and screenshot file),
+/// print the version, or print the usage line.
+enum Cli {
+    Run(Page, Option<PathBuf>),
+    Version,
+    Usage,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Cli {
     let (mut page, mut screenshot) = (Page::Cooler, None);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1415,16 +1604,25 @@ fn main() -> eframe::Result {
                 }
             }
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
-            "--version" => {
-                println!("rig-hub {VERSION}");
-                return Ok(());
-            }
-            _ => {
-                println!("usage: rig-hub [--page cooler|mouse|headset|mic|settings]");
-                return Ok(());
-            }
+            "--version" => return Cli::Version,
+            _ => return Cli::Usage,
         }
     }
+    Cli::Run(page, screenshot)
+}
+
+fn main() -> eframe::Result {
+    let (page, screenshot) = match parse_args(std::env::args().skip(1)) {
+        Cli::Run(page, screenshot) => (page, screenshot),
+        Cli::Version => {
+            println!("rig-hub {VERSION}");
+            return Ok(());
+        }
+        Cli::Usage => {
+            println!("usage: rig-hub [--page cooler|mouse|headset|mic|settings]");
+            return Ok(());
+        }
+    };
 
     #[cfg(unix)]
     let instance = match screenshot {
@@ -1553,6 +1751,41 @@ mod update_tests {
     }
 }
 
+#[cfg(test)]
+mod arg_tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> (Page, Option<PathBuf>) {
+        match parse_args(args.iter().map(|s| s.to_string())) {
+            Cli::Run(p, s) => (p, s),
+            Cli::Version => panic!("--version is not a Run"),
+            Cli::Usage => panic!("usage is not a Run"),
+        }
+    }
+
+    #[test]
+    fn cli_parsing() {
+        // no args: the cooler page, no screenshot
+        assert_eq!(run(&[]), (Page::Cooler, None));
+        assert_eq!(run(&["--page", "mouse"]).0, Page::Mouse);
+        assert_eq!(run(&["--page", "headset"]).0, Page::Headset);
+        assert_eq!(run(&["--page", "settings"]).0, Page::Settings);
+        // an unknown page or a missing value falls back to the cooler page
+        assert_eq!(run(&["--page", "banana"]).0, Page::Cooler);
+        assert_eq!(run(&["--page"]).0, Page::Cooler);
+        // screenshot and page combine in any order
+        assert_eq!(run(&["--screenshot", "a.png", "--page", "mic"]), (Page::Mic, Some(PathBuf::from("a.png"))));
+        assert_eq!(run(&["--page", "mic", "--screenshot", "a.png"]), (Page::Mic, Some(PathBuf::from("a.png"))));
+        // a screenshot without a value is just None
+        assert_eq!(run(&["--screenshot"]), (Page::Cooler, None));
+        // --version and unknown flags short-circuit the rest
+        assert!(matches!(parse_args(["--version".to_string()].into_iter()), Cli::Version));
+        assert!(matches!(parse_args(["--bogus".to_string()].into_iter()), Cli::Usage));
+        // "--page" eats the next token even when it looks like a flag
+        assert_eq!(run(&["--page", "--version"]), (Page::Cooler, None));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     #[test]
@@ -1570,6 +1803,67 @@ mod tests {
         assert!(next.is_some());
         drop(next);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_instance_socket_prefers_a_private_dir() {
+        let private = std::path::PathBuf::from("/run/user/1000");
+        let temp = std::path::PathBuf::from("/tmp");
+        assert_eq!(
+            super::socket_path_in(Some(private.clone()), temp.clone()),
+            private.join("rig-hub.sock")
+        );
+        // no home and no runtime dir: the shared temp dir is the last resort
+        assert_eq!(super::socket_path_in(None, temp.clone()), temp.join("rig-hub.sock"));
+    }
+
+    #[test]
+    fn a_pending_upload_keeps_the_lcd_queue_locked() {
+        let cooler = || super::Dev::Ok(super::workers::Cooler { name: "Kraken", brightness: 100 });
+        // an upload in flight blocks the picker even with the cooler connected
+        let pending = super::State { lcd_pending: true, cooler: cooler(), ..Default::default() };
+        assert!(!super::picker_ready(&pending));
+        // no cooler connected (default Dev::Loading, or Missing after a disconnect)
+        assert!(!super::picker_ready(&super::State::default()));
+        assert!(!super::picker_ready(&super::State { cooler: super::Dev::Missing("gone".into()), ..Default::default() }));
+        // neither pending nor disconnected: the picker may open
+        assert!(super::picker_ready(&super::State { cooler: cooler(), ..Default::default() }));
+    }
+
+    #[test]
+    fn an_error_toast_survives_the_picker_dialog() {
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        // an expired-looking error toast gets a fresh timer when the dialog opens/closes
+        let mut st = super::State {
+            toast: Some(super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: false }),
+            ..Default::default()
+        };
+        super::keep_error_toast(&mut st);
+        assert!(st.toast.as_ref().unwrap().at.elapsed() < std::time::Duration::from_secs(1));
+        // a plain toast is left alone
+        let mut st = super::State {
+            toast: Some(super::workers::Toast { text: "ok".into(), error: false, at: old, shown: false }),
+            ..Default::default()
+        };
+        super::keep_error_toast(&mut st);
+        assert_eq!(st.toast.as_ref().unwrap().at, old);
+    }
+
+    #[test]
+    fn a_toast_expires_only_after_it_was_shown_and_idle() {
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        // an undisplayed error is never expired, even when idle (reopen from tray must show it)
+        let unseen = super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: false };
+        assert!(!super::toast_expired(&unseen, false));
+        assert!(!super::toast_expired(&unseen, true));
+        // once displayed, it expires when idle past its lifetime, but not while busy
+        let shown_old = super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: true };
+        assert!(super::toast_expired(&shown_old, false));
+        assert!(!super::toast_expired(&shown_old, true));
+        // a toast first displayed just now (e.g. created while hidden to tray) has a full
+        // readable lifetime ahead of it
+        let shown_fresh = super::workers::Toast { text: "upload failed".into(), error: true, at: std::time::Instant::now(), shown: true };
+        assert!(!super::toast_expired(&shown_fresh, false));
     }
 }
 
@@ -1625,6 +1919,65 @@ mod status_tests {
         assert_eq!(values, ["–", "–", "–", "–", "–"]);
     }
 
+    #[test]
+    fn a_missing_headset_is_not_shown_as_off() {
+        // Loading and Missing used to fall through to "off", which is only for a
+        // headset that answered and has no battery.
+        assert_eq!(status_rows(&State::default())[0], ("🎧 Headset".into(), "–".into()));
+        let missing = State {
+            headset: Dev::Missing("No headset found by headsetcontrol.".into()),
+            ..Default::default()
+        };
+        assert_eq!(status_rows(&missing)[0].1, "–");
+        let off = State {
+            headset: Dev::Ok(audio::Headset {
+                name: "HS80".into(),
+                battery: audio::Battery::Off,
+                sidetone: false,
+                inactive_time: false,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(status_rows(&off)[0].1, "off");
+    }
+
+    #[test]
+    fn rotation_keeps_plus_180_and_rejects_a_broken_angle() {
+        assert_eq!(wrap_angle(90.0), 90.0);
+        assert_eq!(wrap_angle(-90.0), -90.0);
+        assert_eq!(wrap_angle(0.0), 0.0);
+        // clockwise 90° from 90° is upside down, and the slider's +180 end must hold
+        assert_eq!(wrap_angle(180.0), 180.0);
+        assert_eq!(wrap_angle(-180.0), -180.0);
+        assert_eq!(wrap_angle(270.0), -90.0);
+        assert_eq!(wrap_angle(-270.0), 90.0);
+        assert_eq!(wrap_angle(360.0), 0.0);
+        assert_eq!(wrap_angle(540.0), 180.0);
+        assert_eq!(wrap_angle(-540.0), -180.0);
+        assert_eq!(wrap_angle(f32::INFINITY), 0.0);
+        assert_eq!(wrap_angle(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn battery_bar_stops_at_the_end_of_the_track() {
+        assert_eq!(battery_fill_width(200.0, 0), 0.0);
+        assert_eq!(battery_fill_width(200.0, 50), 100.0);
+        assert_eq!(battery_fill_width(200.0, 100), 200.0);
+        // a level over 100 used to paint past the track
+        assert_eq!(battery_fill_width(200.0, 150), 200.0);
+        assert_eq!(battery_fill_width(200.0, 255), 200.0);
+    }
+
+    #[test]
+    fn preview_rotation_matches_a_normal_angle_for_a_broken_one() {
+        let mut img = image::RgbaImage::from_pixel(220, 220, image::Rgba([0, 0, 0, 255]));
+        img.put_pixel(10, 20, image::Rgba([255, 0, 0, 255]));
+        let plain = rotated(&img, 0.0);
+        assert_eq!(rotated(&img, 360.0).pixels, plain.pixels);
+        assert_eq!(rotated(&img, f32::NAN).pixels, plain.pixels);
+        assert_eq!(rotated(&img, f32::INFINITY).pixels, plain.pixels);
+    }
+
     #[cfg(target_os = "linux")]
     fn mouse_with_stages() -> crate::mouse::Mouse {
         use crate::mouse::{Mouse, Profile, Resolution};
@@ -1668,5 +2021,254 @@ mod status_tests {
         // without HID++, fall back to ratbagd's active stage
         st.dpi_stage = None;
         assert_eq!(current_dpi(&st), Some(800));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn button_names_are_common_then_model_specific_then_numbered() {
+        let common = ["Left click", "Right click", "Wheel click", "Back (thumb)", "Forward (thumb)"];
+        for (i, name) in common.iter().enumerate() {
+            // the first five buttons are the same for every model
+            assert_eq!(button_name("usb:046d:c08b:0", i as u32), *name);
+            assert_eq!(button_name("usb:046d:c07f:0", i as u32), *name);
+        }
+        // the G502 gets its own names for buttons 6-11
+        let g502 = "usb:046d:c08b:0";
+        assert_eq!(button_name(g502, 5), "Sniper (thumb)");
+        assert_eq!(button_name(g502, 10), "Wheel tilt left");
+        // past the model-specific table it falls back to a plain number
+        assert_eq!(button_name(g502, 11), "Extra button 7");
+        // another model has no specific names at all
+        assert_eq!(button_name("usb:046d:c07f:0", 6), "Extra button 2");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dpi_slider_picks_the_exact_step_or_the_top_when_above_all() {
+        let steps = [400, 800, 1600];
+        assert_eq!(dpi_slider_index(&steps, 800), 1);
+        // above every step: the highest value, not the last slot
+        assert_eq!(dpi_slider_index(&steps, 3200), 2);
+        assert_eq!(dpi_slider_index(&[1600, 400, 800], 3200), 0);
+        // between steps: the next one up, same as before
+        assert_eq!(dpi_slider_index(&steps, 900), 2);
+        // an exact step that isn't the first value >= dpi
+        assert_eq!(dpi_slider_index(&[1600, 400, 800], 800), 2);
+    }
+
+    #[test]
+    fn bug_report_url_fully_encodes_the_body() {
+        let st = State {
+            headset: Dev::Ok(audio::Headset {
+                name: "A & B #1".into(),
+                battery: audio::Battery::Level(42),
+                sidetone: true,
+                inactive_time: false,
+            }),
+            cooler: Dev::Missing("x y".into()),
+            ..Default::default()
+        };
+        let url = bug_report_url(&st);
+        assert!(url.starts_with(&format!("{REPO}/issues/new?labels=bug&title=")));
+        let body = url.split_once("body=").unwrap().1;
+        // everything after body= is percent-encoded: no raw '&', '#' or space
+        assert!(!body.contains(['&', '#', ' ']), "raw special char in {body}");
+        let decoded = urlencoding::decode(body).unwrap();
+        assert!(decoded.contains("Headset: A & B #1"), "{decoded}");
+        assert!(decoded.contains("Cooler: unavailable (x y)"), "{decoded}");
+        assert!(decoded.contains("Mic: loading"), "{decoded}");
+        assert!(decoded.contains(VERSION), "{decoded}");
+    }
+
+    #[test]
+    fn icon_rgba_is_size_by_size_rgba_with_some_visible_pixels() {
+        assert_eq!(icon_rgba(16).len(), 16 * 16 * 4);
+        let big = icon_rgba(64);
+        assert_eq!(big.len(), 64 * 64 * 4);
+        assert!(big.chunks(4).any(|px| px[3] != 0));
+    }
+}
+
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rig-hub-test-dir-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn private_dir_uses_a_real_runtime_dir_untouched() {
+        let run = scratch("run");
+        let cache = scratch("cache");
+        assert_eq!(private_dir_in(Some(run.clone()), Some(cache.clone())), Some(run.clone()));
+        // nothing was created in the cache dir
+        assert!(!cache.join("rig-hub").exists());
+        let _ = std::fs::remove_dir_all(&run);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn private_dir_falls_back_to_cache_without_a_runtime_dir() {
+        let cache = scratch("cache2");
+        let dir = private_dir_in(None, Some(cache.clone())).unwrap();
+        assert_eq!(dir, cache.join("rig-hub"));
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "the fallback folder must be owner-only");
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn private_dir_ignores_an_unusable_runtime_dir() {
+        // XDG_RUNTIME_DIR pointing nowhere or at a plain file can't be written: fall back,
+        // so the widget's status file works again instead of failing writes forever
+        let cache = scratch("cache3");
+        let gone = cache.join("no-such-run-dir");
+        assert_eq!(private_dir_in(Some(gone), Some(cache.clone())), Some(cache.join("rig-hub")));
+        let file = scratch("file").join("plain");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(private_dir_in(Some(file), Some(cache.clone())), Some(cache.join("rig-hub")));
+        assert_eq!(private_dir_in(None, Some(cache.clone())), Some(cache.join("rig-hub")));
+        // no cache dir either: nowhere private to write
+        assert_eq!(private_dir_in(None, None), None);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpu_temp_rejects_nan_and_inf() {
+        assert_eq!(parse_temp_milli("  45000\n"), Some(45000.0));
+        assert_eq!(parse_temp_milli("-12000"), Some(-12000.0));
+        assert_eq!(parse_temp_milli(""), None);
+        assert_eq!(parse_temp_milli("garbage"), None);
+        assert_eq!(parse_temp_milli("nan"), None);
+        assert_eq!(parse_temp_milli("inf"), None);
+        assert_eq!(parse_temp_milli("-inf"), None);
+        assert_eq!(parse_temp_milli("1e999"), None);
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn ver_never_panics(s in any::<String>()) {
+            let _ = ver(&s);
+        }
+
+        #[test]
+        fn ver_accepts_three_numbers_and_only_the_known_pre_release_kinds(
+            a in any::<u32>(),
+            b in any::<u32>(),
+            c in any::<u32>(),
+            pre in prop_oneof![Just(String::new()), Just("-alpha.1".to_string()), Just("-beta.2".to_string()), Just("-rc.3".to_string())],
+        ) {
+            let s = format!("{a}.{b}.{c}{pre}");
+            prop_assert!(ver(&s).is_some());
+        }
+
+        #[test]
+        fn is_newer_is_antisymmetric_and_never_true_for_equal(a in any::<String>(), b in any::<String>()) {
+            prop_assert!(!(is_newer(&a, &b) && is_newer(&b, &a)));
+            prop_assert!(!is_newer(&a, &a), "{:?} is never newer than itself", a);
+        }
+
+        #[test]
+        fn is_newer_orders_pre_releases_below_their_release_and_numerically(
+            n in 0..100u32,
+            m in 0..100u32,
+        ) {
+            prop_assert_eq!(is_newer(&format!("1.0.0-alpha.{n}"), &format!("1.0.0-alpha.{m}")), n > m);
+            prop_assert!(is_newer("1.0.0", "1.0.0-alpha.99"));
+            prop_assert!(is_newer("1.0.0-rc.1", "1.0.0-beta.99"));
+        }
+
+        #[test]
+        fn latest_tag_never_panics_and_only_returns_a_parseable_tag(headers in any::<String>()) {
+            if let Some(tag) = latest_tag(&headers) {
+                prop_assert!(ver(tag).is_some(), "unparseable tag {:?}", tag);
+                prop_assert!(!tag.starts_with('v'), "leading v not stripped: {:?}", tag);
+            }
+        }
+
+        #[test]
+        fn latest_tag_extracts_a_valid_tag_from_a_redirect_header(
+            a in any::<u32>(),
+            b in any::<u32>(),
+            c in any::<u32>(),
+            pre in 0..100u32,
+        ) {
+            let tag = format!("{a}.{b}.{c}-alpha.{pre}");
+            let headers = format!("HTTP/2 302\r\nlocation: https://github.com/x/y/releases/tag/v{tag}\r\n\r\n");
+            prop_assert_eq!(latest_tag(&headers), Some(tag.as_str()));
+        }
+
+        #[test]
+        fn wrap_angle_stays_inside_the_slider_range(a in any::<f32>()) {
+            let w = wrap_angle(a);
+            if a.is_finite() {
+                prop_assert!((-180.0..=180.0).contains(&w), "{} wrapped to {}", a, w);
+            } else {
+                prop_assert_eq!(w, 0.0);
+            }
+        }
+
+        #[test]
+        fn battery_fill_never_leaves_the_track(track in 0.0f32..1e6, level in any::<u8>()) {
+            let w = battery_fill_width(track, level);
+            prop_assert!((0.0..=track).contains(&w), "track {} level {} -> {}", track, level, w);
+        }
+
+        #[test]
+        fn parse_args_never_panics(args in proptest::collection::vec(any::<String>(), 0..8)) {
+            let _ = parse_args(args.into_iter());
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod prop_tests_unix {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn socket_path_in_never_panics(private in prop::option::of(any::<PathBuf>()), temp in any::<PathBuf>()) {
+            let p = socket_path_in(private, temp);
+            prop_assert!(p.ends_with("rig-hub.sock"));
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod prop_tests_linux {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn button_name_never_panics_and_is_never_empty(model in any::<String>(), i in any::<u32>()) {
+            prop_assert!(!button_name(&model, i).is_empty());
+        }
+
+        #[test]
+        fn dpi_slider_index_stays_inside_the_allowed_list(allowed in proptest::collection::vec(any::<u32>(), 0..10), dpi in any::<u32>()) {
+            let i = dpi_slider_index(&allowed, dpi);
+            if allowed.is_empty() {
+                prop_assert_eq!(i, 0);
+            } else {
+                prop_assert!(i < allowed.len(), "index {} outside {} entries", i, allowed.len());
+            }
+        }
     }
 }

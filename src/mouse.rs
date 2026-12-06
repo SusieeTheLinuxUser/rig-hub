@@ -122,6 +122,16 @@ impl Mouse {
     }
 }
 
+impl Profile {
+    /// The resolution a live DPI stage points at, or the active one without a stage.
+    pub fn dpi_at(&self, stage: Option<u8>) -> Option<&Resolution> {
+        match stage {
+            Some(i) => self.resolutions.iter().find(|r| r.index == i as u32),
+            None => self.resolutions.iter().find(|r| r.active),
+        }
+    }
+}
+
 async fn proxy<'a>(c: &Connection, path: &'a OwnedObjectPath, iface: &'a str) -> Result<Proxy<'a>> {
     Ok(zbus::proxy::Builder::new(c)
         .destination(BUS)
@@ -291,12 +301,18 @@ pub struct HidppDpi {
 
 const SWID: u8 = 0x0A;
 
+/// vid/pid out of ratbagd's model string, e.g. "usb:046d:c08b:0" -> (0x046D, 0xC08B).
+fn usb_ids(model: &str) -> Result<(u16, u16)> {
+    let mut parts = model.split(':').skip(1);
+    let vid = u16::from_str_radix(parts.next().unwrap_or(""), 16)?;
+    let pid = u16::from_str_radix(parts.next().unwrap_or(""), 16)?;
+    Ok((vid, pid))
+}
+
 impl HidppDpi {
     /// `model` is ratbagd's model string, e.g. "usb:046d:c08b:0".
     pub fn open(api: &HidApi, model: &str) -> Result<Self> {
-        let mut parts = model.split(':').skip(1);
-        let vid = u16::from_str_radix(parts.next().unwrap_or(""), 16)?;
-        let pid = u16::from_str_radix(parts.next().unwrap_or(""), 16)?;
+        let (vid, pid) = usb_ids(model)?;
         if vid != 0x046D {
             bail!("not a Logitech mouse");
         }
@@ -363,6 +379,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dpi_at_picks_the_stage_or_the_active_resolution() {
+        let path = OwnedObjectPath::try_from("/a").unwrap();
+        let res = |index: u32, dpi: u32, active: bool| Resolution {
+            path: path.clone(),
+            index,
+            dpi,
+            pair: false,
+            allowed: vec![],
+            active,
+            default: false,
+        };
+        let prof = Profile {
+            path: path.clone(),
+            index: 0,
+            active: true,
+            resolutions: vec![res(0, 400, false), res(1, 800, true)],
+            buttons: vec![],
+        };
+        // a stage that exists picks that resolution
+        assert_eq!(prof.dpi_at(Some(0)).map(|r| r.dpi), Some(400));
+        assert_eq!(prof.dpi_at(Some(1)).map(|r| r.dpi), Some(800));
+        // a stage the profile doesn't have: no reading instead of the wrong DPI
+        assert_eq!(prof.dpi_at(Some(9)).map(|r| r.dpi), None);
+        // no stage: the active resolution
+        assert_eq!(prof.dpi_at(None).map(|r| r.dpi), Some(800));
+    }
+
+    #[test]
+    fn usb_ids_parses_vid_and_pid_out_of_the_model_string() {
+        assert_eq!(usb_ids("usb:046d:c08b:0").unwrap(), (0x046D, 0xC08B));
+        assert_eq!(usb_ids("usb:046d:c07f:1").unwrap(), (0x046D, 0xC07F));
+        assert!(usb_ids("usb").is_err()); // no vid
+        assert!(usb_ids("").is_err()); // empty
+        assert!(usb_ids("usb:zz:c08b:0").is_err()); // not hex
+        assert!(usb_ids("usb:046d").is_err()); // no pid
+    }
+
+    #[test]
     fn hidpp_replies() {
         // getCurrentDpiIndex on feature 0x0E answered: stage 2
         assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA, 0x02, 0, 0], 0x0E), Some(Ok(())));
@@ -374,6 +428,15 @@ mod tests {
         assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xB1, 0x02, 0, 0], 0x0E), None);
         assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x05, 0xBA, 0x02, 0], 0x0E), None);
         assert_eq!(reply(&[0x01, 0x00, 0x00], 0x0E), None); // a plain mouse report
+        // an error reply whose device index isn't 0xFF is for another device
+        assert_eq!(reply(&[0x10, 0x05, 0x8F, 0x0E, 0xBA, 0x09, 0], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0x02, 0xFF, 0x0E, 0xBA, 0x02, 0], 0x0E), None);
+        // an error reply too short to carry its code: keep waiting for the real one
+        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xBA], 0x0E), None);
+        // an error reply on our feature but another app's software id
+        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xB1, 0x02, 0], 0x0E), None);
+        // a 5-byte HID++ 1.0 reply (short report) still matches on feature + swid
+        assert_eq!(reply(&[0x10, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), Some(Ok(())));
     }
 
     #[test]
@@ -392,6 +455,8 @@ mod tests {
     fn labels_and_actions_survive_odd_values() {
         // a special value with no entry in the table still labels as "Special"
         assert_eq!(Action::Special(SPECIAL_BASE + 999).label(), "Special");
+        // a value below the table base wraps in the lookup and still labels safely
+        assert_eq!(Action::Special(5).label(), "Special");
         assert_eq!(Action::Special(SPECIAL_BASE + 12).label(), "Default DPI");
         assert_eq!(Action::Button(99).label(), "Mouse button 99");
         // dbus round-trip of the settable actions
@@ -406,6 +471,43 @@ mod tests {
     }
 
     #[test]
+    fn choices_cover_empty_and_odd_type_lists() {
+        // no action types at all: nothing to choose
+        assert_eq!(Action::choices(&[]), Vec::<Action>::new());
+        // button choices are 1..=11 and label sensibly
+        let buttons = Action::choices(&[BUTTON]);
+        assert_eq!(buttons.len(), 11);
+        assert_eq!(buttons[0], Action::Button(1));
+        assert_eq!(buttons[0].label(), "Left click");
+        assert_eq!(buttons[10], Action::Button(11));
+        // unknown type codes offer nothing
+        assert_eq!(Action::choices(&[42]), Vec::<Action>::new());
+    }
+
+    #[test]
+    fn hidpp_replies_survive_junk() {
+        // empty and tiny reads: keep waiting, never panic
+        assert_eq!(reply(&[], 0x0E), None);
+        assert_eq!(reply(&[0x11], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0xFF], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA], 0x0E), None);
+        // wrong report ids: not ours
+        assert_eq!(reply(&[0x01, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), None);
+        assert_eq!(reply(&[0xA1, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), None);
+        // ours but a feature nobody asked about
+        assert_eq!(reply(&[0x11, 0xFF, 0x00, 0xBA, 0x02], 0x0E), None);
+        // the longest real reply (20 bytes, whatever else landed in the buffer after it)
+        let mut full = [0u8; 20];
+        full[..5].copy_from_slice(&[0x10, 0xFF, 0x0E, 0xBA, 0x02]);
+        assert_eq!(reply(&full, 0x0E), Some(Ok(())));
+        // an error report has the same 20-byte length, bytes shifted one right
+        let mut err = [0u8; 20];
+        err[..6].copy_from_slice(&[0x10, 0xFF, 0x8F, 0x0E, 0xBA, 0x02]);
+        assert_eq!(reply(&err, 0x0E), Some(Err(0x02)));
+    }
+
+    #[test]
     fn dpi_values_unwrap_the_shapes_ratbagd_sends() {
         assert_eq!(dpi_of(&Value::U32(800)), Some((800, false)));
         // an (x, y) pair, as ratbagd reports for mice that store two values
@@ -416,5 +518,159 @@ mod tests {
         let odd = Value::Structure(zbus::Structure::from(("800", 1600u32)));
         assert_eq!(dpi_of(&odd), None);
         assert_eq!(dpi_of(&Value::U64(800)), None);
+        // a variant wrapping a variant unwraps all the way down
+        assert_eq!(dpi_of(&Value::Variant(Box::new(Value::Variant(Box::new(Value::U32(800)))))), Some((800, false)));
+        // wrong-typed scalars are no reading rather than a guess
+        assert_eq!(dpi_of(&Value::I32(800)), None);
+        assert_eq!(dpi_of(&Value::Bool(false)), None);
+        // a struct with fewer or more fields than the (x, y) pair: no reading
+        let single = Value::Structure(zbus::Structure::from((800u32,)));
+        assert_eq!(dpi_of(&single), None);
+        let triple = Value::Structure(zbus::Structure::from((800u32, 1600u32, 3u32)));
+        assert_eq!(dpi_of(&triple), None);
+    }
+
+    #[test]
+    fn actions_survive_wrong_typed_dbus_values() {
+        // a value ratbagd never sends (but an odd dbus peer might) falls back to 0
+        // instead of panicking: Button(0) labels "Mouse button 0" and is not among
+        // the choices, so nothing can be set to it
+        assert_eq!(action_of(BUTTON, &Value::Bool(true)), Action::Button(0));
+        assert_eq!(action_of(BUTTON, &Value::I32(-2)), Action::Button(0));
+        assert_eq!(action_of(SPECIAL, &Value::U16(4)), Action::Special(0));
+        assert_eq!(action_of(KEY, &Value::I64(30)), Action::Key(0));
+        assert_eq!(action_of(BUTTON, &Value::Variant(Box::new(Value::I32(3)))), Action::Button(0));
+        // NONE ignores the value; MACRO maps whatever it gets
+        assert_eq!(action_of(NONE, &Value::U32(7)), Action::None);
+        assert_eq!(action_of(MACRO, &Value::Bool(false)), Action::Macro);
+        // Special(0) has no table entry and still labels safely
+        assert_eq!(Action::Special(0).label(), "Special");
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use zbus::Variant as Value;
+
+    /// A zbus value of the shapes ratbagd sends, nested variants included (bounded depth).
+    fn dbus_value() -> impl Strategy<Value = Value<'static>> {
+        let leaf = prop_oneof![
+            any::<u32>().prop_map(Value::U32),
+            any::<u16>().prop_map(Value::U16),
+            any::<i32>().prop_map(Value::I32),
+            any::<i64>().prop_map(Value::I64),
+            any::<u64>().prop_map(Value::U64),
+            any::<bool>().prop_map(Value::Bool),
+            "[a-z]{0,6}".prop_map(|s| Value::Str(s.into())),
+            (any::<u32>(), any::<u32>()).prop_map(|(a, b)| Value::Structure(zbus::Structure::from((a, b)))),
+            (any::<u32>(), any::<u32>(), any::<u32>()).prop_map(|(a, b, c)| Value::Structure(zbus::Structure::from((a, b, c)))),
+            (any::<u32>(),).prop_map(|(a,)| Value::Structure(zbus::Structure::from((a,)))),
+            ("[a-z]", any::<u32>()).prop_map(|(s, b)| Value::Structure(zbus::Structure::from((s, b)))),
+        ];
+        leaf.prop_recursive(3, 32, 6, |inner| inner.prop_map(|v| Value::Variant(Box::new(v))))
+    }
+
+    proptest! {
+        #[test]
+        fn reply_never_panics_on_any_report_bytes(r in proptest::collection::vec(any::<u8>(), 0..40), feature in any::<u8>()) {
+            let _ = reply(&r, feature);
+        }
+
+        #[test]
+        fn a_well_formed_reply_is_always_recognised(
+            feature in 0u8..0x8F, // 0x8F/0xFF in byte 2 mean "error report", so keep clear of them
+            tail in proptest::collection::vec(any::<u8>(), 0..15),
+        ) {
+            let mut r = vec![0x11, 0xFF, feature, 0xB0 | SWID, 0x42];
+            r.extend_from_slice(&tail);
+            prop_assert_eq!(reply(&r, feature), Some(Ok(())));
+        }
+
+        #[test]
+        fn an_error_report_always_carries_its_code(
+            feature in any::<u8>(),
+            code in any::<u8>(),
+            tail in proptest::collection::vec(any::<u8>(), 0..14),
+        ) {
+            // HID++ 1.0 error report (0x8F) and 2.0 error report (0xFF), bytes shifted one right
+            for id in [0x10u8, 0x11] {
+                for marker in [0x8Fu8, 0xFF] {
+                    let mut e = vec![id, 0xFF, marker, feature, 0xB0 | SWID, code];
+                    e.extend_from_slice(&tail);
+                    prop_assert_eq!(reply(&e, feature), Some(Err(code)));
+                }
+            }
+        }
+
+        #[test]
+        fn usb_ids_never_panics(s in any::<String>()) {
+            let _ = usb_ids(&s);
+        }
+
+        #[test]
+        fn usb_ids_roundtrips_a_formatted_model_string(vid in any::<u16>(), pid in any::<u16>()) {
+            prop_assert_eq!(usb_ids(&format!("usb:{vid:04x}:{pid:04x}:0")).unwrap(), (vid, pid));
+            prop_assert_eq!(usb_ids(&format!("usb:{vid:x}:{pid:X}:9")).unwrap(), (vid, pid));
+        }
+
+        #[test]
+        fn labels_never_panic_and_are_never_empty(n in any::<u32>()) {
+            prop_assert!(!Action::Button(n).label().is_empty());
+            prop_assert!(!Action::Special(n).label().is_empty());
+            prop_assert!(!Action::Key(n).label().is_empty());
+        }
+
+        #[test]
+        fn dpi_of_and_action_of_never_panic_on_any_dbus_value(v in dbus_value(), kind in any::<u32>()) {
+            let _ = dpi_of(&v);
+            let _ = action_of(kind, &v);
+        }
+
+        #[test]
+        fn action_of_maps_the_value_independent_kinds(v in dbus_value()) {
+            prop_assert_eq!(action_of(MACRO, &v), Action::Macro);
+            prop_assert_eq!(action_of(NONE, &v), Action::None);
+        }
+
+        #[test]
+        fn dpi_of_reads_a_u32_through_any_number_of_variants(n in any::<u32>(), depth in 0..5u8) {
+            let mut v = Value::U32(n);
+            for _ in 0..depth {
+                v = Value::Variant(Box::new(v));
+            }
+            prop_assert_eq!(dpi_of(&v), Some((n, false)));
+        }
+
+        #[test]
+        fn dpi_at_only_points_at_a_stage_the_profile_has(
+            indices in proptest::collection::vec(any::<u32>(), 0..8),
+            stage in any::<u8>(),
+        ) {
+            let path = OwnedObjectPath::try_from("/a").unwrap();
+            let prof = Profile {
+                path: path.clone(),
+                index: 0,
+                active: true,
+                resolutions: indices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &ix)| Resolution {
+                        path: path.clone(),
+                        index: ix,
+                        dpi: (i + 1) as u32 * 100,
+                        pair: false,
+                        allowed: vec![],
+                        active: false,
+                        default: false,
+                    })
+                    .collect(),
+                buttons: vec![],
+            };
+            if let Some(r) = prof.dpi_at(Some(stage)) {
+                prop_assert_eq!(r.index, stage as u32);
+            }
+        }
     }
 }
