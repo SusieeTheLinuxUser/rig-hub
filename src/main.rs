@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{Palette, bold};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use workers::{CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Toast, Workers};
+use workers::{set_toast, toast_expired, CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Workers};
 
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -817,21 +817,11 @@ impl eframe::App for App {
             } else if !std::mem::replace(&mut self.save_failed, true) {
                 // first failure only: plain one-time notice, no spam while the disk stays broken;
                 // saved stays behind so the retry happens once the disk works again
-                self.st.lock().unwrap().toast = Some(Toast {
-                    text: "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?".into(),
-                    error: true,
-                    at: Instant::now(),
-                    shown: false,
-                });
+                let mut st = self.st.lock().unwrap();
+                set_toast(&mut st, "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?", true);
             }
         }
     }
-}
-
-/// A toast expires only while idle: while `busy` is set the toast renders below the spinner,
-/// so it must not expire unseen (an upload error stays visible through a long upload).
-fn toast_expired(t: &Toast, busy: bool) -> bool {
-    !busy && t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })
 }
 
 fn toasts(ctx: &egui::Context, p: &Palette, st: &mut State) {
@@ -1080,12 +1070,7 @@ impl App {
             Err(_) => {
                 // the selection must not disappear silently when the cooler is unreachable
                 st.lcd_pending = false;
-                st.toast = Some(Toast {
-                    text: "Cooler is not connected; the image was not uploaded.".into(),
-                    error: true,
-                    at: Instant::now(),
-                    shown: false,
-                });
+                set_toast(&mut st, "Cooler is not connected; the image was not uploaded.", true);
             }
         }
     }
@@ -1840,14 +1825,14 @@ mod tests {
         let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
         // an expired-looking error toast gets a fresh timer when the dialog opens/closes
         let mut st = super::State {
-            toast: Some(super::Toast { text: "upload failed".into(), error: true, at: old, shown: false }),
+            toast: Some(super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: false }),
             ..Default::default()
         };
         super::keep_error_toast(&mut st);
         assert!(st.toast.as_ref().unwrap().at.elapsed() < std::time::Duration::from_secs(1));
         // a plain toast is left alone
         let mut st = super::State {
-            toast: Some(super::Toast { text: "ok".into(), error: false, at: old, shown: false }),
+            toast: Some(super::workers::Toast { text: "ok".into(), error: false, at: old, shown: false }),
             ..Default::default()
         };
         super::keep_error_toast(&mut st);
@@ -1858,10 +1843,10 @@ mod tests {
     fn a_toast_does_not_expire_while_busy() {
         let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
         // an old error toast survives while busy (it renders below the spinner) and expires when idle
-        let t = super::Toast { text: "upload failed".into(), error: true, at: old, shown: false };
+        let t = super::workers::Toast { text: "upload failed".into(), error: true, at: old, shown: false };
         assert!(!super::toast_expired(&t, true));
         assert!(super::toast_expired(&t, false));
-        let fresh = super::Toast { text: "ok".into(), error: false, at: std::time::Instant::now(), shown: false };
+        let fresh = super::workers::Toast { text: "ok".into(), error: false, at: std::time::Instant::now(), shown: false };
         assert!(!super::toast_expired(&fresh, false));
     }
 }

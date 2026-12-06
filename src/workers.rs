@@ -280,15 +280,31 @@ fn update(st: &Shared, ctx: &Context, f: impl FnOnce(&mut State)) {
     ctx.request_repaint();
 }
 
-fn toast(st: &Shared, ctx: &Context, text: impl Into<String>, error: bool) {
-    update(st, ctx, |s| {
-        // an error that has not been displayed yet (e.g. the worker finished before the UI
-        // rendered) must stay visible, so a newer toast does not replace it
-        let unseen_error = s.toast.as_ref().is_some_and(|t| t.error && !t.shown);
-        if !unseen_error {
-            s.toast = Some(Toast { text: text.into(), error, at: Instant::now(), shown: false });
+/// A toast expires only while idle: while `busy` is set the toast renders below the spinner,
+/// so it must not expire unseen (an upload error stays visible through a long upload).
+pub fn toast_expired(t: &Toast, busy: bool) -> bool {
+    !busy && t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })
+}
+
+/// Set a toast. An error that has not been displayed yet and has not expired is preserved:
+/// the new message is folded into it, so neither the prior error nor the fresh result is lost
+/// (e.g. the worker finishing before the UI renders the next frame).
+pub fn set_toast(s: &mut State, text: impl Into<String>, error: bool) {
+    let text = text.into();
+    match &mut s.toast {
+        Some(t) if t.error && !t.shown && !toast_expired(t, s.busy.is_some()) => {
+            if !t.text.contains(&text) {
+                t.text.push_str("; ");
+                t.text.push_str(&text);
+            }
+            t.at = Instant::now();
         }
-    });
+        _ => s.toast = Some(Toast { text, error, at: Instant::now(), shown: false }),
+    }
+}
+
+fn toast(st: &Shared, ctx: &Context, text: impl Into<String>, error: bool) {
+    update(st, ctx, |s| set_toast(s, text, error));
 }
 
 /// Report the result of a user action as a toast.
@@ -920,22 +936,34 @@ mod tests {
     }
 
     #[test]
-    fn an_unseen_error_toast_is_not_replaced() {
+    fn an_unseen_error_toast_is_preserved_and_a_stale_one_is_not() {
         let st: Shared = Arc::new(Mutex::new(State::default()));
         let ctx = Context(Arc::new(Mutex::new(egui::Context::default())));
         toast(&st, &ctx, "first failure", true);
-        // the worker can finish before the UI renders: the new toast must not replace the
-        // error that has not been displayed yet
+        // the worker can finish before the UI renders: both messages must survive
         toast(&st, &ctx, "second failure", true);
-        assert_eq!(st.lock().unwrap().toast.as_ref().unwrap().text, "first failure");
+        {
+            let s = st.lock().unwrap();
+            let t = s.toast.as_ref().unwrap();
+            assert!(t.error && !t.shown);
+            assert_eq!(t.text, "first failure; second failure");
+        }
         // once the UI has shown it, a new toast replaces it normally
         st.lock().unwrap().toast.as_mut().unwrap().shown = true;
-        toast(&st, &ctx, "second failure", true);
-        assert_eq!(st.lock().unwrap().toast.as_ref().unwrap().text, "second failure");
-        // a plain (non-error) toast replaces a shown toast immediately
-        st.lock().unwrap().toast.as_mut().unwrap().shown = true;
-        toast(&st, &ctx, "info", false);
-        assert_eq!(st.lock().unwrap().toast.as_ref().unwrap().text, "info");
+        toast(&st, &ctx, "fresh result", false);
+        assert_eq!(st.lock().unwrap().toast.as_ref().unwrap().text, "fresh result");
+        // an expired unseen error must not suppress a fresh toast
+        let mut s = State {
+            toast: Some(Toast {
+                text: "stale error".into(),
+                error: true,
+                at: Instant::now() - Duration::from_secs(60),
+                shown: false,
+            }),
+            ..Default::default()
+        };
+        set_toast(&mut s, "fresh result", true);
+        assert_eq!(s.toast.as_ref().unwrap().text, "fresh result");
     }
 
     /// writes a temp file that looks left behind by a crash: older than `STALE_TMP`
