@@ -119,13 +119,15 @@ pub fn parse_upower(text: &str) -> Vec<PowerDevice> {
             }
             // "57%" or, in some locales, "57,5%"
             let percent: u8 = field("percentage:")?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
-            // with a coarse battery-level, UPower's percentage is only a guess — but only
-            // a level UPower actually reports counts. `upower --dump` prints the WarningLevel
-            // enum as one of "unknown", "none", "discharging", "low", "critical", "action";
-            // "unknown"/"none" mean "no coarse level", and anything else (garbage from a
-            // truncated dump) falls back to the numeric percent
+            // With a coarse battery-level, UPower's percentage is only a guess, so the word
+            // is shown instead. `upower --dump` prints `battery-level:` from the BatteryLevel
+            // enum ("low", "critical", "normal", "high", "full", …) and older versions from
+            // WarningLevel ("discharging", "action", …) — the exact set differs by version,
+            // so accept any plain alphabetic word. "none"/"unknown" mean "no coarse level",
+            // and anything with digits or punctuation (e.g. "x%" from a truncated dump) is
+            // garbage: the numeric percent stands.
             let level = match field("battery-level:") {
-                Some(l) if matches!(l, "discharging" | "low" | "critical" | "action") => l.to_string(),
+                Some(l) if !matches!(l, "none" | "unknown") && l.chars().all(|c| c.is_ascii_alphabetic()) => l.to_string(),
                 _ => format!("{percent}%"),
             };
             // no model: the object name (e.g. "mouse_hidpp_battery_0") at least tells two
@@ -498,15 +500,18 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         assert_eq!(d[0].level, "0%");
         let d = parse_upower("Device: /x\n  percentage: 55%\n  battery-level: 5%\n");
         assert_eq!(d[0].level, "55%");
-        // the real coarse levels still win over the guessed percent: every WarningLevel
-        // string `upower --dump` can print (except "unknown"/"none", which mean "no level")
-        for (word, expect) in [("low", "low"), ("critical", "critical"), ("action", "action"), ("discharging", "discharging")] {
+        // the real coarse levels still win over the guessed percent: words from both the
+        // BatteryLevel enum (low/critical/normal/high/full) and the older WarningLevel
+        // (discharging/action) are kept, whatever the upower version prints
+        for word in ["low", "critical", "action", "discharging", "normal", "high", "full"] {
             let d = parse_upower(&format!("Device: /x\n  percentage: 3%\n  battery-level: {word}\n"));
-            assert_eq!(d[0].level, expect, "battery-level {word:?} must be kept");
+            assert_eq!(d[0].level, word, "battery-level {word:?} must be kept");
         }
-        // "normal"/"high"/"full" are not WarningLevel strings a dump prints: percent stands
-        let d = parse_upower("Device: /x\n  percentage: 90%\n  battery-level: full\n");
-        assert_eq!(d[0].level, "90%");
+        // "none"/"unknown" mean no coarse level: the percent stands
+        for word in ["none", "unknown"] {
+            let d = parse_upower(&format!("Device: /x\n  percentage: 90%\n  battery-level: {word}\n"));
+            assert_eq!(d[0].level, "90%");
+        }
     }
 
     #[test]
@@ -609,15 +614,18 @@ mod prop_tests {
     }
 
     /// Every device parse_upower returns has a usable name, and its level is either a
-    /// real u8 percent or one of the coarse levels UPower reports — never garbage.
+    /// real u8 percent or a plain alphabetic coarse-level word (never "none"/"unknown"
+    /// and never garbage with digits or punctuation).
     fn check_upower(devs: &[PowerDevice]) -> Result<(), proptest::test_runner::TestCaseError> {
         for d in devs {
             prop_assert!(!d.name.is_empty(), "empty device name in {:?}", d);
             match d.level.strip_suffix('%') {
                 Some(p) => prop_assert!(p.parse::<u8>().is_ok(), "level {:?} is not a percent", d.level),
                 None => prop_assert!(
-                    matches!(d.level.as_str(), "discharging" | "low" | "critical" | "action"),
-                    "level {:?} is not a coarse level UPower reports",
+                    !d.level.is_empty()
+                        && d.level.chars().all(|c| c.is_ascii_alphabetic())
+                        && !matches!(d.level.as_str(), "none" | "unknown"),
+                    "level {:?} is not a coarse level word UPower could report",
                     d.level
                 ),
             }
