@@ -1047,18 +1047,18 @@ impl App {
             self.pick = true;
             return;
         }
-        // an upload-error toast must not expire while the modal dialog blocks rendering
-        if let Some(t) = &mut st.toast
-            && t.error
-        {
-            t.at = Instant::now();
-        }
+        keep_error_toast(&mut st);
         drop(st);
-        let Some(path) = rfd::FileDialog::new()
+        let path = rfd::FileDialog::new()
             .set_title("Pick an image or GIF for the cooler")
             .add_filter("Images and GIFs", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
-            .pick_file()
-        else {
+            .pick_file();
+        // the dialog blocked rendering: restart an error toast's timer so a failed upload
+        // (set before or during the dialog) cannot expire unseen, on cancel or select
+        let mut st = self.st.lock().unwrap();
+        keep_error_toast(&mut st);
+        drop(st);
+        let Some(path) = path else {
             return;
         };
         // picking a file (even the same one again) always reloads the preview
@@ -1128,6 +1128,16 @@ impl App {
 /// The picker re-checks this under the lock because its click is consumed one frame later.
 fn picker_ready(st: &State) -> bool {
     !st.lcd_pending && matches!(st.cooler, Dev::Ok(_))
+}
+
+/// Restart an error toast's timer around the modal picker dialog, so a failed upload cannot
+/// expire unseen while the dialog blocks rendering (whether it was set before or during it).
+fn keep_error_toast(st: &mut State) {
+    if let Some(t) = &mut st.toast
+        && t.error
+    {
+        t.at = Instant::now();
+    }
 }
 
 fn wrap_angle(a: f32) -> f32 {
@@ -1813,6 +1823,25 @@ mod tests {
         assert!(!super::picker_ready(&super::State { cooler: super::Dev::Missing("gone".into()), ..Default::default() }));
         // neither pending nor disconnected: the picker may open
         assert!(super::picker_ready(&super::State { cooler: cooler(), ..Default::default() }));
+    }
+
+    #[test]
+    fn an_error_toast_survives_the_picker_dialog() {
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        // an expired-looking error toast gets a fresh timer when the dialog opens/closes
+        let mut st = super::State {
+            toast: Some(super::Toast { text: "upload failed".into(), error: true, at: old }),
+            ..Default::default()
+        };
+        super::keep_error_toast(&mut st);
+        assert!(st.toast.as_ref().unwrap().at.elapsed() < std::time::Duration::from_secs(1));
+        // a plain toast is left alone
+        let mut st = super::State {
+            toast: Some(super::Toast { text: "ok".into(), error: false, at: old }),
+            ..Default::default()
+        };
+        super::keep_error_toast(&mut st);
+        assert_eq!(st.toast.as_ref().unwrap().at, old);
     }
 }
 

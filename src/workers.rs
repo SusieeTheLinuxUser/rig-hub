@@ -365,6 +365,16 @@ fn go<C: Send + 'static>(
     tx
 }
 
+/// A command the worker cannot run (no cooler) is dropped. A dropped upload is no longer
+/// pending, and it must still be reported: a picker selection is never lost silently.
+/// Other dropped commands leave a queued upload alone.
+fn dropped(st: &Shared, ctx: &Context, cmd: &CoolerCmd) {
+    if matches!(cmd, CoolerCmd::Show(..)) {
+        update(st, ctx, |s| s.lcd_pending = false);
+        toast(st, ctx, "Cooler is not connected; the image was not uploaded.", true);
+    }
+}
+
 fn cooler_reset(s: &mut State) {
     s.cooler = Dev::Missing("The cooler worker crashed; restarting it.".into());
     // the crashed upload is gone; one still queued runs after the restart and clears it then
@@ -486,10 +496,7 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             Err(RecvTimeoutError::Disconnected) => return,
         };
         let Some(k) = &kraken else {
-            // a dropped upload is no longer pending; other dropped commands leave a queued one alone
-            if matches!(cmd, CoolerCmd::Show(..)) {
-                update(&st, &ctx, |s| s.lcd_pending = false);
-            }
+            dropped(&st, &ctx, &cmd);
             continue;
         };
         let r = match cmd {
@@ -884,6 +891,23 @@ mod tests {
         cooler_reset(&mut s);
         assert!(s.lcd_pending, "a queued upload must keep the controls locked across a restart");
         assert_eq!(s.busy, Some(MOUSE_BUSY), "the mouse's marker is not ours to clear");
+    }
+
+    #[test]
+    fn a_dropped_upload_without_cooler_is_reported() {
+        let ctx = Context(Arc::new(Mutex::new(egui::Context::default())));
+        // a Show dropped because the cooler is gone clears pending and raises an error toast
+        let st: Shared = Arc::new(Mutex::new(State { lcd_pending: true, ..Default::default() }));
+        dropped(&st, &ctx, &CoolerCmd::Show("img.png".into(), 90.0));
+        let s = st.lock().unwrap();
+        assert!(!s.lcd_pending);
+        let t = s.toast.as_ref().expect("a dropped upload must be reported");
+        assert!(t.error && t.text.contains("not uploaded"));
+        // other dropped commands leave a queued upload alone
+        let st: Shared = Arc::new(Mutex::new(State { lcd_pending: true, ..Default::default() }));
+        dropped(&st, &ctx, &CoolerCmd::Brightness(50));
+        let s = st.lock().unwrap();
+        assert!(s.lcd_pending && s.toast.is_none());
     }
 
     /// writes a temp file that looks left behind by a crash: older than `STALE_TMP`
