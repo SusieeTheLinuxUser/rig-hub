@@ -127,7 +127,8 @@ pub fn parse_upower(text: &str) -> Vec<PowerDevice> {
             // and anything with digits or punctuation (e.g. "x%" from a truncated dump) is
             // garbage: the numeric percent stands.
             let level = match field("battery-level:") {
-                Some(l) if !matches!(l, "none" | "unknown") && l.chars().all(|c| c.is_ascii_alphabetic()) => l.to_string(),
+                // (the is_empty check matters: "".chars().all(..) is vacuously true)
+                Some(l) if !l.is_empty() && !matches!(l, "none" | "unknown") && l.chars().all(|c| c.is_ascii_alphabetic()) => l.to_string(),
                 _ => format!("{percent}%"),
             };
             // no model: the object name (e.g. "mouse_hidpp_battery_0") at least tells two
@@ -512,6 +513,11 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
             let d = parse_upower(&format!("Device: /x\n  percentage: 90%\n  battery-level: {word}\n"));
             assert_eq!(d[0].level, "90%");
         }
+        // an empty battery-level value is no level either (not an empty string)
+        let d = parse_upower("Device: /x\n  percentage: 55%\n  battery-level:\n");
+        assert_eq!(d[0].level, "55%");
+        let d = parse_upower("Device: /x\n  percentage: 55%\n  battery-level:   \n");
+        assert_eq!(d[0].level, "55%");
     }
 
     #[test]

@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc c7c702c9831631cf69aafaee227c8aea633d5a47c16d91e06236cfe6cd66f054 # shrinks to text = "[", name = ""
+cc 49b237b8e2115af8fb45ac9498a6b544e595fb9e249a98f55d2b3d39c1cb0278 # macOS CI: shrinks to battery-level with an empty value
