@@ -821,6 +821,7 @@ impl eframe::App for App {
                     text: "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?".into(),
                     error: true,
                     at: Instant::now(),
+                    shown: false,
                 });
             }
         }
@@ -855,7 +856,8 @@ fn toasts(ctx: &egui::Context, p: &Palette, st: &mut State) {
                         ui.label(b);
                     });
                 }
-                if let Some(t) = &st.toast {
+                if let Some(t) = &mut st.toast {
+                    t.shown = true;
                     let (icon, c) = if t.error { ("⚠", p.bad) } else { ("✔", p.good) };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(icon).color(c));
@@ -1082,6 +1084,7 @@ impl App {
                     text: "Cooler is not connected; the image was not uploaded.".into(),
                     error: true,
                     at: Instant::now(),
+                    shown: false,
                 });
             }
         }
@@ -1837,14 +1840,14 @@ mod tests {
         let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
         // an expired-looking error toast gets a fresh timer when the dialog opens/closes
         let mut st = super::State {
-            toast: Some(super::Toast { text: "upload failed".into(), error: true, at: old }),
+            toast: Some(super::Toast { text: "upload failed".into(), error: true, at: old, shown: false }),
             ..Default::default()
         };
         super::keep_error_toast(&mut st);
         assert!(st.toast.as_ref().unwrap().at.elapsed() < std::time::Duration::from_secs(1));
         // a plain toast is left alone
         let mut st = super::State {
-            toast: Some(super::Toast { text: "ok".into(), error: false, at: old }),
+            toast: Some(super::Toast { text: "ok".into(), error: false, at: old, shown: false }),
             ..Default::default()
         };
         super::keep_error_toast(&mut st);
@@ -1855,10 +1858,10 @@ mod tests {
     fn a_toast_does_not_expire_while_busy() {
         let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
         // an old error toast survives while busy (it renders below the spinner) and expires when idle
-        let t = super::Toast { text: "upload failed".into(), error: true, at: old };
+        let t = super::Toast { text: "upload failed".into(), error: true, at: old, shown: false };
         assert!(!super::toast_expired(&t, true));
         assert!(super::toast_expired(&t, false));
-        let fresh = super::Toast { text: "ok".into(), error: false, at: std::time::Instant::now() };
+        let fresh = super::Toast { text: "ok".into(), error: false, at: std::time::Instant::now(), shown: false };
         assert!(!super::toast_expired(&fresh, false));
     }
 }

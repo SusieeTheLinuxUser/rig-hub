@@ -226,6 +226,8 @@ pub struct Toast {
     pub text: String,
     pub error: bool,
     pub at: Instant,
+    /// set by the UI once the toast has been rendered; an undisplayed error is never replaced
+    pub shown: bool,
 }
 
 #[derive(Default)]
@@ -279,7 +281,14 @@ fn update(st: &Shared, ctx: &Context, f: impl FnOnce(&mut State)) {
 }
 
 fn toast(st: &Shared, ctx: &Context, text: impl Into<String>, error: bool) {
-    update(st, ctx, |s| s.toast = Some(Toast { text: text.into(), error, at: Instant::now() }));
+    update(st, ctx, |s| {
+        // an error that has not been displayed yet (e.g. the worker finished before the UI
+        // rendered) must stay visible, so a newer toast does not replace it
+        let unseen_error = s.toast.as_ref().is_some_and(|t| t.error && !t.shown);
+        if !unseen_error {
+            s.toast = Some(Toast { text: text.into(), error, at: Instant::now(), shown: false });
+        }
+    });
 }
 
 /// Report the result of a user action as a toast.
@@ -908,6 +917,25 @@ mod tests {
         dropped(&st, &ctx, &CoolerCmd::Brightness(50));
         let s = st.lock().unwrap();
         assert!(s.lcd_pending && s.toast.is_none());
+    }
+
+    #[test]
+    fn an_unseen_error_toast_is_not_replaced() {
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let ctx = Context(Arc::new(Mutex::new(egui::Context::default())));
+        toast(&st, &ctx, "first failure", true);
+        // the worker can finish before the UI renders: the new toast must not replace the
+        // error that has not been displayed yet
+        toast(&st, &ctx, "second failure", true);
+        assert_eq!(st.lock().unwrap().toast.as_ref().unwrap().text, "first failure");
+        // once the UI has shown it, a new toast replaces it normally
+        st.lock().unwrap().toast.as_mut().unwrap().shown = true;
+        toast(&st, &ctx, "second failure", true);
+        assert_eq!(st.lock().unwrap().toast.as_ref().unwrap().text, "second failure");
+        // a plain (non-error) toast replaces a shown toast immediately
+        st.lock().unwrap().toast.as_mut().unwrap().shown = true;
+        toast(&st, &ctx, "info", false);
+        assert_eq!(st.lock().unwrap().toast.as_ref().unwrap().text, "info");
     }
 
     /// writes a temp file that looks left behind by a crash: older than `STALE_TMP`
