@@ -105,8 +105,7 @@ impl Kraken {
 
     /// Show the cooler's built-in liquid temperature screen.
     pub fn show_liquid(&self) -> Result<()> {
-        self.switch_bucket(0, 0x02)?;
-        Ok(())
+        ensure_taken(self.switch_bucket(0, 0x02), "switch to liquid mode")
     }
 
     /// Show a still image, rotated clockwise by `angle` degrees.
@@ -186,7 +185,7 @@ impl Kraken {
             bulk_write(&mut bulk, chunk.to_vec())?;
         }
         self.write(&[0x36, 0x02])?; // end transfer
-        ensure!(self.switch_bucket(index, 0x04)?, "Kraken didn't switch to the new image");
+        ensure_taken(self.switch_bucket(index, 0x04), "switch to the new image")?;
         Ok(())
     }
 
@@ -215,9 +214,11 @@ impl Kraken {
     }
 
     fn delete_all_buckets(&self) -> Result<()> {
-        self.switch_bucket(0, 0x02)?;
+        ensure_taken(self.switch_bucket(0, 0x02), "switch to liquid mode")?;
         for i in 0..16 {
-            self.delete_bucket(i)?;
+            // a slot that refuses to delete keeps its old offset/size; the wipe must fail
+            // instead of letting the next upload be written over it
+            ensure_taken(self.delete_bucket(i), &format!("free LCD memory slot {i}"))?;
         }
         Ok(())
     }
@@ -225,6 +226,15 @@ impl Kraken {
     fn switch_bucket(&self, index: u8, mode: u8) -> Result<bool> {
         Ok(self.transact(&[0x38, 0x01, mode, index])?[14] == 1)
     }
+}
+
+/// The device answers a command with byte 14 == 1 when it took it (busy/older firmware answer
+/// something else). A refusal must surface as an error, never as a silent success: the UI
+/// would report "done" while the LCD still shows the old screen and settings forget the image.
+fn ensure_taken(r: Result<bool>, what: &str) -> Result<()> {
+    let taken = r?;
+    ensure!(taken, "Kraken didn't {what}");
+    Ok(())
 }
 
 /// Resize to the LCD and rotate clockwise by `angle` degrees. A non-finite angle (a corrupt
@@ -348,6 +358,21 @@ fn hwmon_value(text: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_command_is_an_error_not_a_silent_success() {
+        // byte 14 != 1 means the device refused; the old code threw the bool away and
+        // reported Ok, so the UI said "Showing liquid temperature" while the LCD kept the
+        // old image and settings forgot it
+        assert!(ensure_taken(Ok(true), "switch to liquid mode").is_ok());
+        let e = ensure_taken(Ok(false), "switch to liquid mode").unwrap_err();
+        assert!(format!("{e:#}").contains("switch to liquid mode"), "{e:#}");
+        let e = ensure_taken(Ok(false), "free LCD memory slot 3").unwrap_err();
+        assert!(format!("{e:#}").contains("free LCD memory slot 3"), "{e:#}");
+        // a transport error propagates as itself
+        let e = ensure_taken(Err(anyhow::anyhow!("usb gone")), "switch to liquid mode").unwrap_err();
+        assert!(format!("{e:#}").contains("usb gone"), "{e:#}");
+    }
 
     fn bucket(off: u16, size: u16) -> [u8; REPORT] {
         let mut b = [0u8; REPORT];
