@@ -604,7 +604,7 @@ impl App {
     }
 
     /// Handles a tray message; true means "show the window".
-    fn on_tray(&self, msg: TrayMsg) -> bool {
+    fn on_tray(&mut self, msg: TrayMsg) -> bool {
         let t = self.tray.as_ref();
         let id = match msg {
             TrayMsg::Show => return true,
@@ -614,8 +614,11 @@ impl App {
             open_url(&bug_report_url(&lock_state(&self.st)));
         } else if id.as_ref() == t.map(|t| t.quit.id()) {
             // the window may be in the tray, where no frame runs to save worker-made
-            // settings changes (a finished LCD upload): one last save before exiting
-            let _ = lock_state(&self.st).settings.save();
+            // settings changes (a finished LCD upload): one last save before exiting —
+            // but only on drift from our last saved copy, because a second instance (no
+            // guaranteed exclusive access, Windows has no guard) may have saved meanwhile
+            // and an unconditional save would revert its newer settings
+            save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &|s| s.save());
             std::process::exit(0);
         }
         id.as_ref() == t.map(|t| t.show.id())
@@ -1937,7 +1940,9 @@ mod save_tests {
         let mut saved = Settings::default();
         let mut save_failed = false;
         let write = |s: &Settings| std::fs::write(&p, serde_json::to_string_pretty(s).unwrap()).is_ok();
-        // no drift: the save closure is not called at all
+        // no drift: the save closure is not called at all — an unchanged instance must not
+        // write on quit either, since a second instance (no guaranteed exclusive access)
+        // may have saved newer settings meanwhile
         let calls = std::cell::Cell::new(0);
         save_settings_if_changed(&st, &mut saved, &mut save_failed, &|s| {
             calls.set(calls.get() + 1);
