@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 // --------------------------------------------------------------- settings
@@ -149,21 +149,31 @@ fn settings_target(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// A crash mid-write leaves `settings.tmp.<pid>` next to settings.json forever (that's
+/// A crash mid-write leaves a temp file next to the write target forever (that's
 /// write_atomic's per-process temp name, main.rs `tmp_path`). On load, sweep the ones whose
 /// pid isn't ours — ours may belong to a write happening right now. Another pid may be a
 /// second instance saving right now too (no exclusive access), so only files untouched for
 /// a minute go; a save takes milliseconds. Only that exact name pattern is touched: same
-/// stem, `.tmp.`, a numeric pid, a regular file.
+/// stem or full file name, `.tmp.`, a numeric pid, a regular file. write_atomic's temp
+/// replaces the last extension (settings.json -> settings.tmp.<pid>), so a write of
+/// settings.json.bad leaves settings.json.tmp.<pid>: both patterns are swept.
 const STALE_TMP: Duration = Duration::from_secs(60);
 
 fn clean_tmp(path: &Path) {
-    let Some(stem) = path.file_stem() else { return };
-    let prefix = format!("{}.tmp.", stem.to_string_lossy());
+    let (Some(name), Some(stem)) = (path.file_name(), path.file_stem()) else { return };
+    let prefixes = [format!("{}.tmp.", stem.to_string_lossy()), format!("{}.tmp.", name.to_string_lossy())];
     let me = std::process::id();
     let Ok(entries) = std::fs::read_dir(path.parent().unwrap_or(Path::new("."))) else { return };
     for e in entries.flatten() {
-        let Some(pid) = e.file_name().to_string_lossy().strip_prefix(&prefix).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        let file_name = e.file_name();
+        let fname = file_name.to_string_lossy();
+        let Some(pid) = prefixes
+            .iter()
+            .find_map(|p| fname.strip_prefix(p))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
         if pid != me {
             // regular files only: never a directory or a symlink that happens to match
             let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE_TMP));
@@ -267,16 +277,25 @@ pub struct Context(Arc<Mutex<egui::Context>>);
 
 impl Context {
     pub fn set(&self, ctx: &egui::Context) {
-        *self.0.lock().unwrap() = ctx.clone();
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = ctx.clone();
     }
 
     pub fn request_repaint(&self) {
-        self.0.lock().unwrap().request_repaint();
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).request_repaint();
     }
 }
 
+/// Lock the shared state, recovering from poisoning: a thread that panics while holding the
+/// guard poisons the mutex, and `unwrap` would then panic every other worker and the UI on
+/// their next lock — one panic would kill the whole app even though `go` restarts the
+/// panicking worker. The data behind the guard is still usable (the panic happened after the
+/// mutation), so take it instead of panicking again.
+pub fn lock_state(st: &Shared) -> MutexGuard<'_, State> {
+    st.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn update(st: &Shared, ctx: &Context, f: impl FnOnce(&mut State)) {
-    f(&mut st.lock().unwrap());
+    f(&mut lock_state(st));
     ctx.request_repaint();
 }
 
@@ -660,7 +679,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
 
         match rx.recv_timeout(Duration::from_millis(400)) {
             Ok(cmd) => {
-                let device = match st.lock().unwrap().mouse.ok() {
+                let device = match lock_state(&st).mouse.ok() {
                     Some(m) => m.path.clone(),
                     None => continue,
                 };
@@ -710,10 +729,10 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             reload = true; // ratbagd doesn't follow the mouse's profile button either
             continue;
         }
-        if !stage_changed || !st.lock().unwrap().settings.notify_dpi {
+        if !stage_changed || !lock_state(&st).settings.notify_dpi {
             continue;
         }
-        let dpi = st.lock().unwrap().mouse.ok().and_then(|m| {
+        let dpi = lock_state(&st).mouse.ok().and_then(|m| {
             let res = &m.active()?.resolutions;
             let n = res.iter().position(|r| r.index == now.1 as u32)?;
             Some(format!("{} DPI  ·  stage {} of {}", res[n].dpi, n + 1, res.len()))
@@ -800,7 +819,7 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
             warned = new_warned;
             if notify_low
                 && let audio::Battery::Level(p) = h.battery
-                && st.lock().unwrap().settings.notify_battery
+                && lock_state(&st).settings.notify_battery
             {
                 notify("Headset battery low", &format!("{} is at {p}%", h.name));
             }
@@ -926,14 +945,14 @@ mod tests {
         // a Show dropped because the cooler is gone clears pending and raises an error toast
         let st: Shared = Arc::new(Mutex::new(State { lcd_pending: true, ..Default::default() }));
         dropped(&st, &ctx, &CoolerCmd::Show("img.png".into(), 90.0));
-        let s = st.lock().unwrap();
+        let s = lock_state(&st);
         assert!(!s.lcd_pending);
         let t = s.toast.as_ref().expect("a dropped upload must be reported");
         assert!(t.error && t.text.contains("not uploaded"));
         // other dropped commands leave a queued upload alone
         let st: Shared = Arc::new(Mutex::new(State { lcd_pending: true, ..Default::default() }));
         dropped(&st, &ctx, &CoolerCmd::Brightness(50));
-        let s = st.lock().unwrap();
+        let s = lock_state(&st);
         assert!(s.lcd_pending && s.toast.is_none());
     }
 
@@ -945,15 +964,15 @@ mod tests {
         // the worker can finish before the UI renders: both messages must survive
         toast(&st, &ctx, "second failure", true);
         {
-            let s = st.lock().unwrap();
+            let s = lock_state(&st);
             let t = s.toast.as_ref().unwrap();
             assert!(t.error && !t.shown);
             assert_eq!(t.text, "first failure; second failure");
         }
         // once the UI has shown it, a new toast replaces it normally
-        st.lock().unwrap().toast.as_mut().unwrap().shown = true;
+        lock_state(&st).toast.as_mut().unwrap().shown = true;
         toast(&st, &ctx, "fresh result", false);
-        assert_eq!(st.lock().unwrap().toast.as_ref().unwrap().text, "fresh result");
+        assert_eq!(lock_state(&st).toast.as_ref().unwrap().text, "fresh result");
         // a stale unseen error (e.g. the dialog stayed open past its lifetime) still folds
         // in a late worker result and gets a fresh timer, so it is displayed, not lost
         let mut s = State {
@@ -1284,13 +1303,59 @@ mod tests {
         drop(tx); // let the worker end once it has recovered
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if matches!(st.lock().unwrap().cooler, Dev::Ok(_)) {
+            if matches!(lock_state(&st).cooler, Dev::Ok(_)) {
                 break;
             }
             assert!(Instant::now() < deadline, "a panicking worker must restart, not hang on Loading");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(RESETS.load(Ordering::SeqCst) >= 1, "the panic must mark the device Missing first");
+    }
+
+    #[test]
+    fn lock_state_recovers_from_a_poisoned_mutex() {
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let clone = st.clone();
+        let panicked = std::thread::spawn(move || {
+            let _guard = clone.lock().unwrap();
+            panic!("poison the mutex on purpose");
+        });
+        assert!(panicked.join().is_err());
+        assert!(st.is_poisoned());
+        // every later lock — the worker restart, the other workers, the UI — must still work
+        lock_state(&st).cooler = Dev::Missing("still usable".into());
+        assert!(matches!(lock_state(&st).cooler, Dev::Missing(_)));
+    }
+
+    #[test]
+    fn a_panic_under_the_lock_still_restarts_the_worker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        // panics on its first run INSIDE the update closure, i.e. while the guard is held:
+        // the mutex is poisoned, and the reset + restart after the catch_unwind must still
+        // get the lock (with a plain unwrap they would panic and the thread would die)
+        fn flaky(st: Shared, ctx: Context, rx: &Receiver<()>) {
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                update(&st, &ctx, |_| panic!("boom while holding the lock"));
+            }
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            let _ = rx.recv(); // stay until the test drops the sender
+        }
+        fn reset(s: &mut State) {
+            s.cooler = Dev::Missing("restarting".into());
+        }
+        let st: Shared = Arc::default();
+        let ctx = Context::default();
+        let tx = go("test-cooler-poison", &st, &ctx, reset, flaky);
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(lock_state(&st).cooler, Dev::Ok(_)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "a panic under the lock must not kill the worker restart");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -1525,6 +1590,26 @@ mod tests {
         write_stale(&dir.join("settings.tmp.777777"));
         let _ = Settings::load_from(&p);
         assert!(!dir.join("settings.tmp.777777").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_temp_from_the_bad_copy_write_is_cleaned_too() {
+        // keep_bad_copy writes settings.json.bad through write_atomic, whose temp replaces
+        // the last extension: settings.json.tmp.<pid>. A crash mid-write used to leave it
+        // next to settings.json forever because only settings.tmp.<pid> was swept.
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-badtmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, r#"{"theme":"Nord"}"#).unwrap();
+        write_stale(&dir.join("settings.json.tmp.999999")); // the .bad write's temp, another pid, stale
+        std::fs::write(dir.join("settings.json.tmp.555555"), "live").unwrap(); // fresh: another instance mid-save
+        write_stale(&dir.join("settings.tmp.999998")); // the plain save's temp: still swept as before
+        let s = Settings::load_from(&p);
+        assert!(s.theme == "Nord");
+        assert!(!dir.join("settings.json.tmp.999999").exists(), "the .bad write's stale temp must be swept too");
+        assert!(!dir.join("settings.tmp.999998").exists());
+        assert!(dir.join("settings.json.tmp.555555").exists(), "a fresh temp file may be a live save");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

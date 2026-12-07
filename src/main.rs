@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{Palette, bold};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use workers::{set_toast, toast_expired, CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Workers};
+use workers::{lock_state, set_toast, toast_expired, CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Workers};
 
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -558,9 +558,8 @@ impl App {
         if let Some(l) = instance {
             let (tx, ctx) = (tx.clone(), repaint.clone());
             std::thread::spawn(move || {
-                for _ in l.incoming() {
-                    let _ = tx.send(TrayMsg::Show);
-                    ctx.request_repaint();
+                for conn in l.incoming() {
+                    instance_poke(&tx, &ctx, conn);
                 }
             });
         }
@@ -601,19 +600,25 @@ impl App {
     }
 
     fn closes_to_tray(&self) -> bool {
-        self.st.lock().unwrap().settings.close_to_tray && self.tray.is_some()
+        lock_state(&self.st).settings.close_to_tray && self.tray.is_some()
     }
 
     /// Handles a tray message; true means "show the window".
-    fn on_tray(&self, msg: TrayMsg) -> bool {
+    fn on_tray(&mut self, msg: TrayMsg) -> bool {
         let t = self.tray.as_ref();
         let id = match msg {
             TrayMsg::Show => return true,
             TrayMsg::Menu(id) => Some(id),
         };
         if id.as_ref() == t.map(|t| t.bug.id()) {
-            open_url(&bug_report_url(&self.st.lock().unwrap()));
+            open_url(&bug_report_url(&lock_state(&self.st)));
         } else if id.as_ref() == t.map(|t| t.quit.id()) {
+            // the window may be in the tray, where no frame runs to save worker-made
+            // settings changes (a finished LCD upload): one last save before exiting —
+            // but only on drift from our last saved copy, because a second instance (no
+            // guaranteed exclusive access, Windows has no guard) may have saved meanwhile
+            // and an unconditional save would revert its newer settings
+            save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &|s| s.save());
             std::process::exit(0);
         }
         id.as_ref() == t.map(|t| t.show.id())
@@ -625,8 +630,11 @@ impl App {
         self.repaint.set(&egui::Context::default());
         loop {
             if let Some(t) = &mut self.tray {
-                t.refresh(&self.st.lock().unwrap());
+                t.refresh(&lock_state(&self.st));
             }
+            // no frame runs while the window is in the tray, so persist worker-made settings
+            // changes (e.g. a finished LCD upload) here too, not only at the end of a frame
+            save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &|s| s.save());
             if let Ok(msg) = self.tray_rx.recv_timeout(Duration::from_secs(1))
                 && self.on_tray(msg)
             {
@@ -715,6 +723,21 @@ fn load_logo(ctx: &egui::Context) -> TextureHandle {
     ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([96, 96], &icon_rgba(96)), egui::TextureOptions::LINEAR)
 }
 
+/// One item from the single-instance listener: an accepted connection means "show the
+/// window". An accept error (e.g. out of file descriptors) is not a show request — a
+/// persistent error would otherwise busy-loop Show messages into the tray channel — so it
+/// just waits a moment and stays quiet.
+#[cfg(unix)]
+fn instance_poke(tx: &Sender<TrayMsg>, ctx: &workers::Context, conn: std::io::Result<std::os::unix::net::UnixStream>) {
+    match conn {
+        Ok(_) => {
+            let _ = tx.send(TrayMsg::Show);
+            ctx.request_repaint();
+        }
+        Err(_) => std::thread::sleep(Duration::from_millis(100)),
+    }
+}
+
 /// Lets one App outlive its window: Wayland can't hide a window, so closing to the tray destroys it.
 #[cfg(target_os = "linux")]
 struct Shell(std::rc::Rc<std::cell::RefCell<Option<App>>>);
@@ -742,7 +765,7 @@ impl eframe::App for App {
             }
         }
 
-        let st = self.st.lock().unwrap();
+        let st = lock_state(&self.st);
         if let Some(t) = &mut self.tray {
             t.refresh(&st);
         }
@@ -778,8 +801,9 @@ impl eframe::App for App {
             self.pick_lcd_image();
         }
         let ctx = ui.ctx().clone();
+        // lock through a clone: the guard must not borrow `self`, the panels below capture `&mut self`
         let st = self.st.clone();
-        let mut st = st.lock().unwrap();
+        let mut st = lock_state(&st);
         if st.settings.theme != self.theme {
             self.theme = st.settings.theme.clone();
             theme::apply(&ctx, &theme::by_name(&self.theme));
@@ -810,19 +834,31 @@ impl eframe::App for App {
         toasts(&ctx, &p, &mut st);
 
         // Saved after the State lock is released: the durable save waits on the disk.
-        let pending = (st.settings != self.saved).then(|| st.settings.clone());
         drop(st);
-        if let Some(settings) = pending {
-            if settings.save() {
-                self.saved = settings;
-                self.save_failed = false;
-            } else if !std::mem::replace(&mut self.save_failed, true) {
-                // first failure only: plain one-time notice, no spam while the disk stays broken;
-                // saved stays behind so the retry happens once the disk works again
-                let mut st = self.st.lock().unwrap();
-                set_toast(&mut st, "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?", true);
-            }
-        }
+        save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &|s| s.save());
+    }
+}
+
+/// Persist settings when they drifted from the last saved copy. The workers change settings
+/// (a finished LCD upload stores lcd_image/lcd_angle, a refused headset command reverts
+/// sidetone/idle) and only a UI frame saves them — while the window sits in the tray no frame
+/// runs, so the tray loop calls this too and Quit does a final save before exiting.
+/// `save` does the write (`Settings::save` in the app, a temp path in tests) and says whether
+/// it reached the disk.
+fn save_settings_if_changed(st: &Shared, saved: &mut Settings, save_failed: &mut bool, save: &dyn Fn(&Settings) -> bool) {
+    let pending = {
+        let s = lock_state(st);
+        (s.settings != *saved).then(|| s.settings.clone())
+    };
+    let Some(settings) = pending else { return };
+    // saved after releasing the State lock: the durable save waits on the disk
+    if save(&settings) {
+        *saved = settings;
+        *save_failed = false;
+    } else if !std::mem::replace(save_failed, true) {
+        // first failure only: plain one-time notice, no spam while the disk stays broken;
+        // saved stays behind so the retry happens once the disk works again
+        set_toast(&mut lock_state(st), "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?", true);
     }
 }
 
@@ -1049,7 +1085,7 @@ impl App {
         // `self.pick` is consumed on the next frame, after that frame's `uploading` gate was
         // read, so re-check under the lock and keep the request until the picker is ready:
         // no second upload while one is pending, and no dialog while the cooler is gone
-        let mut st = self.st.lock().unwrap();
+        let mut st = lock_state(&self.st);
         if !picker_ready(&st) {
             drop(st);
             self.pick = true;
@@ -1063,7 +1099,7 @@ impl App {
             .pick_file();
         // the dialog blocked rendering: restart an error toast's timer so a failed upload
         // (set before or during the dialog) cannot expire unseen, on cancel or select
-        let mut st = self.st.lock().unwrap();
+        let mut st = lock_state(&self.st);
         keep_error_toast(&mut st);
         drop(st);
         let Some(path) = path else {
@@ -1073,7 +1109,7 @@ impl App {
         self.preview_base = None;
         self.preview = None;
         // the worker stores the image once the upload has succeeded
-        let mut st = self.st.lock().unwrap();
+        let mut st = lock_state(&self.st);
         match self.w.cooler.send(CoolerCmd::Show(path, st.settings.lcd_angle)) {
             Ok(()) => st.lcd_pending = true,
             Err(_) => {
@@ -1150,6 +1186,13 @@ fn wrap_angle(a: f32) -> f32 {
     }
     let wrapped = (a + 180.0).rem_euclid(360.0) - 180.0;
     if wrapped == -180.0 && a > 0.0 { 180.0 } else { wrapped }
+}
+
+/// Percent for a mic slider label. u64 math: amixer's `Limits:` line can hold any u32, and
+/// `v * 100` overflows u32 for a huge max (a panic in a debug build — while the UI holds the
+/// State lock); the value sent to amixer is `v` itself, so only the label was at risk.
+fn percent(v: u32, max: u32) -> u32 {
+    u32::try_from(u64::from(v) * 100 / u64::from(max.max(1))).unwrap_or(u32::MAX)
 }
 
 /// Width of the battery bar. A level over 100 (some headsets report one) must
@@ -1504,7 +1547,7 @@ impl App {
             card(ui, p, "Input gain", |ui| {
                 ui.label(RichText::new("How loud you are to others.").color(p.sub));
                 let max = g.max;
-                if let Some(v) = live_slider(ui, "gain", g.value, 0..=max, move |v| format!("{}%", v * 100 / max.max(1))) {
+                if let Some(v) = live_slider(ui, "gain", g.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
                     // the worker moves the slider once amixer has taken the value
                     send("Mic", "capture", v.to_string());
                 }
@@ -1514,7 +1557,7 @@ impl App {
             card(ui, p, "Monitoring", |ui| {
                 ui.label(RichText::new("Hear yourself through the headphone jack on the mic.").color(p.sub));
                 let max = l.max;
-                if let Some(v) = live_slider(ui, "monitor", l.value, 0..=max, move |v| format!("{}%", v * 100 / max.max(1))) {
+                if let Some(v) = live_slider(ui, "monitor", l.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
                     // the worker moves the slider once amixer has taken the value
                     send("Mic", "playback", v.to_string());
                 }
@@ -1523,7 +1566,7 @@ impl App {
         if let Some(l) = &mut m.speaker {
             card(ui, p, "Headphone jack volume", |ui| {
                 let max = l.max;
-                if let Some(v) = live_slider(ui, "speaker", l.value, 0..=max, move |v| format!("{}%", v * 100 / max.max(1))) {
+                if let Some(v) = live_slider(ui, "speaker", l.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
                     // the worker moves the slider once amixer has taken the value
                     send("Speaker", "playback", v.to_string());
                 }
@@ -1818,6 +1861,20 @@ mod tests {
     }
 
     #[test]
+    fn an_accept_error_does_not_become_a_show_message() {
+        use super::*;
+        let (tx, rx) = channel();
+        let ctx = workers::Context::default();
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        // a second launch connected: show the window
+        instance_poke(&tx, &ctx, Ok(a));
+        assert!(matches!(rx.try_recv(), Ok(TrayMsg::Show)));
+        // a persistent accept error (e.g. EMFILE): no Show, so no tray-channel flood
+        instance_poke(&tx, &ctx, Err(std::io::Error::other("too many open files")));
+        assert!(rx.try_recv().is_err(), "an accept error must not become a Show message");
+    }
+
+    #[test]
     fn a_pending_upload_keeps_the_lcd_queue_locked() {
         let cooler = || super::Dev::Ok(super::workers::Cooler { name: "Kraken", brightness: 100 });
         // an upload in flight blocks the picker even with the cooler connected
@@ -1864,6 +1921,67 @@ mod tests {
         // readable lifetime ahead of it
         let shown_fresh = super::workers::Toast { text: "upload failed".into(), error: true, at: std::time::Instant::now(), shown: true };
         assert!(!super::toast_expired(&shown_fresh, false));
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    #[test]
+    fn settings_changes_are_saved_when_no_frame_runs_and_failure_is_reported_once() {
+        // the tray loop / the Quit path: settings the workers changed (what lcd_done and
+        // angle_done do after a finished LCD upload) must reach the disk even though no UI
+        // frame runs, or quitting from the tray loses them
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-savechg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let mut saved = Settings::default();
+        let mut save_failed = false;
+        let write = |s: &Settings| std::fs::write(&p, serde_json::to_string_pretty(s).unwrap()).is_ok();
+        // no drift: the save closure is not called at all — an unchanged instance must not
+        // write on quit either, since a second instance (no guaranteed exclusive access)
+        // may have saved newer settings meanwhile
+        let calls = std::cell::Cell::new(0);
+        save_settings_if_changed(&st, &mut saved, &mut save_failed, &|s| {
+            calls.set(calls.get() + 1);
+            write(s)
+        });
+        assert_eq!(calls.get(), 0);
+        // the cooler worker stored a finished upload
+        lock_state(&st).settings.lcd_angle = 90.0;
+        save_settings_if_changed(&st, &mut saved, &mut save_failed, &|s| {
+            calls.set(calls.get() + 1);
+            write(s)
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(saved.lcd_angle, 90.0, "the saved copy moves with the disk write");
+        let on_disk: Settings = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(on_disk.lcd_angle, 90.0);
+        // a failed save: reported once (toast + flag), and the last good copy stays behind
+        let failing = |_s: &Settings| false;
+        lock_state(&st).settings.lcd_angle = 180.0;
+        save_settings_if_changed(&st, &mut saved, &mut save_failed, &failing);
+        assert!(save_failed);
+        let guard = lock_state(&st);
+        let t = guard.toast.as_ref().unwrap();
+        assert!(t.error && t.text.contains("couldn't be saved"), "{}", t.text);
+        let at = t.at;
+        drop(guard);
+        save_settings_if_changed(&st, &mut saved, &mut save_failed, &failing);
+        let guard = lock_state(&st);
+        assert_eq!(guard.toast.as_ref().unwrap().at, at, "only the first failure raises the notice");
+        drop(guard);
+        assert_eq!(saved.lcd_angle, 90.0, "a failed save leaves the last good copy for the retry");
+        // recovers: the save works again and the flag clears
+        save_settings_if_changed(&st, &mut saved, &mut save_failed, &|s| {
+            calls.set(calls.get() + 1);
+            write(s)
+        });
+        assert!(!save_failed);
+        assert_eq!(saved.lcd_angle, 180.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1966,6 +2084,19 @@ mod status_tests {
         // a level over 100 used to paint past the track
         assert_eq!(battery_fill_width(200.0, 150), 200.0);
         assert_eq!(battery_fill_width(200.0, 255), 200.0);
+    }
+
+    #[test]
+    fn mic_percent_labels_survive_a_huge_alsa_max() {
+        assert_eq!(percent(50, 100), 50);
+        assert_eq!(percent(0, 100), 0);
+        assert_eq!(percent(7, 0), 700); // no max: the value is its own max, as in parse_amixer
+        // a Limits line with max near u32::MAX: v * 100 would overflow u32 (panic in a
+        // debug build, while the UI holds the State lock)
+        assert_eq!(percent(u32::MAX, u32::MAX), 100);
+        // 429_496_730 * 100 = 42_949_673_000 > u32::MAX: the old `v * 100` overflowed here
+        assert_eq!(percent(429_496_730, u32::MAX), 10);
+        assert_eq!(percent(u32::MAX, 1), u32::MAX);
     }
 
     #[test]
@@ -2227,6 +2358,17 @@ mod prop_tests {
         fn battery_fill_never_leaves_the_track(track in 0.0f32..1e6, level in any::<u8>()) {
             let w = battery_fill_width(track, level);
             prop_assert!((0.0..=track).contains(&w), "track {} level {} -> {}", track, level, w);
+        }
+
+        #[test]
+        fn percent_never_panics_and_stays_within_100_when_the_value_fits(
+            v in any::<u32>(),
+            max in any::<u32>(),
+        ) {
+            let p = percent(v, max);
+            if max > 0 && v <= max {
+                prop_assert!(p <= 100, "v={v} max={max} -> {p}");
+            }
         }
 
         #[test]

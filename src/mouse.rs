@@ -1,7 +1,7 @@
 //! Gaming mouse: profiles, DPI stages and buttons via ratbagd (libratbag's
 //! D-Bus daemon), plus live DPI-stage tracking for Logitech HID++ mice.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use hidapi::{HidApi, HidDevice};
 use std::time::{Duration, Instant};
 use zbus::{OwnedObjectPath, OwnedVariant as OwnedValue, Variant as Value};
@@ -331,9 +331,7 @@ impl HidppDpi {
     }
 
     fn request(&self, feature: u8, func: u8, params: &[u8]) -> Result<[u8; 20]> {
-        let mut msg = [0u8; 7];
-        msg[..4].copy_from_slice(&[0x10, 0xFF, feature, (func << 4) | SWID]);
-        msg[4..4 + params.len()].copy_from_slice(params);
+        let msg = request_msg(feature, func, params)?;
         self.dev.write(&msg)?;
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut buf = [0u8; 20];
@@ -360,6 +358,17 @@ impl HidppDpi {
         let r = self.request(self.feature, 0x04, &[])?;
         Ok(u16::from_be_bytes([r[4], r[5]]))
     }
+}
+
+/// The 7-byte short HID++ report for a request: [0x10, 0xFF, feature, func|swid, params…].
+/// A short report holds at most 3 parameter bytes; anything longer is an error here instead
+/// of a panic on the slice copy (a future request with 4+ parameters).
+fn request_msg(feature: u8, func: u8, params: &[u8]) -> Result<[u8; 7]> {
+    ensure!(params.len() <= 3, "HID++ short report holds at most 3 parameter bytes, got {}", params.len());
+    let mut msg = [0u8; 7];
+    msg[..4].copy_from_slice(&[0x10, 0xFF, feature, (func << 4) | SWID]);
+    msg[4..4 + params.len()].copy_from_slice(params);
+    Ok(msg)
 }
 
 /// Is report `r` the answer to our request on `feature`? None: someone else's report, keep reading.
@@ -437,6 +446,17 @@ mod tests {
         assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xB1, 0x02, 0], 0x0E), None);
         // a 5-byte HID++ 1.0 reply (short report) still matches on feature + swid
         assert_eq!(reply(&[0x10, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), Some(Ok(())));
+    }
+
+    #[test]
+    fn hidpp_request_messages_fit_the_short_report() {
+        // 0-3 parameter bytes: [0x10, 0xFF, feature, func|swid, params…]
+        assert_eq!(request_msg(0x00, 0x00, &[0x81, 0x00]).unwrap(), [0x10, 0xFF, 0x00, 0x0A, 0x81, 0x00, 0x00]);
+        assert_eq!(request_msg(0x0E, 0x0B, &[]).unwrap()[..5], [0x10, 0xFF, 0x0E, 0xBA, 0x00]);
+        assert_eq!(&request_msg(0x0E, 0x01, &[1, 2, 3]).unwrap()[..], &[0x10, 0xFF, 0x0E, 0x1A, 1, 2, 3][..]);
+        // 4+ parameter bytes don't fit a 7-byte short report: an error, not a slice panic
+        let e = request_msg(0x0E, 0x02, &[1, 2, 3, 4]).unwrap_err();
+        assert!(format!("{e:#}").contains("at most 3"), "{e:#}");
     }
 
     #[test]
@@ -576,6 +596,22 @@ mod prop_tests {
         #[test]
         fn reply_never_panics_on_any_report_bytes(r in proptest::collection::vec(any::<u8>(), 0..40), feature in any::<u8>()) {
             let _ = reply(&r, feature);
+        }
+
+        #[test]
+        fn request_msg_never_panics_on_any_params(
+            params in proptest::collection::vec(any::<u8>(), 0..20),
+            feature in any::<u8>(),
+            func in any::<u8>(),
+        ) {
+            match request_msg(feature, func, &params) {
+                Ok(m) => {
+                    prop_assert!(params.len() <= 3, "a long report must not be built from a short one");
+                    prop_assert_eq!(&m[..4], &[0x10, 0xFF, feature, (func << 4) | SWID][..]);
+                    prop_assert_eq!(&m[4..4 + params.len()], &params[..]);
+                }
+                Err(_) => prop_assert!(params.len() > 3, "only an over-long parameter list is refused"),
+            }
         }
 
         #[test]
