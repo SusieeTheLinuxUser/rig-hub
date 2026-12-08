@@ -549,7 +549,8 @@ impl App {
         setup_fonts(ctx);
         let settings = Settings::load();
         theme::apply(ctx, &theme::by_name(&settings.theme));
-        let st = Arc::new(Mutex::new(State { settings: settings.clone(), ..Default::default() }));
+        // State::new seeds the confirmed headset values from Settings once, at startup
+        let st = Arc::new(Mutex::new(State::new(settings.clone())));
         let repaint = workers::Context::default();
         repaint.set(ctx);
         let w = workers::spawn(st.clone(), repaint.clone());

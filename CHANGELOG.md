@@ -30,7 +30,10 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
   headset confirmed, but only while it is still the newest slider edit for that setting
   (each save carries a per-field sequence number), so a queued value that repeats an older
   one can't revert a newer edit. The reconnect re-send uses the confirmed values, not a
-  still-pending edit — the queued command for that edit re-sends it itself. Migration note: settings files written by
+  still-pending edit — the queued command for that edit re-sends it itself — and the
+  confirmed values are kept in app state seeded once at startup, so a crashed-and-restarted
+  headset worker keeps them instead of mistaking a pending edit for a confirmed one.
+  Migration note: settings files written by
   0.1.0-alpha.6 always contain plain `sidetone`/`idle_minutes` values (its defaults 0 and
   10 min included, saved whenever anything changed), and those load as "set" — so after
   upgrading, the app re-sends 0 / 10 min at startup and on every detected reconnect (the

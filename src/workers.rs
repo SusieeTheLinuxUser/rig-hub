@@ -267,6 +267,12 @@ pub struct State {
     /// while it is still the newest edit for that field (not merely when the value repeats)
     pub sidetone_seq: u64,
     pub idle_seq: u64,
+    /// the last value the headset confirmed per field, seeded from Settings once at startup
+    /// (State::new) and then owned by the headset worker, which updates them on every accepted
+    /// write. Kept in State rather than a worker local so a crashed-and-restarted worker keeps
+    /// them: Settings may hold a still-pending edit that the headset never confirmed.
+    pub conf_sidetone: Option<u32>,
+    pub conf_idle: Option<u32>,
     /// everything else with a battery, from UPower
     pub batteries: Vec<audio::PowerDevice>,
     pub mic: Dev<Mic>,
@@ -285,6 +291,18 @@ pub struct State {
 }
 
 pub type Shared = Arc<Mutex<State>>;
+
+impl State {
+    /// The initial State: the confirmed headset values are seeded from the loaded Settings
+    /// exactly once, here at startup. From then on the headset worker owns them (it updates
+    /// them on every accepted write), so a worker restart re-reads the confirmed values —
+    /// never the current Settings, which may hold a still-pending edit from before a crash.
+    pub fn new(settings: Settings) -> Self {
+        let conf_sidetone = settings.sidetone;
+        let conf_idle = settings.idle_minutes;
+        Self { settings, conf_sidetone, conf_idle, ..Default::default() }
+    }
+}
 
 /// Repaints whichever window is open; on Linux closing to the tray destroys the window and reopening makes a new one.
 #[derive(Clone, Default)]
@@ -880,15 +898,10 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
     let mut was_ok = false;
     let mut was_off = false;
-    // the last value the headset confirmed per field (starts at the loaded setting, the
-    // value we believe it has). A rejected command reverts to this, not to the value the UI
-    // passed along, so two quick failed changes can't leave a value the headset never got,
-    // and reapply pushes this on a reconnect — never a still-pending edit, whose own queued
-    // command re-sends (and confirms or reverts) it when it runs.
-    let (mut conf_sidetone, mut conf_idle) = {
-        let s = lock_state(&st);
-        (s.settings.sidetone, s.settings.idle_minutes)
-    };
+    // the confirmed values live in State (conf_sidetone/conf_idle), seeded from Settings at
+    // startup, so a crashed-and-restarted worker (go) keeps them: a rejected command reverts
+    // to them, and reapply re-sends them on a reconnect — never a still-pending edit in
+    // Settings, whose own queued command re-sends (and confirms or reverts) it when it runs.
     // fixed poll cadence: the receive timeout is only the remaining slice of HEADSET_POLL,
     // so the device I/O above (headsetcontrol, upower) doesn't stretch the gap between
     // polls and with it the blind window for a between-polls power cycle
@@ -906,7 +919,7 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
         // firmware default on power-cycle, so when the headset (re)appears, re-send the values
         // it last confirmed (None = never confirmed, push nothing)
         if came_back(was_ok, was_off, &dev) {
-            reapply(&st, &ctx, conf_sidetone, conf_idle);
+            reapply(&st, &ctx);
         }
         was_ok = matches!(&dev, Dev::Ok(_));
         was_off = matches!(&dev, Dev::Ok(h) if h.battery == audio::Battery::Off);
@@ -928,10 +941,10 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
 
         match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
             Ok(HeadsetCmd::Sidetone(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Sidetone, seq, v, &mut conf_sidetone)
+                set_or_revert(&st, &ctx, HField::Sidetone, seq, v)
             }
             Ok(HeadsetCmd::Idle(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Idle, seq, v, &mut conf_idle)
+                set_or_revert(&st, &ctx, HField::Idle, seq, v)
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -955,29 +968,31 @@ fn came_back(was_ok: bool, was_off: bool, dev: &Dev<audio::Headset>) -> bool {
 }
 
 /// The (flag, value, name) commands to re-send to a headset that just came back: only values
-/// the headset last confirmed (Some), so a fresh install pushes nothing onto the headset,
-/// and a still-pending edit is not pushed here — its own queued command re-sends it.
-fn reapply_list(conf_sidetone: Option<u32>, conf_idle: Option<u32>) -> Vec<(&'static str, u32, &'static str)> {
+/// the headset last confirmed (State.conf_*, Some), so a fresh install pushes nothing onto
+/// the headset, and a still-pending edit in Settings is not pushed here — its own queued
+/// command re-sends it.
+fn reapply_list(s: &State) -> Vec<(&'static str, u32, &'static str)> {
     let mut v = Vec::new();
-    if let Some(x) = conf_sidetone {
+    if let Some(x) = s.conf_sidetone {
         v.push(("-s", x, "sidetone"));
     }
-    if let Some(x) = conf_idle {
+    if let Some(x) = s.conf_idle {
         v.push(("-i", x, "auto-off"));
     }
     v
 }
 
 /// Re-send the last confirmed sidetone/auto-off to a headset that just (re)appeared.
-fn reapply(st: &Shared, ctx: &Context, conf_sidetone: Option<u32>, conf_idle: Option<u32>) {
-    for (flag, value, name) in reapply_list(conf_sidetone, conf_idle) {
+fn reapply(st: &Shared, ctx: &Context) {
+    for (flag, value, name) in reapply_list(&lock_state(st)) {
         if let Err(e) = audio::headset_set(flag, value) {
             toast(st, ctx, format!("Headset: couldn't re-apply {name}: {e:#}"), true);
         }
     }
 }
 
-/// One writable headset setting: how to reach its stored value and edit counter in State.
+/// One writable headset setting: how to reach its stored value, confirmed value and edit
+/// counter in State.
 #[derive(Clone, Copy)]
 enum HField {
     Sidetone,
@@ -1003,6 +1018,12 @@ impl HField {
             Self::Idle => &mut s.settings.idle_minutes,
         }
     }
+    fn conf(self, s: &mut State) -> &mut Option<u32> {
+        match self {
+            Self::Sidetone => &mut s.conf_sidetone,
+            Self::Idle => &mut s.conf_idle,
+        }
+    }
     fn seq(self, s: &mut State) -> &mut u64 {
         match self {
             Self::Sidetone => &mut s.sidetone_seq,
@@ -1011,18 +1032,20 @@ impl HField {
     }
 }
 
-/// The slider already saved `v` as edit `seq`; if the headset didn't take it, put the last
-/// confirmed value back — but only while this command is still the newest edit for the
-/// field, so an older failed command whose value merely repeats the newest one can't revert
-/// the stored value out from under the newer edit.
-fn set_or_revert(st: &Shared, ctx: &Context, f: HField, seq: u64, v: u32, confirmed: &mut Option<u32>) {
+/// The slider already saved `v` as edit `seq`; if the headset took it, remember it as the new
+/// confirmed value, otherwise put the last confirmed value back — but only while this
+/// command is still the newest edit for the field, so an older failed command whose value
+/// merely repeats the newest one can't revert the stored value out from under the newer edit.
+fn set_or_revert(st: &Shared, ctx: &Context, f: HField, seq: u64, v: u32) {
     let r = audio::headset_set(f.flag(), v);
-    if r.is_ok() {
-        *confirmed = Some(v);
-    } else {
-        let c = *confirmed;
-        update(st, ctx, |s| revert_if_latest(s, f, seq, v, c));
-    }
+    update(st, ctx, |s| {
+        if r.is_ok() {
+            *f.conf(s) = Some(v);
+        } else {
+            let c = *f.conf(s);
+            revert_if_latest(s, f, seq, v, c);
+        }
+    });
     report(st, ctx, r, f.ok());
 }
 
@@ -1212,11 +1235,13 @@ mod tests {
     #[test]
     fn a_headset_coming_back_reapplies_only_what_was_confirmed() {
         // fresh install (nothing ever confirmed): re-apply nothing
-        assert!(reapply_list(None, None).is_empty());
+        assert!(reapply_list(&State::default()).is_empty());
         // confirmed values are re-sent, in a stable order
-        assert_eq!(reapply_list(Some(64), Some(30)), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+        let s = State::new(Settings { sidetone: Some(64), idle_minutes: Some(30), ..Default::default() });
+        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
         // only one of them confirmed
-        assert_eq!(reapply_list(None, Some(0)), vec![("-i", 0, "auto-off")]);
+        let s = State::new(Settings { idle_minutes: Some(0), ..Default::default() });
+        assert_eq!(reapply_list(&s), vec![("-i", 0, "auto-off")]);
     }
 
     #[test]
@@ -1226,9 +1251,34 @@ mod tests {
         // command for 100 runs right after reapply and confirms (or reverts) it itself. (If
         // reapply pushed the pending 100 and that command then failed, the rollback would
         // leave the stored value different from what the headset actually has.)
-        assert_eq!(reapply_list(Some(64), None), vec![("-s", 64, "sidetone")]);
+        let mut s = State::new(Settings { sidetone: Some(64), ..Default::default() });
+        s.settings.sidetone = Some(100); // pending edit, not confirmed
+        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone")]);
         // never confirmed: push nothing even though a pending edit exists
-        assert!(reapply_list(None, None).is_empty());
+        let mut s = State::default();
+        s.settings.sidetone = Some(100);
+        assert!(reapply_list(&s).is_empty());
+    }
+
+    #[test]
+    fn a_restarted_headset_worker_keeps_confirmed_values_not_a_pending_edit() {
+        // startup seeds the confirmed values from Settings exactly once (State::new)
+        let mut s = State::new(Settings { sidetone: Some(64), idle_minutes: Some(30), ..Default::default() });
+        assert_eq!((s.conf_sidetone, s.conf_idle), (Some(64), Some(30)));
+        // the user queues a new sidetone edit, then the worker panics before running it;
+        // `go` restarts the worker with the queue intact — the restart must read the
+        // confirmed values from State, not the pending edit now sitting in Settings
+        s.settings.sidetone = Some(100);
+        s.sidetone_seq += 1;
+        // the startup reapply of the restarted worker sends the confirmed 64, not 100
+        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+        // the queued command for 100 then fails: it is the newest edit, so the stored value
+        // reverts to the confirmed 64 — not to itself, which would make every later
+        // reconnect retry a value the headset rejected
+        let (seq, c) = (s.sidetone_seq, s.conf_sidetone);
+        revert_if_latest(&mut s, HField::Sidetone, seq, 100, c);
+        assert_eq!(s.settings.sidetone, Some(64), "a rejected value must not survive as confirmed");
+        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
     }
 
     #[test]
