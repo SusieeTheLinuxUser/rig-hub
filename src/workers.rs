@@ -984,8 +984,16 @@ fn reapply_list(s: &State) -> Vec<(&'static str, u32, &'static str)> {
 
 /// Re-send the last confirmed sidetone/auto-off to a headset that just (re)appeared.
 fn reapply(st: &Shared, ctx: &Context) {
-    for (flag, value, name) in reapply_list(&lock_state(st)) {
-        if let Err(e) = audio::headset_set(flag, value) {
+    reapply_with(st, ctx, audio::headset_set);
+}
+
+/// The todo list is computed under the lock and the lock released before any device I/O:
+/// holding it across the loop would stall the UI during each write and deadlock the worker
+/// on the first failed re-send, when `toast` locks the same mutex.
+fn reapply_with(st: &Shared, ctx: &Context, set: impl Fn(&str, u32) -> anyhow::Result<()>) {
+    let todo = reapply_list(&lock_state(st));
+    for (flag, value, name) in todo {
+        if let Err(e) = set(flag, value) {
             toast(st, ctx, format!("Headset: couldn't re-apply {name}: {e:#}"), true);
         }
     }
@@ -1258,6 +1266,32 @@ mod tests {
         let mut s = State::default();
         s.settings.sidetone = Some(100);
         assert!(reapply_list(&s).is_empty());
+    }
+
+    #[test]
+    fn a_failed_reapply_toasts_and_never_holds_the_lock_across_device_io() {
+        let st: Shared = Arc::new(Mutex::new(State::new(Settings {
+            sidetone: Some(64),
+            idle_minutes: Some(30),
+            ..Default::default()
+        })));
+        let ctx = Context::default();
+        // run reapply on a thread with a timeout: if the todo list were computed in the for
+        // head, the guard would live across the loop and the first failed re-send would
+        // deadlock in toast's lock on the same mutex — this would time out instead
+        let (done_tx, done_rx) = channel();
+        let (st2, ctx2) = (st.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            reapply_with(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")));
+            let _ = done_tx.send(());
+        });
+        assert!(done_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "reapply deadlocked on the state lock");
+        let s = lock_state(&st);
+        let t = s.toast.as_ref().expect("a failed re-send must raise an error toast");
+        assert!(t.error);
+        assert!(t.text.contains("couldn't re-apply"), "{}", t.text);
+        // both confirmed values were attempted; the folded toast names both
+        assert!(t.text.contains("sidetone") && t.text.contains("auto-off"), "{}", t.text);
     }
 
     #[test]
