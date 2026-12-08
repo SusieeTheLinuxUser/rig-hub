@@ -835,6 +835,12 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
 
 // ---------------------------------------------------------------- headset
 
+/// How often the headset worker re-polls headsetcontrol while idle. Short on purpose: a
+/// power cycle that starts and ends between two polls leaves no trace in the snapshots
+/// (`came_back` can only see a poll that catches the headset Missing or Off), so the blind
+/// window is one poll gap. 5 s here is the same order as the mic worker's 3 s amixer poll.
+const HEADSET_POLL: Duration = Duration::from_secs(5);
+
 /// The low-battery warning decision: (notify now, new warned flag). Warn once at 15% or
 /// below, re-arm above 20% or while charging, leave everything else unchanged.
 fn battery_warn(b: &audio::Battery, warned: bool) -> (bool, bool) {
@@ -883,7 +889,7 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
             s.batteries = batteries;
         });
 
-        match rx.recv_timeout(Duration::from_secs(30)) {
+        match rx.recv_timeout(HEADSET_POLL) {
             Ok(HeadsetCmd::Sidetone(v, prev)) => set_or_revert(&st, &ctx, "-s", v, prev, |s| &mut s.sidetone, "Sidetone set"),
             Ok(HeadsetCmd::Idle(v, prev)) => set_or_revert(&st, &ctx, "-i", v, prev, |s| &mut s.idle_minutes, "Auto-off set"),
             Err(RecvTimeoutError::Timeout) => {}
@@ -896,8 +902,9 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
 /// headset that answers but reports its battery "off" counts as absent, so a power cycle
 /// that any poll catches — empty device list (Missing) or listed-but-off — is detected even
 /// when the polls before and after both saw an Ok headset. (A cycle that starts and ends
-/// entirely inside one poll gap, with a live battery reading at both samples, leaves no
-/// trace in headsetcontrol's output.) Startup with a headset counts: was_ok starts false.
+/// entirely inside one HEADSET_POLL gap, with a live battery reading at both samples,
+/// still leaves no trace in headsetcontrol's output; the 5 s poll keeps that window small.)
+/// Startup with a headset counts: was_ok starts false.
 fn came_back(was_ok: bool, was_off: bool, dev: &Dev<audio::Headset>) -> bool {
     match dev {
         Dev::Ok(h) => !was_ok || (was_off && h.battery != audio::Battery::Off),
