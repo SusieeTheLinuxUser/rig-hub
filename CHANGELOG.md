@@ -29,5 +29,5 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
   pushing default values onto the headset. Migration note: settings files written by
   0.1.0-alpha.6 always contain plain `sidetone`/`idle_minutes` values (its defaults 0 and
   10 min included, saved whenever anything changed), and those load as "set" — so after
-  upgrading, the app re-sends 0 / 10 min once on startup or reconnect even if you never
-  touched those sliders.
+  upgrading, the app re-sends 0 / 10 min at startup and on every detected reconnect (the
+  values stay "set"), even if you never touched those sliders.

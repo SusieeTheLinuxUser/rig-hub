@@ -370,10 +370,11 @@ pub enum MouseCmd {
     Activate(zbus::OwnedObjectPath, &'static str),
 }
 
-/// (new, previous): the previous value goes back into settings if the headset rejects the new one.
+/// The new value. If the headset rejects it, the worker puts the last value the headset
+/// confirmed back into settings.
 pub enum HeadsetCmd {
-    Sidetone(u32, Option<u32>),
-    Idle(u32, Option<u32>),
+    Sidetone(u32),
+    Idle(u32),
 }
 
 pub struct MicCmd {
@@ -702,6 +703,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     MouseCmd::Activate(path, iface) => rb.set_active(path, iface),
                     };
                 let r = r.and_then(|()| rb.commit(&device));
+                let ok = r.is_ok();
                 update(&st, &ctx, |s| {
                     // only our own marker: an LCD upload may have set it meanwhile
                     if s.busy == Some(MOUSE_BUSY) {
@@ -711,7 +713,9 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 });
                 report(&st, &ctx, r, "Saved to the mouse");
                 reload = true;
-                last = None;
+                if rebaseline_after_command(&cmd, ok) {
+                    last = None;
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -796,6 +800,17 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
     }
 }
 
+/// After a device command, should the next HID++ reading become the new baseline (`last =
+/// None`)? Only a successful UI profile activation: ratbagd's IsActive is the truth then
+/// and mouse_done cleared `hid_profile`, so re-baseline. Every other command — including
+/// failed ones — keeps the previous HID++ sample paired with the resolved profile, so a
+/// hardware profile switch that happened during the command is still detected and the next
+/// delta anchors at the still-correct `hid_profile` instead of skipping the change.
+#[cfg(target_os = "linux")]
+fn rebaseline_after_command(cmd: &MouseCmd, ok: bool) -> bool {
+    ok && matches!(cmd, MouseCmd::Activate(_, "Profile"))
+}
+
 /// The mouse keeps a change only when ratbagd took it; the UI reads `State`, so it never
 /// shows a button or DPI the mouse refused.
 #[cfg(target_os = "linux")]
@@ -858,6 +873,14 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
     let mut was_ok = false;
     let mut was_off = false;
+    // the last value the headset confirmed per field (starts at the loaded setting, the
+    // value we believe it has). A rejected command reverts to this, not to the value the UI
+    // passed along, so two quick failed changes can't leave a value the headset never got
+    // (which reapply would then push on the next reconnect).
+    let (mut conf_sidetone, mut conf_idle) = {
+        let s = lock_state(&st);
+        (s.settings.sidetone, s.settings.idle_minutes)
+    };
     // fixed poll cadence: the receive timeout is only the remaining slice of HEADSET_POLL,
     // so the device I/O above (headsetcontrol, upower) doesn't stretch the gap between
     // polls and with it the blind window for a between-polls power cycle
@@ -896,8 +919,12 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
         });
 
         match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
-            Ok(HeadsetCmd::Sidetone(v, prev)) => set_or_revert(&st, &ctx, "-s", v, prev, |s| &mut s.sidetone, "Sidetone set"),
-            Ok(HeadsetCmd::Idle(v, prev)) => set_or_revert(&st, &ctx, "-i", v, prev, |s| &mut s.idle_minutes, "Auto-off set"),
+            Ok(HeadsetCmd::Sidetone(v)) => {
+                set_or_revert(&st, &ctx, "-s", v, |s| &mut s.sidetone, "Sidetone set", &mut conf_sidetone)
+            }
+            Ok(HeadsetCmd::Idle(v)) => {
+                set_or_revert(&st, &ctx, "-i", v, |s| &mut s.idle_minutes, "Auto-off set", &mut conf_idle)
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -942,27 +969,31 @@ fn reapply(st: &Shared, ctx: &Context) {
     }
 }
 
-/// The slider already saved `v`; put `prev` back if the headset didn't take it (unless it moved on since).
+/// The slider already saved `v`; if the headset didn't take it, put the last confirmed
+/// value back (unless the slider moved on since).
 fn set_or_revert(
     st: &Shared,
     ctx: &Context,
     flag: &str,
     v: u32,
-    prev: Option<u32>,
     field: fn(&mut Settings) -> &mut Option<u32>,
     ok: &str,
+    confirmed: &mut Option<u32>,
 ) {
     let r = audio::headset_set(flag, v);
-    if r.is_err() {
-        update(st, ctx, |s| revert_field(field(&mut s.settings), v, prev));
+    if r.is_ok() {
+        *confirmed = Some(v);
+    } else {
+        let c = *confirmed;
+        update(st, ctx, |s| revert_to_confirmed(field(&mut s.settings), v, c));
     }
     report(st, ctx, r, ok);
 }
 
-/// Put `prev` back when the stored value is still the one that failed.
-fn revert_field(f: &mut Option<u32>, v: u32, prev: Option<u32>) {
+/// Put the last confirmed value back when the stored one is still the value that failed.
+fn revert_to_confirmed(f: &mut Option<u32>, v: u32, confirmed: Option<u32>) {
     if *f == Some(v) {
-        *f = prev;
+        *f = confirmed;
     }
 }
 
@@ -1173,19 +1204,24 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_headset_value_reverts_to_the_previous_stored_one() {
-        // the slider stored Some(64); the headset refused it: put the previous back
-        let mut f = Some(64);
-        revert_field(&mut f, 64, Some(0));
-        assert_eq!(f, Some(0));
-        // it moved on since (another change is stored): leave it alone
-        let mut f = Some(100);
-        revert_field(&mut f, 64, Some(0));
+    fn a_rejected_headset_value_reverts_to_the_last_confirmed_one() {
+        // two quick slider changes, both rejected by the headset: the stored value must go
+        // back to the last value the headset CONFIRMED, not to the UI's intermediate value
+        let mut f = Some(100); // the UI already stored the second change
+        let confirmed = Some(0); // what the headset actually has
+        revert_to_confirmed(&mut f, 64, confirmed); // cmd1 (64): the field moved on, no revert
         assert_eq!(f, Some(100));
-        // reverting to "never set" clears it again
+        revert_to_confirmed(&mut f, 100, confirmed); // cmd2 (100) failed: revert
+        assert_eq!(f, Some(0), "the headset never got 64 or 100, so neither may stay stored");
+        // starting from None (never set), two rejected writes must not leave a rejected value
+        let mut f = Some(100);
+        revert_to_confirmed(&mut f, 64, None);
+        revert_to_confirmed(&mut f, 100, None);
+        assert_eq!(f, None, "reapply must not push a value the headset rejected");
+        // a single rejected change reverts too
         let mut f = Some(64);
-        revert_field(&mut f, 64, None);
-        assert_eq!(f, None);
+        revert_to_confirmed(&mut f, 64, Some(0));
+        assert_eq!(f, Some(0));
     }
 
     #[test]
@@ -1310,6 +1346,32 @@ mod tests {
         // accepted rotation: now it moves
         angle_done(&mut st, &Ok(()), 90.0);
         assert!(st.settings.lcd_angle == 90.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_successful_profile_activation_rebaselines_the_hidpp_sample() {
+        use crate::mouse::{Action, Resolution};
+        let path: zbus::OwnedObjectPath = "/p0".try_into().unwrap();
+        let res = Resolution {
+            path: "/p0/r0".try_into().unwrap(),
+            index: 0,
+            dpi: 800,
+            pair: false,
+            allowed: vec![400, 800],
+            active: true,
+            default: false,
+        };
+        // successful UI profile activation: re-baseline (IsActive is the truth again)
+        assert!(rebaseline_after_command(&MouseCmd::Activate(path.clone(), "Profile"), true));
+        // failed activation: keep the sample and the hid_profile override
+        assert!(!rebaseline_after_command(&MouseCmd::Activate(path.clone(), "Profile"), false));
+        // a resolution activation doesn't change profiles: keep the sample
+        assert!(!rebaseline_after_command(&MouseCmd::Activate(path, "Resolution"), true));
+        // other commands keep the sample too, so a hardware switch during them is detected
+        assert!(!rebaseline_after_command(&MouseCmd::Dpi(res.clone(), 1600), true));
+        assert!(!rebaseline_after_command(&MouseCmd::Dpi(res, 1600), false));
+        assert!(!rebaseline_after_command(&MouseCmd::Action("/p0/b0".try_into().unwrap(), Action::Button(5)), true));
     }
 
     #[cfg(target_os = "linux")]
