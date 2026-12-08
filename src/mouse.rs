@@ -137,16 +137,19 @@ impl Mouse {
 /// hardware profile switch (its `IsActive` stays on the old profile), and HID++ may number
 /// profiles 0- or 1-based, so the raw number can't just be matched against `Profile::index`.
 /// The *difference* between two HID++ readings is the same in either numbering, though: when
-/// the profile changes from `old_hid` to `new_hid`, the new index is the current active index
-/// plus that delta, if a profile with the resulting index exists. With no previous reading to
-/// diff against, match the raw number (0-based HID++), then off-by-one (1-based), then active.
+/// the profile changes from `old_hid` to `new_hid`, the new index is `anchor` plus that delta,
+/// if a profile with the resulting index exists. `anchor` is the previously resolved index
+/// when there is one (ratbagd's active stays stale across hardware switches, so re-anchoring
+/// on it would apply every delta to the same old profile); only with no resolved anchor yet
+/// does it fall back to ratbagd's active index. With no delta possible, match the raw number
+/// (0-based HID++), then off-by-one (1-based), then the anchor.
 pub fn resolve_profile_change(
     profiles: &[Profile],
-    active_index: Option<u32>,
+    anchor: Option<u32>,
     old_hid: u16,
     new_hid: u16,
 ) -> Option<u32> {
-    if let Some(a) = active_index {
+    if let Some(a) = anchor {
         let cand = i64::from(a) + i64::from(new_hid) - i64::from(old_hid);
         if cand >= 0 && profiles.iter().any(|p| i64::from(p.index) == cand) {
             return Some(cand as u32);
@@ -161,7 +164,7 @@ pub fn resolve_profile_change(
                 .checked_sub(1)
                 .and_then(|h| profiles.iter().find(|p| p.index == u32::from(h)).map(|p| p.index))
         })
-        .or(active_index)
+        .or(anchor)
 }
 
 impl Profile {
@@ -504,19 +507,33 @@ mod tests {
     #[test]
     fn resolve_profile_change_is_independent_of_the_hidpp_numbering_base() {
         let profiles = vec![prof(0, true, &[]), prof(1, false, &[]), prof(2, false, &[])];
-        // 1-based HID++ (1..=3 over ratbag indexes 0..2): active 0, 1 -> 2 lands on index 1
+        // 1-based HID++ (1..=3 over ratbag indexes 0..2): anchor 0, 1 -> 2 lands on index 1
         assert_eq!(resolve_profile_change(&profiles, Some(0), 1, 2), Some(1));
-        // 0-based HID++ (0..=2): active 0, 0 -> 1 lands on index 1 too
+        // 0-based HID++ (0..=2): anchor 0, 0 -> 1 lands on index 1 too
         assert_eq!(resolve_profile_change(&profiles, Some(0), 0, 1), Some(1));
         // a jump of two profiles moves two indexes
         assert_eq!(resolve_profile_change(&profiles, Some(0), 1, 3), Some(2));
         // the delta landing on no profile (ratbagd skips disabled profiles, so indexes can
-        // have gaps): fall back to matching the raw number, then the active profile
+        // have gaps): fall back to matching the raw number, then the anchor
         let gaps = vec![prof(0, true, &[]), prof(2, false, &[])];
         assert_eq!(resolve_profile_change(&gaps, Some(0), 1, 2), Some(2), "raw number match");
         assert_eq!(resolve_profile_change(&gaps, Some(0), 0, 2), Some(2), "delta lands on index 2");
         // nothing to match at all: None, so the caller keeps the active profile
         assert_eq!(resolve_profile_change(&gaps, None, 5, 9), None);
+    }
+
+    #[test]
+    fn each_hid_delta_is_anchored_at_the_previously_resolved_profile() {
+        let profiles = vec![prof(0, true, &[]), prof(1, false, &[]), prof(2, false, &[]), prof(3, false, &[])];
+        // first hardware switch: no resolved anchor yet, ratbagd's active (0) is the anchor
+        let first = resolve_profile_change(&profiles, Some(0), 1, 2);
+        assert_eq!(first, Some(1));
+        // second switch: anchor at the FIRST switch's result, not at the stale active 0 —
+        // anchoring at 0 again would resolve 2 -> 3 back to 1
+        let second = resolve_profile_change(&profiles, first, 2, 3);
+        assert_eq!(second, Some(2), "each delta applies to the latest resolved profile");
+        // a backwards switch moves back down
+        assert_eq!(resolve_profile_change(&profiles, second, 3, 1), Some(0));
     }
 
     #[test]

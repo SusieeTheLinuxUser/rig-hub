@@ -743,15 +743,17 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
         if profile_changed {
             // ratbagd doesn't follow the mouse's profile button either: its IsActive stays
             // on the old profile, so resolve the HID++ reading to a profile index here and
-            // let the UI pick that profile for the DPI readouts
-            let resolved = lock_state(&st).mouse.ok().and_then(|m| {
-                crate::mouse::resolve_profile_change(
-                    &m.profiles,
-                    m.active().map(|p| p.index),
-                    old.unwrap().0,
-                    now.0,
-                )
-            });
+            // let the UI pick that profile for the DPI readouts. Each delta is anchored at
+            // the previously RESOLVED index (not ratbagd's stale active one), so a second
+            // hardware switch moves from the first switch's result, not from the same stale
+            // profile again.
+            let resolved = {
+                let s = lock_state(&st);
+                let anchor = s.hid_profile.or_else(|| s.mouse.ok().and_then(|m| m.active().map(|p| p.index)));
+                s.mouse.ok().and_then(|m| {
+                    crate::mouse::resolve_profile_change(&m.profiles, anchor, old.unwrap().0, now.0)
+                })
+            };
             update(&st, &ctx, |s| {
                 s.dpi_stage = Some(now.1);
                 s.hid_profile = resolved;
@@ -821,7 +823,13 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
                 }
             }
         }
-        MouseCmd::Activate(..) => {} // the next reload picks up the new active flags from ratbagd
+        MouseCmd::Activate(_, "Profile") => {
+            // ratbagd follows a UI activation, so its IsActive is the new profile now; drop
+            // the HID++ override until the next HID++ reading, because it still points at
+            // the profile we just left
+            st.hid_profile = None;
+        }
+        MouseCmd::Activate(..) => {} // a resolution activation doesn't change the profile
     }
 }
 
@@ -841,6 +849,7 @@ fn battery_warn(b: &audio::Battery, warned: bool) -> (bool, bool) {
 fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
     let mut was_ok = false;
+    let mut was_off = false;
     loop {
         let dev = match audio::headset() {
             Ok(Some(h)) => Dev::Ok(h),
@@ -853,10 +862,11 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
         // headsetcontrol can't read sidetone/auto-off back and many headsets go back to their
         // firmware default on power-cycle, so when the headset (re)appears, re-send the values
         // the user actually set (None = never set, push nothing)
-        if came_back(was_ok, &dev) {
+        if came_back(was_ok, was_off, &dev) {
             reapply(&st, &ctx);
         }
         was_ok = matches!(&dev, Dev::Ok(_));
+        was_off = matches!(&dev, Dev::Ok(h) if h.battery == audio::Battery::Off);
         if let Dev::Ok(h) = &dev {
             let (notify_low, new_warned) = battery_warn(&h.battery, warned);
             warned = new_warned;
@@ -882,9 +892,17 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     }
 }
 
-/// True on the not-Ok → Ok transition (startup with a headset counts: was_ok starts false).
-fn came_back(was_ok: bool, dev: &Dev<audio::Headset>) -> bool {
-    !was_ok && matches!(dev, Dev::Ok(_))
+/// True on a (re)connect: the previous poll saw no usable headset and this one does. A
+/// headset that answers but reports its battery "off" counts as absent, so a power cycle
+/// that any poll catches — empty device list (Missing) or listed-but-off — is detected even
+/// when the polls before and after both saw an Ok headset. (A cycle that starts and ends
+/// entirely inside one poll gap, with a live battery reading at both samples, leaves no
+/// trace in headsetcontrol's output.) Startup with a headset counts: was_ok starts false.
+fn came_back(was_ok: bool, was_off: bool, dev: &Dev<audio::Headset>) -> bool {
+    match dev {
+        Dev::Ok(h) => !was_ok || (was_off && h.battery != audio::Battery::Off),
+        _ => false,
+    }
 }
 
 /// The (flag, value, name) commands to re-send to a headset that just came back: only values
@@ -1115,19 +1133,29 @@ mod tests {
     }
 
     #[test]
-    fn came_back_fires_only_on_the_not_ok_to_ok_transition() {
-        let h = audio::Headset {
+    fn came_back_fires_on_a_reconnect_even_between_ok_polls() {
+        let on = audio::Headset {
             name: "HS80".into(),
-            battery: audio::Battery::Unknown,
+            battery: audio::Battery::Level(80),
             sidetone: true,
             inactive_time: true,
         };
-        assert!(came_back(false, &Dev::Ok(h.clone())), "startup with a headset counts as coming back");
-        assert!(!came_back(true, &Dev::Ok(h.clone())), "still connected: no re-apply");
-        assert!(!came_back(false, &Dev::Missing("off".into())), "still missing: nothing");
-        assert!(!came_back(true, &Dev::Missing("gone".into())));
-        // power-cycle: Missing → Ok fires again
-        assert!(came_back(false, &Dev::Ok(h)));
+        let off = audio::Headset { battery: audio::Battery::Off, ..on.clone() };
+        // startup with a headset counts as coming back
+        assert!(came_back(false, false, &Dev::Ok(on.clone())));
+        // still connected and on: no re-apply
+        assert!(!came_back(true, false, &Dev::Ok(on.clone())));
+        // still missing: nothing
+        assert!(!came_back(false, false, &Dev::Missing("off".into())));
+        assert!(!came_back(true, false, &Dev::Missing("gone".into())));
+        // Missing → Ok: a power cycle caught by a poll while off
+        assert!(came_back(false, false, &Dev::Ok(on.clone())));
+        // Ok but listed as off → Ok with a level: also a power cycle, seen between Ok samples
+        assert!(came_back(true, true, &Dev::Ok(on.clone())), "off-but-listed → on is a reconnect");
+        // off and still off: nothing
+        assert!(!came_back(true, true, &Dev::Ok(off.clone())));
+        // a battery-less (wired) headset that always reports Off still gets the startup re-apply
+        assert!(came_back(false, false, &Dev::Ok(off)));
     }
 
     #[test]
