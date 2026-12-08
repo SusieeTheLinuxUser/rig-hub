@@ -57,3 +57,27 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
   re-sends the saved values at startup and on every detected reconnect (the values stay
   "set"): 0 / 10 min when those were what alpha.6 saved, or your own values (e.g. sidetone
   64, auto-off 30 min) when you had set them, even if you never touched those sliders.
+- The cooler is detected as unplugged within ~2 s (USB bus check on the idle loop) instead
+  of staying "connected" until a command fails.
+- A failed LCD upload after the device's memory was wiped now clears the stored image and
+  says the LCD reset to the liquid temperature screen, instead of claiming the old image is
+  still showing.
+- Commands sent while a device is gone (cooler brightness/liquid, mouse, mic) now raise a
+  "not connected" toast instead of vanishing silently.
+- The image picker no longer stays armed when the cooler is gone: it drops the request with
+  a toast instead of opening the file dialog on its own much later.
+- GIF uploads cap the frame count (600) in addition to the size limit, so a long GIF fails
+  up front instead of keeping the cooler worker busy for minutes with no cancel.
+- Kraken 2023 / 2023 Elite (USB 0x300C / 0x300E) are now in the LCD model table (same
+  protocol as the 2024 models, per liquidctl's match table).
+- hwmon readings map pump/fan by their `fanN_label`, so the older nzxt-kraken2 driver
+  (hwmon `kraken2`, swapped labels, no pwm) reads correctly; unreadable or non-finite
+  readings show "–" instead of a fake 0.0 °C / 0 rpm / 0%.
+- The LCD preview image and the mouse artwork are decoded before the shared State lock is
+  taken, so a large image no longer blocks every device worker mid-frame.
+- The bug-report URL is built only when the button is clicked (it reads /proc and
+  URL-encodes a long body), the usage line names `--screenshot` and `--version`, the
+  single-instance guard uses an flock (exact even on a simultaneous double launch), the
+  status-file temp is created with O_EXCL semantics (a planted symlink is not followed),
+  `fc-match` is spawned with CREATE_NO_WINDOW on Windows, and the .desktop `Exec` line is
+  quoted so a `$HOME` with spaces works.

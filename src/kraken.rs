@@ -24,20 +24,40 @@ const MAX_READ_ATTEMPTS: usize = 12;
 /// generous for any real source image; bigger is only ever a crafted or corrupt header.
 const MAX_GIF_SIDE: u32 = 4096;
 
-/// (product id, name, lcd side in px, bulk chunk size)
+/// GIF frames we re-encode for the LCD. Each frame is resized, rotated and quantized, so a
+/// long screen-recording GIF would keep the cooler worker busy for minutes with no way to
+/// cancel; past this many frames the upload fails up front instead.
+const MAX_GIF_FRAMES: usize = 600;
+
+/// (product id, name, lcd side in px, bulk chunk size). The 2023 models are driven by the
+/// same protocol as the 2024 ones (liquidctl's KrakenZ3 match table lists them in the same
+/// class, 2 MiB bulk chunks); liquidctl marks the 2023 Elite "(broken)" in its description,
+/// so treat its LCD as untested on real hardware.
 const MODELS: &[(u16, &str, u32, usize)] = &[
     (0x3008, "NZXT Kraken Z", 320, 512),
+    (0x300C, "NZXT Kraken 2023 Elite", 640, 2 * 1024 * 1024),
+    (0x300E, "NZXT Kraken 2023", 240, 2 * 1024 * 1024),
     (0x3012, "NZXT Kraken Elite (2024)", 640, 2 * 1024 * 1024),
     (0x3014, "NZXT Kraken Plus (2024)", 240, 2 * 1024 * 1024),
 ];
 
 #[derive(Clone, Debug, Default)]
 pub struct Status {
-    pub liquid_c: f32,
-    pub pump_rpm: u32,
-    pub pump_pct: f32,
-    pub fan_rpm: u32,
-    pub fan_pct: f32,
+    /// None = the hwmon file was unreadable or held a non-finite value: unknown, not a
+    /// fake 0.0 °C / 0 rpm reading
+    pub liquid_c: Option<f32>,
+    pub pump_rpm: Option<u32>,
+    pub pump_pct: Option<f32>,
+    pub fan_rpm: Option<u32>,
+    pub fan_pct: Option<f32>,
+}
+
+/// An LCD upload outcome. `wiped` is set when the device's LCD memory was wiped (LCD
+/// switched to the liquid screen, every stored image deleted) and the upload then failed:
+/// the LCD no longer shows the old image, so the UI must forget it too.
+pub struct Upload {
+    pub r: Result<()>,
+    pub wiped: bool,
 }
 
 pub struct Kraken {
@@ -113,18 +133,31 @@ impl Kraken {
     }
 
     /// Show a still image, rotated clockwise by `angle` degrees.
-    pub fn show_image(&self, path: &Path, angle: f32) -> Result<()> {
-        let img = image::open(path).with_context(|| format!("open {}", path.display()))?;
-        let frame = self.prepare(img.to_rgba8(), angle);
-        // liquidctl's static format: R, G, B, 0 per pixel
-        let data: Vec<u8> = frame.pixels().flat_map(|p| [p[0], p[1], p[2], 0]).collect();
-        self.send(&data, 0x02)
+    pub fn show_image(&self, path: &Path, angle: f32) -> Upload {
+        match image::open(path).with_context(|| format!("open {}", path.display())) {
+            Ok(img) => {
+                let frame = self.prepare(img.to_rgba8(), angle);
+                // liquidctl's static format: R, G, B, 0 per pixel
+                let data: Vec<u8> = frame.pixels().flat_map(|p| [p[0], p[1], p[2], 0]).collect();
+                self.send(&data, 0x02)
+            }
+            Err(e) => Upload { r: Err(e), wiped: false },
+        }
     }
 
     /// Show an animated GIF, every frame rotated clockwise by `angle` degrees.
-    pub fn show_gif(&self, path: &Path, angle: f32) -> Result<()> {
-        let out = gif_for_lcd(path, self.side, angle)?;
-        self.send(&out, 0x01)
+    pub fn show_gif(&self, path: &Path, angle: f32) -> Upload {
+        match gif_for_lcd(path, self.side, angle) {
+            Ok(out) => self.send(&out, 0x01),
+            Err(e) => Upload { r: Err(e), wiped: false },
+        }
+    }
+
+    /// Is the device still on the USB bus? Cheap enough for the worker's idle loop; an
+    /// unplugged cooler must not stay "connected" until a command happens to fail.
+    pub fn present(&self, api: &mut HidApi) -> bool {
+        let _ = api.refresh_devices();
+        present_in(api.device_list().map(|d| (d.vendor_id(), d.product_id())), self.pid)
     }
 
     fn prepare(&self, img: RgbaImage, angle: f32) -> RgbaImage {
@@ -133,41 +166,46 @@ impl Kraken {
 
     // ---- bucket memory management (liquidctl `_send_data` and friends) ----
 
-    fn send(&self, data: &[u8], kind: u8) -> Result<()> {
-        let mut bulk = self.open_bulk()?;
-        self.transact(&[0x36, 0x03])?; // unknown, liquidctl sends it first
+    fn send(&self, data: &[u8], kind: u8) -> Upload {
+        let mut wiped = false;
+        let r = (|| {
+            let mut bulk = self.open_bulk()?;
+            self.transact(&[0x36, 0x03])?; // unknown, liquidctl sends it first
 
-        let buckets: Vec<[u8; REPORT]> = (0..16u8)
-            .map(|i| self.transact(&[0x30, 0x04, i]))
-            .collect::<Result<_>>()?;
-        let free = buckets.iter().position(|b| b[15..].iter().all(|&x| x == 0));
-        let mut index = self.prepare_bucket(free.unwrap_or(0) as u8, free.is_none())?;
+            let buckets: Vec<[u8; REPORT]> = (0..16u8)
+                .map(|i| self.transact(&[0x30, 0x04, i]))
+                .collect::<Result<_>>()?;
+            let free = buckets.iter().position(|b| b[15..].iter().all(|&x| x == 0));
+            let mut index = self.prepare_bucket(free.unwrap_or(0) as u8, free.is_none())?;
 
-        let mut header = vec![0x12, 0xFA, 0x01, 0xE8, 0xAB, 0xCD, 0xEF, 0x98, 0x76, 0x54, 0x32, 0x10];
-        header.extend([kind, 0, 0, 0]);
-        header.extend((data.len() as u32).to_le_bytes());
+            let mut header = vec![0x12, 0xFA, 0x01, 0xE8, 0xAB, 0xCD, 0xEF, 0x98, 0x76, 0x54, 0x32, 0x10];
+            header.extend([kind, 0, 0, 0]);
+            header.extend((data.len() as u32).to_le_bytes());
 
-        let pages = (header.len() + data.len()).div_ceil(1024);
-        let start = match memory_offset(&buckets, index as usize, pages) {
-            Some(start) => start,
-            None => {
-                self.delete_all_buckets()?;
-                index = 0;
-                [0, 0]
+            let pages = (header.len() + data.len()).div_ceil(1024);
+            let start = match memory_offset(&buckets, index as usize, pages) {
+                Some(start) => start,
+                None => {
+                    self.delete_all_buckets()?;
+                    wiped = true; // the LCD now shows liquid and every stored image is gone
+                    index = 0;
+                    [0, 0]
+                }
+            };
+            let size = (pages as u16).to_le_bytes();
+            let ok = self.transact(&[0x32, 0x01, index, index + 1, start[0], start[1], size[0], size[1], 0x01])?;
+            ensure!(ok[14] == 1, "Kraken refused the LCD memory setup");
+
+            self.transact(&[0x36, 0x01, index])?; // start transfer
+            bulk_write(&mut bulk, header)?;
+            for chunk in data.chunks(self.chunk) {
+                bulk_write(&mut bulk, chunk.to_vec())?;
             }
-        };
-        let size = (pages as u16).to_le_bytes();
-        let ok = self.transact(&[0x32, 0x01, index, index + 1, start[0], start[1], size[0], size[1], 0x01])?;
-        ensure!(ok[14] == 1, "Kraken refused the LCD memory setup");
-
-        self.transact(&[0x36, 0x01, index])?; // start transfer
-        bulk_write(&mut bulk, header)?;
-        for chunk in data.chunks(self.chunk) {
-            bulk_write(&mut bulk, chunk.to_vec())?;
-        }
-        self.write(&[0x36, 0x02])?; // end transfer
-        ensure_taken(self.switch_bucket(index, 0x04), "switch to the new image")?;
-        Ok(())
+            self.write(&[0x36, 0x02])?; // end transfer
+            ensure_taken(self.switch_bucket(index, 0x04), "switch to the new image")?;
+            Ok(())
+        })();
+        Upload { r, wiped }
     }
 
     fn open_bulk(&self) -> Result<nusb::Endpoint<Bulk, Out>> {
@@ -275,7 +313,11 @@ fn gif_for_lcd(path: &Path, side: u32, angle: f32) -> Result<Vec<u8>> {
     {
         let mut enc = GifEncoder::new_with_speed(&mut out, 10);
         enc.set_repeat(Repeat::Infinite)?;
-        for f in frames {
+        for (i, f) in frames.enumerate() {
+            ensure!(
+                i < MAX_GIF_FRAMES,
+                "GIF has more than {MAX_GIF_FRAMES} frames; the LCD upload would take too long"
+            );
             let f = f?;
             let delay = f.delay();
             let img = prepared(f.into_buffer(), side, angle);
@@ -362,30 +404,68 @@ fn memory_offset(buckets: &[[u8; REPORT]], index: usize, pages: usize) -> Option
     None
 }
 
-/// Liquid/pump/fan from the nzxt-kraken3 kernel driver (no USB traffic).
+/// Liquid/pump/fan from the nzxt-kraken3 kernel driver (no USB traffic). The fan channels
+/// are mapped by their `fanN_label`: kraken3 names fan1 "Pump speed" and fan2 "Fan speed",
+/// while the older nzxt-kraken2 driver (hwmon name "kraken2", which the "kraken" prefix
+/// also matches) swaps them and exposes no pwm files — positional reads would show the fan
+/// RPM as the pump and 0% duty for both.
 #[cfg(target_os = "linux")]
 pub fn status() -> Result<Status> {
     let dir = crate::hwmon("kraken")
         .or_else(|| crate::hwmon("z53"))
         .or_else(|| crate::hwmon("x53"))
         .context("nzxt-kraken3 kernel driver not loaded")?;
-    let read = |f: &str| -> f32 {
-        std::fs::read_to_string(dir.join(f)).ok().map(|s| hwmon_value(&s)).unwrap_or(0.0)
+    let read = |f: &str| -> Option<f32> {
+        std::fs::read_to_string(dir.join(f)).ok().and_then(|s| hwmon_value(&s))
     };
-    Ok(Status {
-        liquid_c: read("temp1_input") / 1000.0,
-        pump_rpm: read("fan1_input") as u32,
-        pump_pct: read("pwm1") * 100.0 / 255.0,
-        fan_rpm: read("fan2_input") as u32,
-        fan_pct: read("pwm2") * 100.0 / 255.0,
-    })
+    let mut fans: Vec<(String, Option<f32>, Option<f32>)> = Vec::new();
+    for (fan, pwm) in [("fan1", "pwm1"), ("fan2", "pwm2")] {
+        let label = std::fs::read_to_string(dir.join(format!("{fan}_label"))).unwrap_or_default();
+        fans.push((label, read(&format!("{fan}_input")), read(pwm).map(|d| d * 100.0 / 255.0)));
+    }
+    Ok(map_fans(read("temp1_input").map(|t| t / 1000.0), &fans))
 }
 
-/// One hwmon reading. `f32::from_str` also accepts "nan"/"inf", and a NaN liquid
-/// temperature or pump duty would reach the tray, the widget and the UI as text;
-/// anything unreadable or non-finite counts as 0.0, like every other bad reading.
-fn hwmon_value(text: &str) -> f32 {
-    text.trim().parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.0)
+/// Assign the (label, rpm, duty) fan channels to pump/fan by their label. With no
+/// recognizable label at all, keep kraken3's positional order (fan1 = pump, fan2 = fan).
+/// Duty is None when the driver has no pwm file.
+#[cfg(target_os = "linux")]
+fn map_fans(liquid_c: Option<f32>, fans: &[(String, Option<f32>, Option<f32>)]) -> Status {
+    let as_rpm = |r: Option<f32>| r.filter(|r| *r >= 0.0).map(|r| r as u32);
+    let mut pump = (None, None);
+    let mut fan = (None, None);
+    let mut matched = false;
+    for (label, rpm, pct) in fans {
+        let l = label.trim();
+        if l.starts_with("Pump") {
+            pump = (as_rpm(*rpm), *pct);
+            matched = true;
+        } else if l.starts_with("Fan") {
+            fan = (as_rpm(*rpm), *pct);
+            matched = true;
+        }
+    }
+    if !matched {
+        if let Some((_, rpm, pct)) = fans.first() {
+            pump = (as_rpm(*rpm), *pct);
+        }
+        if let Some((_, rpm, pct)) = fans.get(1) {
+            fan = (as_rpm(*rpm), *pct);
+        }
+    }
+    Status { liquid_c, pump_rpm: pump.0, pump_pct: pump.1, fan_rpm: fan.0, fan_pct: fan.1 }
+}
+
+/// One hwmon reading. `f32::from_str` also accepts "nan"/"inf"; anything unreadable or
+/// non-finite is not a reading (None), never a fake 0.0 that would look like a real
+/// 0.0 °C / 0 rpm / 0% value.
+fn hwmon_value(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// True when our (VID, pid) is in the device list.
+fn present_in(mut devs: impl Iterator<Item = (u16, u16)>, pid: u16) -> bool {
+    devs.any(|(v, p)| v == VID && p == pid)
 }
 
 #[cfg(test)]
@@ -590,18 +670,76 @@ mod tests {
     }
 
     #[test]
+    fn a_gif_with_too_many_frames_fails_up_front() {
+        // each frame is resized, rotated and quantized, so a long GIF would keep the cooler
+        // worker busy for minutes with no cancel; past the cap the upload fails instead
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-gif3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("long.gif");
+        let frames: Vec<(u32, u32, image::Rgba<u8>)> =
+            (0..MAX_GIF_FRAMES + 1).map(|_| (2, 2, image::Rgba([1, 2, 3, 255]))).collect();
+        std::fs::write(&p, encode_gif(&frames)).unwrap();
+        let e = gif_for_lcd(&p, 64, 0.0).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("frames"), "a clear frame-count error, got: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lcd_models_cover_the_2023_and_2024_krakens() {
+        // liquidctl drives the 2023 models with the same protocol/class as the 2024 ones
+        let side = |pid: u16| MODELS.iter().find(|m| m.0 == pid).map(|m| (m.1, m.2));
+        assert_eq!(side(0x3008), Some(("NZXT Kraken Z", 320)));
+        assert_eq!(side(0x300C), Some(("NZXT Kraken 2023 Elite", 640)));
+        assert_eq!(side(0x300E), Some(("NZXT Kraken 2023", 240)));
+        assert_eq!(side(0x3012), Some(("NZXT Kraken Elite (2024)", 640)));
+        assert_eq!(side(0x3014), Some(("NZXT Kraken Plus (2024)", 240)));
+        assert!(side(0x2007).is_none(), "the X series has no LCD");
+    }
+
+    #[test]
     fn hwmon_readings_reject_non_finite() {
         // f32::from_str also accepts "nan"/"inf"; a NaN liquid temperature or pump duty
         // would reach the tray, the widget and the UI as "NaN °C" / "NaN%"
-        assert_eq!(hwmon_value("  45000\n"), 45000.0);
-        assert_eq!(hwmon_value("-12000"), -12000.0, "a sub-zero coolant temp is a real reading");
-        // anything unreadable counts as 0, like every other bad reading
-        assert_eq!(hwmon_value(""), 0.0);
-        assert_eq!(hwmon_value("garbage"), 0.0);
-        assert_eq!(hwmon_value("nan"), 0.0, "NaN is not a reading");
-        assert_eq!(hwmon_value("inf"), 0.0, "an overflow is not a reading");
-        assert_eq!(hwmon_value("-inf"), 0.0);
-        assert_eq!(hwmon_value("1e999"), 0.0);
+        assert_eq!(hwmon_value("  45000\n"), Some(45000.0));
+        assert_eq!(hwmon_value("-12000"), Some(-12000.0), "a sub-zero coolant temp is a real reading");
+        // anything unreadable or non-finite is not a reading, never a fake 0.0
+        assert_eq!(hwmon_value(""), None);
+        assert_eq!(hwmon_value("garbage"), None);
+        assert_eq!(hwmon_value("nan"), None, "NaN is not a reading");
+        assert_eq!(hwmon_value("inf"), None, "an overflow is not a reading");
+        assert_eq!(hwmon_value("-inf"), None);
+        assert_eq!(hwmon_value("1e999"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fan_channels_are_mapped_by_label_not_position() {
+        // kraken3: fan1 = "Pump speed", fan2 = "Fan speed"
+        let s = map_fans(
+            Some(31.0),
+            &[("Pump speed".into(), Some(2100.0), Some(60.0)), ("Fan speed".into(), Some(900.0), Some(40.0))],
+        );
+        assert_eq!((s.liquid_c, s.pump_rpm, s.pump_pct, s.fan_rpm, s.fan_pct), (Some(31.0), Some(2100), Some(60.0), Some(900), Some(40.0)));
+        // the older kraken2 driver swaps the labels and has no pwm files: no 0% duty
+        let s = map_fans(Some(31.0), &[("Fans".into(), Some(900.0), None), ("Pump".into(), Some(2100.0), None)]);
+        assert_eq!((s.pump_rpm, s.pump_pct, s.fan_rpm, s.fan_pct), (Some(2100), None, Some(900), None));
+        // no labels at all: kraken3's positional order (fan1 = pump)
+        let s = map_fans(None, &[("".into(), Some(2100.0), Some(60.0)), ("".into(), Some(900.0), Some(40.0))]);
+        assert_eq!((s.liquid_c, s.pump_rpm, s.fan_rpm), (None, Some(2100), Some(900)));
+        // unreadable channels are unknown, not zero
+        let s = map_fans(None, &[("Pump speed".into(), None, None), ("Fan speed".into(), None, None)]);
+        assert_eq!((s.pump_rpm, s.pump_pct, s.fan_rpm, s.fan_pct), (None, None, None, None));
+    }
+
+    #[test]
+    fn present_in_matches_our_vid_and_pid_only() {
+        let devs = [(0x1E71, 0x3012), (0x046D, 0xC08B), (0x1E71, 0x3008)];
+        assert!(present_in(devs.iter().copied(), 0x3012));
+        assert!(present_in(devs.iter().copied(), 0x3008));
+        assert!(!present_in(devs.iter().copied(), 0x3014), "another NZXT pid is not ours");
+        assert!(!present_in(devs.iter().copied(), 0xC08B), "another vendor is not ours");
+        assert!(!present_in(std::iter::empty(), 0x3012));
     }
 
     #[test]
@@ -679,8 +817,8 @@ mod prop_tests {
         }
 
         #[test]
-        fn hwmon_value_is_always_a_finite_reading(s in any::<String>()) {
-            prop_assert!(hwmon_value(&s).is_finite(), "{:?} gave {}", s, hwmon_value(&s));
+        fn hwmon_value_is_never_a_non_finite_reading(s in any::<String>()) {
+            prop_assert!(hwmon_value(&s).is_none_or(|v| v.is_finite()), "{:?} gave {:?}", s, hwmon_value(&s));
         }
 
         #[test]

@@ -449,12 +449,19 @@ fn go<C: Send + 'static>(
 
 /// A command the worker cannot run (no cooler) is dropped. A dropped upload is no longer
 /// pending, and it must still be reported: a picker selection is never lost silently.
-/// Other dropped commands leave a queued upload alone.
+/// Other dropped commands leave a queued upload alone but still say the cooler is gone.
 fn dropped(st: &Shared, ctx: &Context, cmd: &CoolerCmd) {
     if matches!(cmd, CoolerCmd::Show(..)) {
         update(st, ctx, |s| s.lcd_pending = false);
         toast(st, ctx, "Cooler is not connected; the image was not uploaded.", true);
+    } else {
+        not_connected(st, ctx, "Cooler");
     }
+}
+
+/// A command for a device that isn't there is dropped; say so instead of vanishing.
+fn not_connected(st: &Shared, ctx: &Context, what: &str) {
+    toast(st, ctx, format!("{what} is not connected; the command was dropped."), true);
 }
 
 fn cooler_reset(s: &mut State) {
@@ -575,7 +582,18 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
         }
         let cmd = match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(cmd) => cmd,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                // an unplugged cooler must not stay "connected" until a command fails:
+                // check the USB bus on every idle tick and drop the handle when it's gone
+                let gone = match (api.as_mut(), kraken.as_ref()) {
+                    (Some(api), Some(k)) => !k.present(api),
+                    _ => false,
+                };
+                if gone {
+                    kraken = None; // reopen (and mark Missing) on the next round
+                }
+                continue;
+            }
             Err(RecvTimeoutError::Disconnected) => return,
         };
         let Some(k) = &kraken else {
@@ -590,7 +608,7 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             }
             CoolerCmd::Liquid => {
                 let r = k.show_liquid();
-                update(&st, &ctx, |s| lcd_done(s, &r, None));
+                update(&st, &ctx, |s| lcd_done(s, &r, None, false));
                 r.map(|()| "Showing liquid temperature")
             }
             CoolerCmd::Show(path, angle) => {
@@ -599,10 +617,12 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                     s.lcd_running = true;
                 });
                 let gif = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-                let r = if gif { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
+                let up = if gif { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
+                let wiped = up.wiped;
+                let r = up.r;
                 // one update, so the UI never sees the controls free with the old image/angle
                 update(&st, &ctx, |s| {
-                    lcd_done(s, &r, Some(path.clone()));
+                    lcd_done(s, &r, Some(path.clone()), wiped);
                     angle_done(s, &r, angle);
                     if s.busy == Some(LCD_BUSY) {
                         s.busy = None;
@@ -610,7 +630,13 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                     s.lcd_pending = false;
                     s.lcd_running = false;
                 });
-                r.map(|()| "LCD updated")
+                r.map(|()| "LCD updated").map_err(|e| {
+                    if wiped {
+                        anyhow::anyhow!("{e:#} — the LCD memory was wiped, so it now shows the liquid temperature screen")
+                    } else {
+                        e
+                    }
+                })
             }
         };
         match r {
@@ -634,11 +660,15 @@ fn brightness_done(st: &mut State, r: &anyhow::Result<()>, pct: u8) {
 }
 
 /// `settings.lcd_image` moves to what the LCD now shows, but only when the device took the
-/// content; on failure it keeps the old image, the thing the screen is still showing. The UI
-/// saves settings to disk when they drift from its last saved copy, so this persists.
-fn lcd_done(st: &mut State, r: &anyhow::Result<()>, new: Option<PathBuf>) {
+/// content; on failure it keeps the old image, the thing the screen is still showing —
+/// unless the upload wiped the LCD memory first (the screen then shows liquid and the old
+/// image no longer exists on the device), in which case it is cleared. The UI saves
+/// settings to disk when they drift from its last saved copy, so this persists.
+fn lcd_done(st: &mut State, r: &anyhow::Result<()>, new: Option<PathBuf>, wiped: bool) {
     if r.is_ok() {
         st.settings.lcd_image = new;
+    } else if wiped {
+        st.settings.lcd_image = None;
     }
 }
 
@@ -726,7 +756,10 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             Ok(cmd) => {
                 let device = match lock_state(&st).mouse.ok() {
                     Some(m) => m.path.clone(),
-                    None => continue,
+                    None => {
+                        not_connected(&st, &ctx, "Mouse");
+                        continue;
+                    }
                 };
                 update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
                 let r = match &cmd {
@@ -1404,12 +1437,15 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
         // short poll: the mute button on the mic flips the capture switch
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(cmd) => {
-                if let Some(card) = card {
-                    let r = audio::mixer_set(&card, cmd.control, cmd.direction, &cmd.value);
-                    update(&st, &ctx, |s| mic_done(s, &r, &cmd));
-                    if let Err(e) = r {
-                        toast(&st, &ctx, format!("Mic: {e:#}"), true);
+                match card {
+                    Some(card) => {
+                        let r = audio::mixer_set(&card, cmd.control, cmd.direction, &cmd.value);
+                        update(&st, &ctx, |s| mic_done(s, &r, &cmd));
+                        if let Err(e) = r {
+                            toast(&st, &ctx, format!("Mic: {e:#}"), true);
+                        }
                     }
+                    None => not_connected(&st, &ctx, "Mic"),
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -1482,11 +1518,23 @@ mod tests {
         assert!(!s.lcd_pending);
         let t = s.toast.as_ref().expect("a dropped upload must be reported");
         assert!(t.error && t.text.contains("not uploaded"));
-        // other dropped commands leave a queued upload alone
+        // other dropped commands leave a queued upload alone, but still say the cooler is gone
         let st: Shared = Arc::new(Mutex::new(State { lcd_pending: true, ..Default::default() }));
         dropped(&st, &ctx, &CoolerCmd::Brightness(50));
         let s = lock_state(&st);
-        assert!(s.lcd_pending && s.toast.is_none());
+        assert!(s.lcd_pending);
+        let t = s.toast.as_ref().expect("a dropped command must not vanish silently");
+        assert!(t.error && t.text.contains("Cooler is not connected"), "{}", t.text);
+    }
+
+    #[test]
+    fn a_dropped_command_for_a_missing_device_says_so() {
+        let ctx = Context(Arc::new(Mutex::new(egui::Context::default())));
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        not_connected(&st, &ctx, "Mic");
+        let s = lock_state(&st);
+        let t = s.toast.as_ref().unwrap();
+        assert!(t.error && t.text.contains("Mic is not connected"), "{}", t.text);
     }
 
     #[test]
@@ -2195,16 +2243,20 @@ mod tests {
         let new = std::env::temp_dir().join("rig-hub-test-new.gif");
         let mut st = State { settings: Settings { lcd_image: Some(old.clone()), ..Default::default() }, ..Default::default() };
         // refused switch back to the liquid temperature: the stored image stays
-        lcd_done(&mut st, &Err(anyhow::anyhow!("unplugged")), None);
+        lcd_done(&mut st, &Err(anyhow::anyhow!("unplugged")), None, false);
         assert!(st.settings.lcd_image == Some(old.clone()), "a refused change must keep the stored image");
         // accepted switch: now it clears
-        lcd_done(&mut st, &Ok(()), None);
+        lcd_done(&mut st, &Ok(()), None, false);
         assert!(st.settings.lcd_image.is_none());
         // same for storing a picked image: refused keeps nothing stored, accepted stores it
-        lcd_done(&mut st, &Err(anyhow::anyhow!("upload failed")), Some(new.clone()));
+        lcd_done(&mut st, &Err(anyhow::anyhow!("upload failed")), Some(new.clone()), false);
         assert!(st.settings.lcd_image.is_none());
-        lcd_done(&mut st, &Ok(()), Some(new.clone()));
-        assert!(st.settings.lcd_image == Some(new));
+        lcd_done(&mut st, &Ok(()), Some(new.clone()), false);
+        assert!(st.settings.lcd_image == Some(new.clone()));
+        // failed AFTER the LCD memory was wiped: the screen shows liquid and the old image
+        // is gone from the device, so the stored image must be cleared, not kept
+        lcd_done(&mut st, &Err(anyhow::anyhow!("bulk write timed out")), Some(new.clone()), true);
+        assert!(st.settings.lcd_image.is_none(), "a wipe + failure must clear the stored image");
     }
 
     #[test]
