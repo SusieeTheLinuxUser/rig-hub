@@ -19,6 +19,7 @@ Scope: keyboards and RGB are out (OpenRGB does that).
 
 | Path | What |
 |---|---|
+| `CHANGELOG.md` | Keep-a-Changelog release notes (new in 0.1.0-alpha.7) |
 | `src/main.rs` | UI, tray, single-instance socket, update-version parsing, KDE widget install, KWin window raise, status file for the widget |
 | `src/workers.rs` | Shared `State`, `Settings` (load/save), one background thread per device (cooler, mouse, headset, mic) plus a one-shot update check. The UI only reads `State` and sends commands |
 | `src/mouse.rs` | ratbagd over D-Bus (zbus) + live DPI stage from Logitech HID++ (hidapi). Linux only |
@@ -61,7 +62,8 @@ At startup a worker thread runs `curl -sSI --max-time 10 <repo>/releases/latest`
 ## Gotchas (learned the hard way)
 
 - **headsetcontrol exits 1** with an empty device list when no headset is reachable (e.g. dongle in, headset off). That's normal, not an error: `audio::headset()` skips the exit-status check and parses stdout. Setting commands (`-s`, `-i`) do check it.
-- **Headset settings revert on failure:** the slider saves at once (headsetcontrol takes ~170 ms), and `set_or_revert` puts the old value back if the headset rejects it.
+- **Headset settings revert on failure:** the slider saves at once (headsetcontrol takes ~170 ms), and `set_or_revert` puts the old value back if the headset rejects it. `Settings.sidetone`/`idle_minutes` are `Option<u32>`: `None` = the user never set it (sliders show 0 / 10 min). When the headset goes not-Ok → Ok (startup counts), the worker re-sends only the `Some` values (`reapply`), so a fresh install never pushes defaults onto the headset.
+- **HID++ profile switch:** ratbagd's `IsActive` doesn't follow the mouse's profile button. The mouse worker resolves each HID++ profile change to a ratbag profile index (`mouse::resolve_profile_change`, via the delta between two HID++ readings, so it works whether HID++ numbers 0- or 1-based) into `State::hid_profile`; all DPI readouts pick the profile by it (`Mouse::profile_for`) and fall back to `IsActive` when it's None.
 - **Mouse retry:** if `ratbagd` can't load the mouse (not running, unplugged, plugged in later), the worker tries again every 5 s. With a mouse but no HID++ it rechecks every 30 s, since HID++ read failures are otherwise the only unplug signal. No system D-Bus: retry every 10 s.
 - **Settings** live in `<config dir>/rig-hub/settings.json` and are saved atomically (`write_atomic`: write `.tmp`, fsync, rename). The path is canonicalized first so a symlinked `settings.json` (dotfiles) keeps its target instead of being replaced. Save after releasing the `State` lock. Saving happens when settings drift from the last saved copy (`save_settings_if_changed`): at the end of each UI frame, in the tray loop (`wait_in_tray`, which runs no frames), and once more on Quit from the tray.
 - **Kraken sensors:** the nzxt-kraken3 driver names hwmon differently per model. `kraken::status()` tries name prefixes `kraken` (2023/2024 models, e.g. `kraken2023`, `kraken2024elite`), then `z53` (Kraken Z), then `x53` (X series).
@@ -85,8 +87,8 @@ At startup a worker thread runs `curl -sSI --max-time 10 <repo>/releases/latest`
 
 Unit tests and CI can't cover these; test by hand and say so in the PR:
 
-- Mouse remapping, DPI stages, profiles, DPI pop-up, unplug/replug recovery (dev rig: Logitech G502 HERO).
+- Mouse remapping, DPI stages, profiles, DPI pop-up, unplug/replug recovery (dev rig: Logitech G502 HERO). On the G502, check that a hardware profile switch moves `State::hid_profile` by the same number of profiles as the HID++ reading (the delta in `mouse::resolve_profile_change` is base-independent; the raw-number fallback assumes HID++ matches ratbag's `Index`).
 - Kraken temps/RPM and LCD upload, rotation, brightness (dev rig: Kraken Elite 2024, hwmon `kraken2024elite`). Kraken Z and Windows/macOS LCD are untested.
-- Headset battery, sidetone, auto-off, low-battery warning (dev rig: Corsair HS80 MAX).
+- Headset battery, sidetone, auto-off, low-battery warning, and the sidetone/auto-off re-apply on reconnect (dev rig: Corsair HS80 MAX).
 - Mic mute sync, gain, monitoring (Blue Yeti).
 - Tray, KDE widget, and window raise on KDE Plasma 6 Wayland.

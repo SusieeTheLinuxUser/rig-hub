@@ -120,6 +120,48 @@ impl Mouse {
     pub fn active(&self) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.active)
     }
+
+    /// The profile the UI should show: the one a HID++ profile reading resolved to
+    /// (`resolve_profile_change`), or ratbagd's active one when there is no such reading
+    /// (no HID++ mouse, or HID++ reads stopped). An index with no matching profile also
+    /// falls back to active, never to a silent wrong pick.
+    pub fn profile_for(&self, hid: Option<u32>) -> Option<&Profile> {
+        match hid {
+            Some(i) => self.profiles.iter().find(|p| p.index == i).or_else(|| self.active()),
+            None => self.active(),
+        }
+    }
+}
+
+/// Map a HID++ onboard-profile reading to a ratbag profile index. ratbagd doesn't notice a
+/// hardware profile switch (its `IsActive` stays on the old profile), and HID++ may number
+/// profiles 0- or 1-based, so the raw number can't just be matched against `Profile::index`.
+/// The *difference* between two HID++ readings is the same in either numbering, though: when
+/// the profile changes from `old_hid` to `new_hid`, the new index is the current active index
+/// plus that delta, if a profile with the resulting index exists. With no previous reading to
+/// diff against, match the raw number (0-based HID++), then off-by-one (1-based), then active.
+pub fn resolve_profile_change(
+    profiles: &[Profile],
+    active_index: Option<u32>,
+    old_hid: u16,
+    new_hid: u16,
+) -> Option<u32> {
+    if let Some(a) = active_index {
+        let cand = i64::from(a) + i64::from(new_hid) - i64::from(old_hid);
+        if cand >= 0 && profiles.iter().any(|p| i64::from(p.index) == cand) {
+            return Some(cand as u32);
+        }
+    }
+    profiles
+        .iter()
+        .find(|p| p.index == u32::from(new_hid))
+        .map(|p| p.index)
+        .or_else(|| {
+            new_hid
+                .checked_sub(1)
+                .and_then(|h| profiles.iter().find(|p| p.index == u32::from(h)).map(|p| p.index))
+        })
+        .or(active_index)
 }
 
 impl Profile {
@@ -413,6 +455,68 @@ mod tests {
         assert_eq!(prof.dpi_at(Some(9)).map(|r| r.dpi), None);
         // no stage: the active resolution
         assert_eq!(prof.dpi_at(None).map(|r| r.dpi), Some(800));
+    }
+
+    fn prof(index: u32, active: bool, dpis: &[u32]) -> Profile {
+        let path = OwnedObjectPath::try_from(format!("/p{index}")).unwrap();
+        Profile {
+            path,
+            index,
+            active,
+            resolutions: dpis
+                .iter()
+                .enumerate()
+                .map(|(i, &dpi)| Resolution {
+                    path: OwnedObjectPath::try_from(format!("/p{index}/r{i}")).unwrap(),
+                    index: i as u32,
+                    dpi,
+                    pair: false,
+                    allowed: vec![],
+                    active: i == 0,
+                    default: i == 0,
+                })
+                .collect(),
+            buttons: vec![],
+        }
+    }
+
+    fn mouse(profiles: Vec<Profile>) -> Mouse {
+        Mouse {
+            path: OwnedObjectPath::try_from("/d").unwrap(),
+            name: "G502 HERO".into(),
+            model: "g502-hero".into(),
+            profiles,
+        }
+    }
+
+    #[test]
+    fn profile_for_prefers_the_hidpp_resolved_index_and_falls_back_to_active() {
+        let m = mouse(vec![prof(0, true, &[400]), prof(1, false, &[1600]), prof(2, false, &[3200])]);
+        // no HID++ reading: ratbagd's active profile, as before
+        assert_eq!(m.profile_for(None).map(|p| p.index), Some(0));
+        // a resolved HID++ index picks that profile, not the stale active one
+        assert_eq!(m.profile_for(Some(2)).map(|p| p.index), Some(2));
+        assert_eq!(m.profile_for(Some(1)).map(|p| p.index), Some(1));
+        // an index with no matching profile falls back to active, never a wrong pick
+        assert_eq!(m.profile_for(Some(9)).map(|p| p.index), Some(0));
+    }
+
+    #[test]
+    fn resolve_profile_change_is_independent_of_the_hidpp_numbering_base() {
+        let profiles = vec![prof(0, true, &[]), prof(1, false, &[]), prof(2, false, &[])];
+        // 1-based HID++ (1..=3 over ratbag indexes 0..2): active 0, 1 -> 2 lands on index 1
+        assert_eq!(resolve_profile_change(&profiles, Some(0), 1, 2), Some(1));
+        // 0-based HID++ (0..=2): active 0, 0 -> 1 lands on index 1 too
+        assert_eq!(resolve_profile_change(&profiles, Some(0), 0, 1), Some(1));
+        // a jump of two profiles moves two indexes
+        assert_eq!(resolve_profile_change(&profiles, Some(0), 1, 3), Some(2));
+        // the delta landing on no profile (ratbagd skips disabled profiles, so indexes can
+        // have gaps): fall back to matching the raw number, then the active profile
+        let gaps = vec![prof(0, true, &[]), prof(2, false, &[])];
+        assert_eq!(resolve_profile_change(&gaps, Some(0), 1, 2), Some(2), "raw number match");
+        assert_eq!(resolve_profile_change(&gaps, Some(0), 0, 2), Some(2), "delta lands on index 2");
+        // nothing to match at all: None, so the caller keeps the active profile
+        assert_eq!(resolve_profile_change(&gaps, None, 5, 9), None);
     }
 
     #[test]

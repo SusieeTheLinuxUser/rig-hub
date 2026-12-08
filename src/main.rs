@@ -392,7 +392,7 @@ fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
 
 #[cfg(target_os = "linux")]
 fn current_dpi(st: &State) -> Option<u32> {
-    st.mouse.ok()?.active()?.dpi_at(st.dpi_stage).map(|r| r.dpi)
+    st.mouse.ok()?.profile_for(st.hid_profile)?.dpi_at(st.dpi_stage).map(|r| r.dpi)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1306,17 +1306,20 @@ impl App {
             self.diagram = Some((m.model.clone(), art));
         }
 
-        // profile picker + live DPI
+        // profile picker + live DPI. ratbagd's IsActive doesn't follow the mouse's own
+        // profile button, so pick the profile the HID++ reading resolved to when there is one
         let stage = st.dpi_stage;
+        let selected = m.profile_for(st.hid_profile).map(|p| p.index);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Profile").color(p.sub));
             for prof in &m.profiles {
-                if ui.selectable_label(prof.active, format!("  {}  ", prof.index + 1)).clicked() && !prof.active {
+                let on = Some(prof.index) == selected;
+                if ui.selectable_label(on, format!("  {}  ", prof.index + 1)).clicked() && !on {
                     let _ = self.w.mouse.send(MouseCmd::Activate(prof.path.clone(), "Profile"));
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dpi = m.active().and_then(|prof| prof.dpi_at(stage));
+                let dpi = m.profile_for(st.hid_profile).and_then(|prof| prof.dpi_at(stage));
                 if let Some(r) = dpi {
                     pill(ui, &format!("{} DPI", r.dpi), p.accent, theme::on(p.accent));
                     ui.label(RichText::new("now").color(p.sub));
@@ -1326,7 +1329,7 @@ impl App {
         ui.add_space(4.0);
 
         let model = m.model.clone();
-        let Some(prof) = m.profiles.iter_mut().find(|p| p.active) else {
+        let Some(prof) = m.profiles.iter_mut().find(|p| Some(p.index) == selected) else {
             return missing(ui, p, "No active profile", "ratbagd reports no active profile.", &[]);
         };
 
@@ -1501,16 +1504,19 @@ impl App {
         if h.sidetone {
             card(ui, p, "Sidetone", |ui| {
                 ui.label(RichText::new("Hear your own voice in the headset while you talk.").color(p.sub));
-                if let Some(v) = live_slider(ui, "sidetone", s.sidetone, 0..=128, |v| if v == 0 { "off".into() } else { format!("{}%", v * 100 / 128) }) {
-                    let _ = self.w.headset.send(HeadsetCmd::Sidetone(v, std::mem::replace(&mut s.sidetone, v)));
+                // None (never set) shows the headset's own default; setting it records Some(v)
+                let cur = s.sidetone.unwrap_or(workers::DEFAULT_SIDETONE);
+                if let Some(v) = live_slider(ui, "sidetone", cur, 0..=128, |v| if v == 0 { "off".into() } else { format!("{}%", v * 100 / 128) }) {
+                    let _ = self.w.headset.send(HeadsetCmd::Sidetone(v, s.sidetone.replace(v)));
                 }
             });
         }
         if h.inactive_time {
             card(ui, p, "Auto power-off", |ui| {
                 ui.label(RichText::new("Turn the headset off after this long without sound.").color(p.sub));
-                if let Some(v) = live_slider(ui, "idle", s.idle_minutes, 0..=90, |v| if v == 0 { "never".into() } else { format!("{v} min") }) {
-                    let _ = self.w.headset.send(HeadsetCmd::Idle(v, std::mem::replace(&mut s.idle_minutes, v)));
+                let cur = s.idle_minutes.unwrap_or(workers::DEFAULT_IDLE_MINUTES);
+                if let Some(v) = live_slider(ui, "idle", cur, 0..=90, |v| if v == 0 { "never".into() } else { format!("{v} min") }) {
+                    let _ = self.w.headset.send(HeadsetCmd::Idle(v, s.idle_minutes.replace(v)));
                 }
             });
         }
@@ -2151,6 +2157,52 @@ mod status_tests {
         assert_eq!(current_dpi(&st), None);
         // without HID++, fall back to ratbagd's active stage
         st.dpi_stage = None;
+        assert_eq!(current_dpi(&st), Some(800));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_dpi_follows_a_hardware_profile_switch() {
+        use crate::mouse::{Mouse, Profile, Resolution};
+        let res = |p: &str, index: u32, dpi: u32, active: bool| Resolution {
+            path: zbus::OwnedObjectPath::try_from(format!("/org/ratbag/{p}/r{index}")).unwrap(),
+            index,
+            dpi,
+            pair: false,
+            allowed: vec![],
+            active,
+            default: false,
+        };
+        let prof = |p: &str, index: u32, active: bool, dpis: &[(u32, u32, bool)]| Profile {
+            path: zbus::OwnedObjectPath::try_from(format!("/org/ratbag/{p}")).unwrap(),
+            index,
+            active,
+            resolutions: dpis.iter().map(|(i, d, a)| res(p, *i, *d, *a)).collect(),
+            buttons: vec![],
+        };
+        // two onboard profiles with different DPI tables; ratbagd still reports profile 0 active
+        let m = Mouse {
+            path: "/org/ratbag/device0".try_into().unwrap(),
+            name: "Test".into(),
+            model: "usb:0000:0000:0".into(),
+            profiles: vec![
+                prof("p0", 0, true, &[(0, 400, true), (1, 800, false)]),
+                prof("p1", 1, false, &[(0, 1600, true), (1, 3200, false)]),
+            ],
+        };
+        let mut st = state();
+        st.mouse = Dev::Ok(m);
+        st.dpi_stage = Some(1);
+        assert_eq!(current_dpi(&st), Some(800), "no HID++ reading: the active profile's stage");
+        // the mouse's own profile button switched to profile 1 and HID++ reported it:
+        // the readout uses that profile's DPI table, not the stale active profile's
+        st.hid_profile = Some(1);
+        assert_eq!(current_dpi(&st), Some(3200));
+        st.dpi_stage = Some(0);
+        assert_eq!(current_dpi(&st), Some(1600));
+        // a resolved index with no matching profile falls back to the active one
+        st.dpi_stage = Some(1);
+        st.hid_profile = Some(9);
         assert_eq!(current_dpi(&st), Some(800));
     }
 

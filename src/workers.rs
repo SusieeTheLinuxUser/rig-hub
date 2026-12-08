@@ -20,10 +20,16 @@ pub struct Settings {
     pub notify_battery: bool,
     pub lcd_image: Option<PathBuf>,
     pub lcd_angle: f32,
-    // headsetcontrol can't read these back, so we remember what was set
-    pub sidetone: u32,
-    pub idle_minutes: u32,
+    // headsetcontrol can't read these back, so we remember what was set. None = the user
+    // never set it: the headset worker re-sends these on reconnect, and a fresh install
+    // must not push default values onto the headset unasked
+    pub sidetone: Option<u32>,
+    pub idle_minutes: Option<u32>,
 }
+
+/// What the sliders show for a value the user never set (the headset's own defaults).
+pub const DEFAULT_SIDETONE: u32 = 0;
+pub const DEFAULT_IDLE_MINUTES: u32 = 10;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -34,8 +40,8 @@ impl Default for Settings {
             notify_battery: true,
             lcd_image: None,
             lcd_angle: 0.0,
-            sidetone: 0,
-            idle_minutes: 10,
+            sidetone: None,
+            idle_minutes: None,
         }
     }
 }
@@ -251,6 +257,10 @@ pub struct State {
     pub mouse: Dev<crate::mouse::Mouse>,
     /// live DPI stage from the mouse itself (HID++), if readable
     pub dpi_stage: Option<u8>,
+    /// the ratbag profile index a HID++ profile reading resolved to, if readable. ratbagd's
+    /// IsActive doesn't follow the mouse's own profile button, so the DPI readouts pick the
+    /// profile by this index and fall back to IsActive when it's None
+    pub hid_profile: Option<u32>,
     pub headset: Dev<audio::Headset>,
     /// everything else with a battery, from UPower
     pub batteries: Vec<audio::PowerDevice>,
@@ -362,8 +372,8 @@ pub enum MouseCmd {
 
 /// (new, previous): the previous value goes back into settings if the headset rejects the new one.
 pub enum HeadsetCmd {
-    Sidetone(u32, u32),
-    Idle(u32, u32),
+    Sidetone(u32, Option<u32>),
+    Idle(u32, Option<u32>),
 }
 
 pub struct MicCmd {
@@ -448,6 +458,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         |s| {
             s.mouse = Dev::Missing("The mouse worker crashed; restarting it.".into());
             s.dpi_stage = None; // the next mouse may not report one
+            s.hid_profile = None;
             if s.busy == Some(MOUSE_BUSY) {
                 s.busy = None;
             }
@@ -633,6 +644,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
     let missing = |msg: String| update(&st, &ctx, |s| {
         s.mouse = Dev::Missing(msg);
         s.dpi_stage = None; // the next mouse may not report one
+        s.hid_profile = None;
     });
     let rb = loop {
         match Ratbag::connect() {
@@ -714,29 +726,52 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 reload = true;
                 // fall back to ratbagd's active stage until HID++ reads again (maybe never: another mouse)
                 last = None;
-                update(&st, &ctx, |s| s.dpi_stage = None);
+                update(&st, &ctx, |s| {
+                    s.dpi_stage = None;
+                    s.hid_profile = None;
+                });
                 continue;
             }
         };
         if last == Some(now) {
             continue;
         }
-        let profile_changed = last.is_some_and(|l| l.0 != now.0);
-        let stage_changed = last.is_some_and(|l| l.1 != now.1);
+        let old = last;
+        let profile_changed = old.is_some_and(|l| l.0 != now.0);
+        let stage_changed = old.is_some_and(|l| l.1 != now.1);
         last = Some(now);
-        update(&st, &ctx, |s| s.dpi_stage = Some(now.1));
         if profile_changed {
-            reload = true; // ratbagd doesn't follow the mouse's profile button either
+            // ratbagd doesn't follow the mouse's profile button either: its IsActive stays
+            // on the old profile, so resolve the HID++ reading to a profile index here and
+            // let the UI pick that profile for the DPI readouts
+            let resolved = lock_state(&st).mouse.ok().and_then(|m| {
+                crate::mouse::resolve_profile_change(
+                    &m.profiles,
+                    m.active().map(|p| p.index),
+                    old.unwrap().0,
+                    now.0,
+                )
+            });
+            update(&st, &ctx, |s| {
+                s.dpi_stage = Some(now.1);
+                s.hid_profile = resolved;
+            });
+            reload = true;
             continue;
         }
+        update(&st, &ctx, |s| s.dpi_stage = Some(now.1));
         if !stage_changed || !lock_state(&st).settings.notify_dpi {
             continue;
         }
-        let dpi = lock_state(&st).mouse.ok().and_then(|m| {
-            let res = &m.active()?.resolutions;
-            let n = res.iter().position(|r| r.index == now.1 as u32)?;
-            Some(format!("{} DPI  ·  stage {} of {}", res[n].dpi, n + 1, res.len()))
-        });
+        let dpi = {
+            let s = lock_state(&st);
+            s.mouse.ok().and_then(|m| {
+                let prof = m.profile_for(s.hid_profile)?;
+                let res = &prof.resolutions;
+                let n = res.iter().position(|r| r.index == now.1 as u32)?;
+                Some(format!("{} DPI  ·  stage {} of {}", res[n].dpi, n + 1, res.len()))
+            })
+        };
         let body = dpi.unwrap_or_else(|| format!("Stage {}", now.1 + 1));
         // reuse one notification so fast clicking doesn't stack a pile of them
         match &mut popup {
@@ -805,6 +840,7 @@ fn battery_warn(b: &audio::Battery, warned: bool) -> (bool, bool) {
 
 fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
+    let mut was_ok = false;
     loop {
         let dev = match audio::headset() {
             Ok(Some(h)) => Dev::Ok(h),
@@ -814,6 +850,13 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
             }
             Err(e) => Dev::Missing(format!("{e:#}")),
         };
+        // headsetcontrol can't read sidetone/auto-off back and many headsets go back to their
+        // firmware default on power-cycle, so when the headset (re)appears, re-send the values
+        // the user actually set (None = never set, push nothing)
+        if came_back(was_ok, &dev) {
+            reapply(&st, &ctx);
+        }
+        was_ok = matches!(&dev, Dev::Ok(_));
         if let Dev::Ok(h) = &dev {
             let (notify_low, new_warned) = battery_warn(&h.battery, warned);
             warned = new_warned;
@@ -839,18 +882,56 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     }
 }
 
+/// True on the not-Ok → Ok transition (startup with a headset counts: was_ok starts false).
+fn came_back(was_ok: bool, dev: &Dev<audio::Headset>) -> bool {
+    !was_ok && matches!(dev, Dev::Ok(_))
+}
+
+/// The (flag, value, name) commands to re-send to a headset that just came back: only values
+/// the user actually set (Some), so a fresh install pushes nothing onto the headset.
+fn reapply_list(s: &Settings) -> Vec<(&'static str, u32, &'static str)> {
+    let mut v = Vec::new();
+    if let Some(x) = s.sidetone {
+        v.push(("-s", x, "sidetone"));
+    }
+    if let Some(x) = s.idle_minutes {
+        v.push(("-i", x, "auto-off"));
+    }
+    v
+}
+
+/// Re-send the stored sidetone/auto-off to a headset that just (re)appeared.
+fn reapply(st: &Shared, ctx: &Context) {
+    let todo = reapply_list(&lock_state(st).settings);
+    for (flag, value, name) in todo {
+        if let Err(e) = audio::headset_set(flag, value) {
+            toast(st, ctx, format!("Headset: couldn't re-apply {name}: {e:#}"), true);
+        }
+    }
+}
+
 /// The slider already saved `v`; put `prev` back if the headset didn't take it (unless it moved on since).
-fn set_or_revert(st: &Shared, ctx: &Context, flag: &str, v: u32, prev: u32, field: fn(&mut Settings) -> &mut u32, ok: &str) {
+fn set_or_revert(
+    st: &Shared,
+    ctx: &Context,
+    flag: &str,
+    v: u32,
+    prev: Option<u32>,
+    field: fn(&mut Settings) -> &mut Option<u32>,
+    ok: &str,
+) {
     let r = audio::headset_set(flag, v);
     if r.is_err() {
-        update(st, ctx, |s| {
-            let f = field(&mut s.settings);
-            if *f == v {
-                *f = prev;
-            }
-        });
+        update(st, ctx, |s| revert_field(field(&mut s.settings), v, prev));
     }
     report(st, ctx, r, ok);
+}
+
+/// Put `prev` back when the stored value is still the one that failed.
+fn revert_field(f: &mut Option<u32>, v: u32, prev: Option<u32>) {
+    if *f == Some(v) {
+        *f = prev;
+    }
 }
 
 // -------------------------------------------------------------------- mic
@@ -1022,6 +1103,75 @@ mod tests {
     }
 
     #[test]
+    fn a_headset_coming_back_reapplies_only_what_the_user_set() {
+        // fresh install (nothing ever set): re-apply nothing
+        assert!(reapply_list(&Settings::default()).is_empty());
+        // values the user set are re-sent, in a stable order
+        let s = Settings { sidetone: Some(64), idle_minutes: Some(30), ..Default::default() };
+        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+        // only one of them set
+        let s = Settings { idle_minutes: Some(0), ..Default::default() };
+        assert_eq!(reapply_list(&s), vec![("-i", 0, "auto-off")]);
+    }
+
+    #[test]
+    fn came_back_fires_only_on_the_not_ok_to_ok_transition() {
+        let h = audio::Headset {
+            name: "HS80".into(),
+            battery: audio::Battery::Unknown,
+            sidetone: true,
+            inactive_time: true,
+        };
+        assert!(came_back(false, &Dev::Ok(h.clone())), "startup with a headset counts as coming back");
+        assert!(!came_back(true, &Dev::Ok(h.clone())), "still connected: no re-apply");
+        assert!(!came_back(false, &Dev::Missing("off".into())), "still missing: nothing");
+        assert!(!came_back(true, &Dev::Missing("gone".into())));
+        // power-cycle: Missing → Ok fires again
+        assert!(came_back(false, &Dev::Ok(h)));
+    }
+
+    #[test]
+    fn a_rejected_headset_value_reverts_to_the_previous_stored_one() {
+        // the slider stored Some(64); the headset refused it: put the previous back
+        let mut f = Some(64);
+        revert_field(&mut f, 64, Some(0));
+        assert_eq!(f, Some(0));
+        // it moved on since (another change is stored): leave it alone
+        let mut f = Some(100);
+        revert_field(&mut f, 64, Some(0));
+        assert_eq!(f, Some(100));
+        // reverting to "never set" clears it again
+        let mut f = Some(64);
+        revert_field(&mut f, 64, None);
+        assert_eq!(f, None);
+    }
+
+    #[test]
+    fn old_settings_files_with_plain_sidetone_values_load_as_set() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-hs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        // alpha.6 and older stored plain numbers: those count as "the user set this"
+        std::fs::write(&p, r#"{"sidetone": 64, "idle_minutes": 30}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.sidetone, Some(64));
+        assert_eq!(s.idle_minutes, Some(30));
+        assert!(!dir.join("settings.json.bad").exists(), "nothing was dropped");
+        // null / missing: never set, and nothing is dropped either
+        std::fs::write(&p, r#"{"sidetone": null, "idle_minutes": 0}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.sidetone, None);
+        assert_eq!(s.idle_minutes, Some(0));
+        assert!(!dir.join("settings.json.bad").exists());
+        // a wrong-typed value falls back to "never set" and is kept as .bad
+        std::fs::write(&p, r#"{"sidetone": -1}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.sidetone, None);
+        assert!(dir.join("settings.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn settings_roundtrip() {
         let s = Settings { theme: "Nord".into(), lcd_angle: -90.0, ..Default::default() };
         let json = serde_json::to_string(&s).unwrap();
@@ -1030,7 +1180,7 @@ mod tests {
         let partial: Settings = serde_json::from_str(r#"{"theme":"Dracula"}"#).unwrap();
         assert!(partial.theme == "Dracula");
         assert!(partial.close_to_tray);
-        assert!(partial.idle_minutes == 10);
+        assert!(partial.idle_minutes.is_none(), "never set: no re-apply on reconnect");
         // unknown fields are ignored (a future version may add some)
         let extra: Settings = serde_json::from_str(r#"{"theme":"Nord","nonsense":1}"#).unwrap();
         assert!(extra.theme == "Nord");
@@ -1368,7 +1518,7 @@ mod tests {
         std::fs::write(&p, r#"{"theme": 5, "sidetone": 40}"#).unwrap();
         let s = Settings::load_from(&p);
         assert!(s.theme == "Midnight", "the wrong-typed field falls back to its default");
-        assert!(s.sidetone == 40, "the good field must survive");
+        assert!(s.sidetone == Some(40), "the good field must survive");
         assert!(s.close_to_tray, "untouched fields keep their defaults");
         assert_eq!(
             std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(),
@@ -1402,7 +1552,7 @@ mod tests {
         std::fs::write(&p, r#"{"theme": null, "sidetone": 30}"#).unwrap();
         let s = Settings::load_from(&p);
         assert!(s.theme == "Midnight");
-        assert!(s.sidetone == 30);
+        assert!(s.sidetone == Some(30));
         assert!(dir.join("settings.json.bad").exists(), "the dropped field is kept for recovery");
         // null is a real value for an optional field: kept, nothing dropped
         let dir2 = std::env::temp_dir().join(format!("rig-hub-test-null2-{}", std::process::id()));
@@ -1550,7 +1700,7 @@ mod tests {
         let _ = std::fs::remove_file(dir.join("settings.json.bad"));
         std::fs::write(&p, b"{\"theme\":\"\xff\",\"sidetone\":7}").unwrap();
         let s = Settings::load_from(&p);
-        assert!(s.sidetone == 7);
+        assert!(s.sidetone == Some(7));
         assert_eq!(std::fs::read(dir.join("settings.json.bad")).unwrap(), b"{\"theme\":\"\xff\",\"sidetone\":7}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1648,8 +1798,8 @@ mod prop_tests {
             any::<bool>(),
             prop::option::of(proptest::collection::vec(any::<char>(), 0..20).prop_map(|cs| PathBuf::from(cs.into_iter().collect::<String>()))),
             any::<f32>().prop_filter("finite", |f| f.is_finite()),
-            any::<u32>(),
-            any::<u32>(),
+            prop::option::of(any::<u32>()),
+            prop::option::of(any::<u32>()),
         )
             .prop_map(
                 |(theme, close_to_tray, notify_dpi, notify_battery, lcd_image, lcd_angle, sidetone, idle_minutes)| Settings {

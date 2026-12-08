@@ -20,6 +20,10 @@ const REPORT: usize = 64;
 const LCD_TOTAL_MEMORY: usize = 24320; // in 1 KiB pages
 const MAX_READ_ATTEMPTS: usize = 12;
 
+/// GIF logical-screen side we accept decoding. The LCDs are at most 640 px, so 4096 is
+/// generous for any real source image; bigger is only ever a crafted or corrupt header.
+const MAX_GIF_SIDE: u32 = 4096;
+
 /// (product id, name, lcd side in px, bulk chunk size)
 const MODELS: &[(u16, &str, u32, usize)] = &[
     (0x3008, "NZXT Kraken Z", 320, 512),
@@ -119,30 +123,7 @@ impl Kraken {
 
     /// Show an animated GIF, every frame rotated clockwise by `angle` degrees.
     pub fn show_gif(&self, path: &Path, angle: f32) -> Result<()> {
-        use image::AnimationDecoder;
-        use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
-        let file = std::io::BufReader::new(std::fs::File::open(path)?);
-        // Decode one frame at a time so a huge GIF can't be pulled into RAM whole.
-        let frames = GifDecoder::new(file)?.into_frames();
-        // Encode into a sink that fails as soon as the size passes the LCD limit, so a
-        // GIF with thousands of frames aborts mid-encode instead of growing without bound.
-        let mut out = LimitedWriter::default();
-        {
-            let mut enc = GifEncoder::new_with_speed(&mut out, 10);
-            enc.set_repeat(Repeat::Infinite)?;
-            for f in frames {
-                let f = f?;
-                let delay = f.delay();
-                let img = self.prepare(f.into_buffer(), angle);
-                enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay))?;
-            }
-        }
-        let out = out.buf;
-        ensure!(
-            out.len() / 1000 < LCD_TOTAL_MEMORY,
-            "GIF is {} MB after resizing; the LCD holds 24 MB",
-            out.len() / 1_000_000
-        );
+        let out = gif_for_lcd(path, self.side, angle)?;
         self.send(&out, 0x01)
     }
 
@@ -258,8 +239,52 @@ fn prepared(img: RgbaImage, side: u32, angle: f32) -> RgbaImage {
     )
 }
 
+/// Decode `path` frame by frame and re-encode it for the LCD (`side` px, rotated clockwise
+/// by `angle`), failing as soon as the encoded size passes the LCD limit. Free function
+/// (not a method) so tests can run it without hardware.
+///
+/// `GifDecoder::new` alone sets `Limits::no_limits()`, and the frame iterator then
+/// allocates a full canvas of the GIF's logical screen size — a header claiming
+/// 65535×65535 in a few dozen bytes would allocate ~17 GB and abort the process (a failed
+/// allocation calls `handle_alloc_error`, which `catch_unwind` can't catch). The limits
+/// below make that a clean error: the 512 MiB `max_alloc` caps every buffer, and the
+/// per-side cap rejects the crafted header in `set_limits` before any frame is decoded.
+fn gif_for_lcd(path: &Path, side: u32, angle: f32) -> Result<Vec<u8>> {
+    use image::AnimationDecoder;
+    use image::ImageDecoder;
+    use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut dec = GifDecoder::new(file)?;
+    let mut limits = image::Limits::default(); // max_alloc: 512 MiB
+    limits.max_image_width = Some(MAX_GIF_SIDE);
+    limits.max_image_height = Some(MAX_GIF_SIDE);
+    dec.set_limits(limits)?;
+    // Decode one frame at a time so a huge GIF can't be pulled into RAM whole.
+    let frames = dec.into_frames();
+    // Encode into a sink that fails as soon as the size passes the LCD limit, so a
+    // GIF with thousands of frames aborts mid-encode instead of growing without bound.
+    let mut out = LimitedWriter::default();
+    {
+        let mut enc = GifEncoder::new_with_speed(&mut out, 10);
+        enc.set_repeat(Repeat::Infinite)?;
+        for f in frames {
+            let f = f?;
+            let delay = f.delay();
+            let img = prepared(f.into_buffer(), side, angle);
+            enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay))?;
+        }
+    }
+    let out = out.buf;
+    ensure!(
+        out.len() / 1000 < LCD_TOTAL_MEMORY,
+        "GIF is {} MB after resizing; the LCD holds 24 MB",
+        out.len() / 1_000_000
+    );
+    Ok(out)
+}
+
 /// `Write` sink for the re-encoded GIF: keeps the bytes and fails once the encoded size
-/// passes the LCD limit (same math as the final check in `show_gif`), so a huge GIF
+/// passes the LCD limit (same math as the final check in `gif_for_lcd`), so a huge GIF
 /// aborts mid-encode instead of growing the buffer without bound.
 #[derive(Default)]
 struct LimitedWriter {
@@ -466,6 +491,77 @@ mod tests {
         assert!(prepared(img.clone(), 32, 360.0) == plain);
         assert!(prepared(img.clone(), 32, 390.0) == prepared(img.clone(), 32, 30.0));
         assert!(prepared(img.clone(), 32, -90.0) == prepared(img.clone(), 32, 270.0));
+    }
+
+    /// Encode `frames` as a real GIF in memory (GifEncoder writes a correct header).
+    fn encode_gif(frames: &[(u32, u32, image::Rgba<u8>)]) -> Vec<u8> {
+        use image::codecs::gif::GifEncoder;
+        let mut out = Vec::new();
+        let mut enc = GifEncoder::new_with_speed(&mut out, 10);
+        for (w, h, px) in frames {
+            let img = RgbaImage::from_pixel(*w, *h, *px);
+            enc.encode_frame(image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(100, 1)))
+                .unwrap();
+        }
+        drop(enc); // end the borrow of `out` before returning it
+        out
+    }
+
+    /// Overwrite the logical screen size in a GIF header (bytes 6..10, u16 LE each).
+    fn with_logical_screen(mut gif: Vec<u8>, w: u16, h: u16) -> Vec<u8> {
+        gif[6..8].copy_from_slice(&w.to_le_bytes());
+        gif[8..10].copy_from_slice(&h.to_le_bytes());
+        gif
+    }
+
+    #[test]
+    fn a_crafted_gif_header_fails_cleanly_instead_of_allocating_gigabytes() {
+        // a 1×1 GIF whose header claims a 65535×65535 logical screen: with no decoder
+        // limits the frame iterator would allocate ~17 GB (65535²·4) and abort the process
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-gif-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("crafted.gif");
+        let gif = with_logical_screen(encode_gif(&[(1, 1, image::Rgba([255, 0, 0, 255]))]), 0xFFFF, 0xFFFF);
+        assert!(gif.len() < 100, "the crafted file stays tiny: {} bytes", gif.len());
+        std::fs::write(&p, &gif).unwrap();
+        let e = gif_for_lcd(&p, 64, 0.0).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("limit"), "a clean limit error, got: {msg}");
+        // just past the accepted side is rejected; exactly at it still decodes
+        let small = encode_gif(&[(2, 2, image::Rgba([0, 255, 0, 255]))]);
+        std::fs::write(&p, with_logical_screen(small.clone(), MAX_GIF_SIDE as u16 + 1, 10)).unwrap();
+        assert!(gif_for_lcd(&p, 64, 0.0).is_err(), "over the side cap");
+        std::fs::write(&p, with_logical_screen(small, MAX_GIF_SIDE as u16, 10)).unwrap();
+        assert!(gif_for_lcd(&p, 64, 0.0).is_ok(), "at the side cap");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_small_gif_round_trips_through_gif_for_lcd() {
+        use image::AnimationDecoder;
+        use image::ImageDecoder;
+        use image::codecs::gif::GifDecoder;
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-gif2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("small.gif");
+        std::fs::write(
+            &p,
+            encode_gif(&[(4, 3, image::Rgba([200, 100, 50, 255])), (5, 2, image::Rgba([10, 20, 30, 255]))]),
+        )
+        .unwrap();
+        let out = gif_for_lcd(&p, 32, 0.0).expect("a small GIF encodes fine");
+        // what came out is a valid GIF with both frames, resized to the LCD side
+        let mut dec = GifDecoder::new(std::io::BufReader::new(std::io::Cursor::new(&out))).unwrap();
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_GIF_SIDE);
+        limits.max_image_height = Some(MAX_GIF_SIDE);
+        dec.set_limits(limits).unwrap();
+        let frames: Vec<_> = dec.into_frames().collect::<Result<_, _>>().unwrap();
+        assert_eq!(frames.len(), 2);
+        for f in &frames {
+            assert_eq!(f.buffer().dimensions(), (32, 32), "every frame is resized to the LCD side");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
