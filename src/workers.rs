@@ -835,10 +835,12 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
 
 // ---------------------------------------------------------------- headset
 
-/// How often the headset worker re-polls headsetcontrol while idle. Short on purpose: a
-/// power cycle that starts and ends between two polls leaves no trace in the snapshots
-/// (`came_back` can only see a poll that catches the headset Missing or Off), so the blind
-/// window is one poll gap. 5 s here is the same order as the mic worker's 3 s amixer poll.
+/// Poll cadence for the headset worker: one headsetcontrol sample every HEADSET_POLL,
+/// measured as a fixed deadline (the receive timeout waits only for the remaining slice),
+/// so device I/O doesn't stretch the gap. Short on purpose: a power cycle that starts and
+/// ends between two polls leaves no trace in the snapshots (`came_back` can only see a poll
+/// that catches the headset Missing or Off), so the blind window is one poll gap. 5 s here
+/// is the same order as the mic worker's 3 s amixer poll.
 const HEADSET_POLL: Duration = Duration::from_secs(5);
 
 /// The low-battery warning decision: (notify now, new warned flag). Warn once at 15% or
@@ -856,6 +858,10 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
     let mut was_ok = false;
     let mut was_off = false;
+    // fixed poll cadence: the receive timeout is only the remaining slice of HEADSET_POLL,
+    // so the device I/O above (headsetcontrol, upower) doesn't stretch the gap between
+    // polls and with it the blind window for a between-polls power cycle
+    let mut next_poll = Instant::now() + HEADSET_POLL;
     loop {
         let dev = match audio::headset() {
             Ok(Some(h)) => Dev::Ok(h),
@@ -889,12 +895,13 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
             s.batteries = batteries;
         });
 
-        match rx.recv_timeout(HEADSET_POLL) {
+        match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
             Ok(HeadsetCmd::Sidetone(v, prev)) => set_or_revert(&st, &ctx, "-s", v, prev, |s| &mut s.sidetone, "Sidetone set"),
             Ok(HeadsetCmd::Idle(v, prev)) => set_or_revert(&st, &ctx, "-i", v, prev, |s| &mut s.idle_minutes, "Auto-off set"),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        next_poll = Instant::now() + HEADSET_POLL;
     }
 }
 
