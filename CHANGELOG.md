@@ -24,17 +24,20 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - After a hardware profile switch on the mouse, the DPI readouts (pop-up, "now" pill,
   tray row, mouse page, profile highlight) no longer use the previous profile: they
   follow the profile the mouse itself reports over HID++.
-- Sidetone and auto power-off are now re-sent to the headset when it reconnects (or at
-  startup), but only when the user actually set them, so a fresh install no longer risks
-  pushing default values onto the headset. A rejected change reverts to the last value the
-  headset confirmed, but only while it is still the newest slider edit for that setting
-  (each save carries a per-field sequence number), so a queued value that repeats an older
-  one can't revert a newer edit. The reconnect re-send uses the confirmed values, not a
-  still-pending edit — the queued command for that edit re-sends it itself — and the
-  confirmed values are kept in app state seeded once at startup, so a crashed-and-restarted
-  headset worker keeps them instead of mistaking a pending edit for a confirmed one.
-  Migration note: settings files written by
-  0.1.0-alpha.6 always contain plain `sidetone`/`idle_minutes` values (its defaults 0 and
-  10 min included, saved whenever anything changed), and those load as "set" — so after
-  upgrading, the app re-sends 0 / 10 min at startup and on every detected reconnect (the
-  values stay "set"), even if you never touched those sliders.
+- Sidetone and auto power-off are now re-sent to the headset on a detected reconnect
+  (startup counts, and so does a poll that catches the headset missing or listed-but-off;
+  a power cycle that starts and ends entirely between two polls that both see a live
+  headset is not detected), but only when the user actually set them, so a fresh install
+  no longer risks pushing default values onto the headset. A rejected change reverts to
+  the last value the headset confirmed, but only while it is still the newest slider edit
+  for that setting (each save carries a per-field sequence number), so a queued value that
+  repeats an older one can't revert a newer edit. The reconnect re-send uses the confirmed
+  values, not a still-pending edit — the queued command for that edit re-sends it itself —
+  and the confirmed values are kept in app state seeded once at startup, so a
+  crashed-and-restarted headset worker keeps them instead of mistaking a pending edit for a
+  confirmed one. Migration note: settings files written by 0.1.0-alpha.6 always contain
+  plain `sidetone`/`idle_minutes` values (its defaults 0 and 10 min included, saved
+  whenever anything changed), and those load as "set" — so after upgrading, the app
+  re-sends the saved values at startup and on every detected reconnect (the values stay
+  "set"): 0 / 10 min when those were what alpha.6 saved, or your own values (e.g. sidetone
+  64, auto-off 30 min) when you had set them, even if you never touched those sliders.
