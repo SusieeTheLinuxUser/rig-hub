@@ -26,7 +26,11 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
   follow the profile the mouse itself reports over HID++.
 - Sidetone and auto power-off are now re-sent to the headset when it reconnects (or at
   startup), but only when the user actually set them, so a fresh install no longer risks
-  pushing default values onto the headset. Migration note: settings files written by
+  pushing default values onto the headset. A rejected change reverts to the last value the
+  headset confirmed, but only while it is still the newest slider edit for that setting
+  (each save carries a per-field sequence number), so a queued value that repeats an older
+  one can't revert a newer edit. The reconnect re-send uses the confirmed values, not a
+  still-pending edit — the queued command for that edit re-sends it itself. Migration note: settings files written by
   0.1.0-alpha.6 always contain plain `sidetone`/`idle_minutes` values (its defaults 0 and
   10 min included, saved whenever anything changed), and those load as "set" — so after
   upgrading, the app re-sends 0 / 10 min at startup and on every detected reconnect (the

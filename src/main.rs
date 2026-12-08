@@ -1507,9 +1507,12 @@ impl App {
                 // None (never set) shows the headset's own default; setting it records Some(v)
                 let cur = s.sidetone.unwrap_or(workers::DEFAULT_SIDETONE);
                 if let Some(v) = live_slider(ui, "sidetone", cur, 0..=128, |v| if v == 0 { "off".into() } else { format!("{}%", v * 100 / 128) }) {
-                    // the worker reverts to the last confirmed value if the headset rejects it
+                    // the worker reverts to the last confirmed value if the headset rejects
+                    // it — but only while this is still the newest edit (the seq)
+                    st.sidetone_seq += 1;
+                    let seq = st.sidetone_seq;
                     s.sidetone = Some(v);
-                    let _ = self.w.headset.send(HeadsetCmd::Sidetone(v));
+                    let _ = self.w.headset.send(HeadsetCmd::Sidetone(seq, v));
                 }
             });
         }
@@ -1518,8 +1521,10 @@ impl App {
                 ui.label(RichText::new("Turn the headset off after this long without sound.").color(p.sub));
                 let cur = s.idle_minutes.unwrap_or(workers::DEFAULT_IDLE_MINUTES);
                 if let Some(v) = live_slider(ui, "idle", cur, 0..=90, |v| if v == 0 { "never".into() } else { format!("{v} min") }) {
+                    st.idle_seq += 1;
+                    let seq = st.idle_seq;
                     s.idle_minutes = Some(v);
-                    let _ = self.w.headset.send(HeadsetCmd::Idle(v));
+                    let _ = self.w.headset.send(HeadsetCmd::Idle(seq, v));
                 }
             });
         }
