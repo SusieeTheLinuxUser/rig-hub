@@ -699,7 +699,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             match rb.load() {
                 Ok(m) => {
                     // a different mouse invalidates the (sample, resolved profile) pair
-                    if calib.reloaded(&m.path) {
+                    if let CalibAction::ClearHidProfile = calib.apply(None, HidEvent::Reloaded(m.path.clone())) {
                         update(&st, &ctx, |s| s.hid_profile = None);
                     }
                     if hidpp.is_none() {
@@ -719,7 +719,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     // later succeeds with a different device path invalidates it above
                     missing(format!("{e:#}"));
                     hidpp = None; // ratbagd may pick a different mouse next time
-                    calib.reload_failed();
+                    calib.apply(None, HidEvent::ReloadFailed);
                     retry_at = Some(Instant::now() + Duration::from_secs(5));
                 }
             }
@@ -748,8 +748,10 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 });
                 report(&st, &ctx, r, "Saved to the mouse");
                 reload = true;
-                if rebaseline_after_command(&cmd, ok) {
-                    calib.rebaselined();
+                if rebaseline_after_command(&cmd, ok)
+                    && let CalibAction::ClearHidProfile = calib.apply(None, HidEvent::Rebaselined)
+                {
+                    update(&st, &ctx, |s| s.hid_profile = None);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -762,12 +764,12 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             (Ok(p), Ok(s)) => (p, s),
             _ => {
                 // A failed read is usually transient (device asleep): reopen on the next
-                // reload. KEEP the calibration pair — clearing it here would make the first
-                // recovered reading a fresh baseline, and the next hardware switch would
-                // then anchor at ratbagd's stale IsActive and resolve to the wrong profile.
+                // reload. The calibration branch keeps the pair — clearing it here would make
+                // the first recovered reading a fresh baseline, and the next hardware switch
+                // would anchor at ratbagd's stale IsActive and resolve to the wrong profile.
                 hidpp = None;
                 reload = true;
-                calib.read_failed();
+                calib.apply(None, HidEvent::ReadFailed);
                 // fall back to ratbagd's active stage until HID++ reads again
                 update(&st, &ctx, |s| s.dpi_stage = None);
                 continue;
@@ -785,25 +787,29 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
         // and the UI picks that profile for the DPI readouts. Each delta is anchored at the
         // previously RESOLVED index (not ratbagd's stale active one), so a second hardware
         // switch moves from the first switch's result, not from the same stale profile again.
-        let changed = {
+        let action = {
             let s = lock_state(&st);
-            match s.mouse.ok() {
-                Some(m) => calib.sample(m, now),
-                None => {
-                    calib.sample = Some(now);
-                    None
-                }
-            }
+            calib.apply(s.mouse.ok(), HidEvent::Reading(now))
         };
-        if let Some(resolved) = changed {
-            update(&st, &ctx, |s| {
-                s.dpi_stage = Some(now.1);
-                s.hid_profile = resolved;
-            });
-            reload = true;
-            continue;
+        match action {
+            CalibAction::SetHidProfile(resolved) => {
+                update(&st, &ctx, |s| {
+                    s.dpi_stage = Some(now.1);
+                    s.hid_profile = resolved;
+                });
+                reload = true;
+                continue;
+            }
+            CalibAction::ClearHidProfile => {
+                update(&st, &ctx, |s| {
+                    s.dpi_stage = Some(now.1);
+                    s.hid_profile = None;
+                });
+            }
+            CalibAction::None => {
+                update(&st, &ctx, |s| s.dpi_stage = Some(now.1));
+            }
         }
-        update(&st, &ctx, |s| s.dpi_stage = Some(now.1));
         if !stage_changed || !lock_state(&st).settings.notify_dpi {
             continue;
         }
@@ -861,6 +867,32 @@ fn resolve_hid_reading(m: &crate::mouse::Mouse, hid_profile: Option<u32>, old: O
     crate::mouse::resolve_profile_change(&m.profiles, anchor, old?.0, now.0)
 }
 
+/// One calibration event from the mouse worker loop. The worker feeds every branch through
+/// `HidCalib::apply`, so tests can drive these exact transitions.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum HidEvent {
+    /// a HID++ read failed (device asleep or unplugged)
+    ReadFailed,
+    /// a ratbagd reload failed
+    ReloadFailed,
+    /// ratbagd reloaded, reporting this device path
+    Reloaded(zbus::OwnedObjectPath),
+    /// a successful UI profile activation (ratbagd's IsActive is the truth again)
+    Rebaselined,
+    /// a HID++ reading (profile, stage)
+    Reading((u16, u8)),
+}
+
+/// What the worker should mirror into State after an event.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum CalibAction {
+    None,
+    ClearHidProfile,
+    SetHidProfile(Option<u32>),
+}
+
 /// The HID++ calibration: the last (profile, stage) sample the mouse reported, the device
 /// it belongs to, and the ratbag profile index the sample resolved to (mirrored into
 /// State.hid_profile for the UI). Transient failures — a failed HID++ read, a failed
@@ -879,42 +911,39 @@ struct HidCalib {
 
 #[cfg(target_os = "linux")]
 impl HidCalib {
-    /// A HID++ read failed (device asleep or unplugged): transient — the pair is kept.
-    fn read_failed(&mut self) {}
-
-    /// A ratbagd reload failed: transient — the pair is kept.
-    fn reload_failed(&mut self) {}
-
-    /// ratbagd reloaded and reports device `path`: discard the pair if it belongs to a
-    /// different device. Returns true when the pair was discarded.
-    fn reloaded(&mut self, path: &zbus::OwnedObjectPath) -> bool {
-        let discard = self.sample.is_some() && self.device.as_ref() != Some(path);
-        if discard {
-            self.sample = None;
-            self.resolved = None;
-        }
-        self.device = Some(path.clone());
-        discard
-    }
-
-    /// A successful UI profile activation: ratbagd's IsActive is the truth again — drop the pair.
-    fn rebaselined(&mut self) {
-        self.sample = None;
-        self.resolved = None;
-    }
-
-    /// Store a new HID++ reading. If the profile changed, resolve it against the pair
-    /// (anchored at the previously resolved index) and return the new resolved index:
-    /// Some(Some(i)) on success, Some(None) when resolution failed, None when the reading
-    /// did not change the profile.
-    fn sample(&mut self, m: &crate::mouse::Mouse, now: (u16, u8)) -> Option<Option<u32>> {
-        let old = self.sample.replace(now);
-        if old.is_some_and(|o| o.0 != now.0) {
-            let r = resolve_hid_reading(m, self.resolved, old, now);
-            self.resolved = r;
-            Some(r)
-        } else {
-            None
+    /// Apply one worker event — the complete state transition for that branch.
+    fn apply(&mut self, m: Option<&crate::mouse::Mouse>, ev: HidEvent) -> CalibAction {
+        match ev {
+            // transient failures: the complete transition is "keep the pair, no action"
+            HidEvent::ReadFailed | HidEvent::ReloadFailed => CalibAction::None,
+            HidEvent::Reloaded(path) => {
+                let discard = self.sample.is_some() && self.device.as_ref() != Some(&path);
+                if discard {
+                    self.sample = None;
+                    self.resolved = None;
+                }
+                self.device = Some(path);
+                if discard { CalibAction::ClearHidProfile } else { CalibAction::None }
+            }
+            HidEvent::Rebaselined => {
+                self.sample = None;
+                self.resolved = None;
+                CalibAction::ClearHidProfile
+            }
+            HidEvent::Reading(now) => {
+                if self.sample == Some(now) {
+                    return CalibAction::None; // unchanged reading (e.g. first after a failure)
+                }
+                let old = self.sample.replace(now);
+                match (old, m) {
+                    (Some(o), Some(m)) if o.0 != now.0 => {
+                        let r = resolve_hid_reading(m, self.resolved, old, now);
+                        self.resolved = r;
+                        CalibAction::SetHidProfile(r)
+                    }
+                    _ => CalibAction::None,
+                }
+            }
         }
     }
 }
@@ -1615,35 +1644,39 @@ mod tests {
                 })
                 .collect(),
         };
+        // drive the exact events the worker branches feed into apply()
         let mut c = HidCalib::default();
-        assert!(!c.reloaded(&dev0), "no sample yet: nothing to invalidate");
-        // the first reading is the baseline (no previous sample: no resolution)
-        assert_eq!(c.sample(&m, (1, 0)), None);
+        let pair = |c: &HidCalib| (c.sample, c.resolved);
+        // reload with no sample yet: nothing to invalidate
+        assert!(matches!(c.apply(None, HidEvent::Reloaded(dev0.clone())), CalibAction::None));
+        // the first reading is the baseline (no previous sample: no resolution, no action)
+        assert!(matches!(c.apply(Some(&m), HidEvent::Reading((1, 0))), CalibAction::None));
         // hardware switch 1 -> 2 with no resolved anchor yet: anchored at stale IsActive 0,
         // resolves to index 1 — that is now the pair (sample (2,0), resolved 1)
-        assert_eq!(c.sample(&m, (2, 0)), Some(Some(1)));
-        // a HID++ read failure, then a ratbagd reload failure: both branches keep the pair
-        c.read_failed();
-        c.reload_failed();
-        assert_eq!(c.sample, Some((2, 0)), "the read/reload failure branches must keep the sample");
-        assert_eq!(c.resolved, Some(1), "... and the resolved index");
-        // the same device reloads: pair kept; the recovered reading (same value) is no change
-        assert!(!c.reloaded(&dev0));
-        assert_eq!(c.sample(&m, (2, 0)), None);
+        assert!(matches!(c.apply(Some(&m), HidEvent::Reading((2, 0))), CalibAction::SetHidProfile(Some(1))));
+        assert_eq!(pair(&c), (Some((2, 0)), Some(1)));
+        // the worker's read-failure branch: transient, pair kept, no State action
+        assert!(matches!(c.apply(None, HidEvent::ReadFailed), CalibAction::None));
+        assert_eq!(pair(&c), (Some((2, 0)), Some(1)), "the read-failure branch must keep the pair");
+        // the worker's reload-failure branch: transient, pair kept
+        assert!(matches!(c.apply(None, HidEvent::ReloadFailed), CalibAction::None));
+        assert_eq!(pair(&c), (Some((2, 0)), Some(1)), "the reload-failure branch must keep the pair");
+        // the same device reloads: pair kept, no clear action; recovered reading is no change
+        assert!(matches!(c.apply(None, HidEvent::Reloaded(dev0.clone())), CalibAction::None));
+        assert!(matches!(c.apply(Some(&m), HidEvent::Reading((2, 0))), CalibAction::None));
+        assert_eq!(pair(&c), (Some((2, 0)), Some(1)));
         // the next switch 2 -> 3 anchors at the RESOLVED index 1 -> index 2 (hardware truth);
-        // had the failures cleared the pair, it would anchor at stale IsActive 0 -> index 1
-        assert_eq!(c.sample(&m, (3, 0)), Some(Some(2)));
-        // a different device reloads: the pair is invalidated, the first reading of the new
-        // device is a fresh baseline anchored at IsActive again
-        assert!(c.reloaded(&dev1));
-        assert_eq!(c.sample, None);
-        assert_eq!(c.resolved, None);
-        assert_eq!(c.sample(&m, (2, 0)), None);
-        assert_eq!(c.sample(&m, (3, 0)), Some(Some(1)));
+        // had the failure branches cleared the pair, it would anchor at stale IsActive 0 -> 1
+        assert!(matches!(c.apply(Some(&m), HidEvent::Reading((3, 0))), CalibAction::SetHidProfile(Some(2))));
+        // a different device reloads: pair invalidated and the worker is told to clear hid_profile
+        assert!(matches!(c.apply(None, HidEvent::Reloaded(dev1.clone())), CalibAction::ClearHidProfile));
+        assert_eq!(pair(&c), (None, None));
+        // the new device's first reading is a fresh baseline anchored at IsActive again
+        assert!(matches!(c.apply(Some(&m), HidEvent::Reading((2, 0))), CalibAction::None));
+        assert!(matches!(c.apply(Some(&m), HidEvent::Reading((3, 0))), CalibAction::SetHidProfile(Some(1))));
         // a successful UI profile activation re-baselines the pair
-        c.rebaselined();
-        assert_eq!(c.sample, None);
-        assert_eq!(c.resolved, None);
+        assert!(matches!(c.apply(None, HidEvent::Rebaselined), CalibAction::ClearHidProfile));
+        assert_eq!(pair(&c), (None, None));
     }
 
     #[cfg(target_os = "linux")]
