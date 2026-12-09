@@ -601,17 +601,15 @@ impl App {
         let w = workers::spawn(st.clone(), repaint.clone());
         let (tx, tray_rx) = channel();
         #[cfg(unix)]
-        let instance_lock = instance
-            .map(|(l, lock)| {
-                let (tx, ctx) = (tx.clone(), repaint.clone());
-                std::thread::spawn(move || {
-                    for conn in l.incoming() {
-                        instance_poke(&tx, &ctx, conn);
-                    }
-                });
-                lock
-            })
-            .flatten();
+        let instance_lock = instance.and_then(|(l, lock)| {
+            let (tx, ctx) = (tx.clone(), repaint.clone());
+            std::thread::spawn(move || {
+                for conn in l.incoming() {
+                    instance_poke(&tx, &ctx, conn);
+                }
+            });
+            lock
+        });
         Self {
             // test runs stay out of the tray and the widget's status file
             tray: screenshot.is_none().then(|| Tray::new(&repaint, tx)).flatten(),
