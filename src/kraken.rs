@@ -52,9 +52,10 @@ pub struct Status {
     pub fan_pct: Option<f32>,
 }
 
-/// An LCD upload outcome. `wiped` is set when the device's LCD memory was wiped (LCD
-/// switched to the liquid screen, every stored image deleted) and the upload then failed:
-/// the LCD no longer shows the old image, so the UI must forget it too.
+/// An LCD upload outcome. `wiped` is set as soon as the LCD was switched to the liquid
+/// screen (the display no longer shows the old image — even if a later bucket deletion
+/// failed and the wipe is incomplete) and the upload then failed: the UI must forget the
+/// old image either way.
 pub struct Upload {
     pub r: Result<()>,
     pub wiped: bool,
@@ -66,6 +67,35 @@ pub struct Kraken {
     chunk: usize,
     hid: HidDevice,
     pid: u16,
+    /// firmware major, read at open for the one model that needs it (0x300E);
+    /// None = unknown (read failed): keep the legacy path
+    fw_major: Option<u8>,
+}
+
+/// Firmware major from a firmware-info reply: request [0x10, 0x01] is answered by
+/// [0x11, 0x01] with the version at bytes 0x11..0x14 (liquidctl `parse_firm_info`).
+fn fw_major_from_report(report: &[u8; REPORT]) -> u8 {
+    report[0x11]
+}
+
+/// liquidctl gates only the Kraken 2023 (0x300E) running firmware 2.x away from the
+/// legacy bucket transfer: there it fails with `missing messages (attempts=12, missing=1)`,
+/// and GIF uploads are unsupported outright (liquidctl issue #631). The 2023 Elite
+/// (0x300C) and the 2024 models are not affected.
+fn fw2_legacy_lcd_broken(pid: u16, fw_major: u8) -> bool {
+    pid == 0x300E && fw_major == 2
+}
+
+/// Why an LCD upload must refuse before sending anything, if so.
+fn upload_gate(pid: u16, fw_major: Option<u8>, gif: bool) -> Option<anyhow::Error> {
+    match fw_major {
+        Some(fw) if fw2_legacy_lcd_broken(pid, fw) => Some(anyhow::Error::msg(if gif {
+            "Kraken 2023 firmware 2.x does not support GIF uploads (liquidctl issue #631); refusing before sending anything"
+        } else {
+            "Kraken 2023 firmware 2.x needs a different LCD image transfer path (liquidctl issue #631); refusing before sending anything over the legacy protocol"
+        })),
+        _ => None,
+    }
 }
 
 impl Kraken {
@@ -80,7 +110,15 @@ impl Kraken {
                 MODELS.iter().find(|m| m.0 == info.product_id())
             {
                 let hid = info.open_device(api).with_context(|| format!("found {name} but can't open it"))?;
-                return Ok(Some(Self { name, side, chunk, hid, pid }));
+                let mut k = Self { name, side, chunk, hid, pid, fw_major: None };
+                if pid == 0x300E {
+                    // detect firmware 2.x, which liquidctl keeps off the legacy LCD path;
+                    // a failed read leaves it unknown and the legacy path stays in use
+                    if let Ok(fw) = k.transact(&[0x10, 0x01]) {
+                        k.fw_major = Some(fw_major_from_report(&fw));
+                    }
+                }
+                return Ok(Some(k));
             }
         }
         Ok(None)
@@ -134,6 +172,10 @@ impl Kraken {
 
     /// Show a still image, rotated clockwise by `angle` degrees.
     pub fn show_image(&self, path: &Path, angle: f32) -> Upload {
+        // refuse before any device I/O when this firmware can't take the legacy path
+        if let Some(e) = upload_gate(self.pid, self.fw_major, false) {
+            return Upload { r: Err(e), wiped: false };
+        }
         match image::open(path).with_context(|| format!("open {}", path.display())) {
             Ok(img) => {
                 let frame = self.prepare(img.to_rgba8(), angle);
@@ -147,6 +189,10 @@ impl Kraken {
 
     /// Show an animated GIF, every frame rotated clockwise by `angle` degrees.
     pub fn show_gif(&self, path: &Path, angle: f32) -> Upload {
+        // GIFs must never run over the legacy path on firmware 2.x: refuse up front
+        if let Some(e) = upload_gate(self.pid, self.fw_major, true) {
+            return Upload { r: Err(e), wiped: false };
+        }
         match gif_for_lcd(path, self.side, angle) {
             Ok(out) => self.send(&out, 0x01),
             Err(e) => Upload { r: Err(e), wiped: false },
@@ -186,8 +232,15 @@ impl Kraken {
             let start = match memory_offset(&buckets, index as usize, pages) {
                 Some(start) => start,
                 None => {
-                    self.delete_all_buckets()?;
-                    wiped = true; // the LCD now shows liquid and every stored image is gone
+                    // The liquid-mode switch invalidates the display immediately: the old
+                    // image is gone from the LCD even if a later bucket deletion fails, so
+                    // report the invalidation now and keep it through the error. (Device
+                    // command order unchanged: switch to liquid first, then the deletions.)
+                    ensure_taken(self.switch_bucket(0, 0x02), "switch to liquid mode")?;
+                    wiped = true;
+                    self.delete_all_buckets().map_err(|e| {
+                        e.context("the LCD was switched to the liquid screen, but not every stored image could be deleted")
+                    })?;
                     index = 0;
                     [0, 0]
                 }
@@ -232,8 +285,9 @@ impl Kraken {
         Ok(self.transact(&[0x32, 0x02, index])?[14] == 1)
     }
 
+    /// Delete every stored image. The caller switches to liquid mode first (that switch
+    /// is what invalidates the display); this only removes the buckets.
     fn delete_all_buckets(&self) -> Result<()> {
-        ensure_taken(self.switch_bucket(0, 0x02), "switch to liquid mode")?;
         for i in 0..16 {
             // a slot that refuses to delete keeps its old offset/size; the wipe must fail
             // instead of letting the next upload be written over it
@@ -471,6 +525,31 @@ fn present_in(mut devs: impl Iterator<Item = (u16, u16)>, pid: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firmware2_kraken2023_is_gated_off_the_legacy_lcd_path() {
+        // liquidctl gates only 0x300E on firmware major 2 (issue #631)
+        assert!(fw2_legacy_lcd_broken(0x300E, 2));
+        assert!(!fw2_legacy_lcd_broken(0x300E, 1));
+        assert!(!fw2_legacy_lcd_broken(0x300C, 2), "the 2023 Elite is not affected");
+        assert!(!fw2_legacy_lcd_broken(0x3012, 2), "the 2024 Elite is not affected");
+        // firmware-info reply: [0x11, 0x01] prefix, version bytes at 0x11..0x14
+        let mut rep = [0u8; REPORT];
+        rep[0] = 0x11;
+        rep[1] = 0x01;
+        rep[0x11] = 2;
+        rep[0x12] = 0;
+        rep[0x13] = 9;
+        assert_eq!(fw_major_from_report(&rep), 2);
+        // the gate refuses before anything is sent: GIF with liquidctl's own reasoning
+        let gif = upload_gate(0x300E, Some(2), true).unwrap();
+        assert!(format!("{gif}").contains("GIF"), "{gif}");
+        let img = upload_gate(0x300E, Some(2), false).unwrap();
+        assert!(format!("{img}").contains("legacy"), "{img}");
+        assert!(upload_gate(0x300E, Some(1), true).is_none());
+        assert!(upload_gate(0x300E, None, true).is_none(), "unknown firmware (read failed): keep the legacy path");
+        assert!(upload_gate(0x300C, Some(2), false).is_none());
+    }
 
     #[test]
     fn a_refused_command_is_an_error_not_a_silent_success() {

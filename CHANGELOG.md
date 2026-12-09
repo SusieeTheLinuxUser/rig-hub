@@ -23,6 +23,16 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
   "not connected" toast re-locks State.
 - A refused second launch now pokes the running instance's socket before exiting, so a
   window hidden in the tray is shown again instead of staying hidden.
+- A lock file that cannot be opened at all (e.g. a read-only runtime dir) is no longer
+  mistaken for a running instance: startup continues without the flock, best effort,
+  instead of exiting without showing a window.
+- An LCD upload that switches the display to the liquid screen but then fails (e.g. a
+  bucket deletion refuses) now reports the display invalidation immediately — the UI
+  forgets the old image and the error says the screen was switched but the wipe may be
+  incomplete — instead of claiming the old image is still shown.
+- Kraken 2023 (0x300E) units on firmware 2.x now refuse LCD uploads up front with an
+  explicit error (GIFs are unsupported there entirely, per liquidctl issue #631) instead
+  of failing mid-transfer over the legacy bucket protocol.
 
 ## [0.1.0-alpha.7]
 

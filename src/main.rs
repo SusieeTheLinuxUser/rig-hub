@@ -89,8 +89,10 @@ fn setup_fonts(ctx: &egui::Context) {
 }
 
 /// One window only: a second launch pokes the running app to show itself and exits.
+/// The held lock file is `None` when it couldn't be opened (e.g. a read-only runtime
+/// dir): the app then runs without an flock, best effort, like on Windows.
 #[cfg(unix)]
-fn single_instance() -> Result<Option<(std::os::unix::net::UnixListener, std::fs::File)>, ()> {
+fn single_instance() -> Result<Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>, ()> {
     lock_socket(&socket_path())
 }
 
@@ -111,9 +113,11 @@ fn socket_path_in(private: Option<PathBuf>, temp: PathBuf) -> PathBuf {
 /// one winner even when two launches race (the old remove+bind alone could let both through
 /// and leave the first instance unreachable); the socket itself is what a second launch
 /// pokes to make the first show its window. The returned File holds the lock for the
-/// app's lifetime.
+/// app's lifetime — but only if the lock file could be opened; a lock-file open failure
+/// (e.g. a read-only runtime dir) is not a running instance, so startup then continues
+/// without the flock, best effort.
 #[cfg(unix)]
-fn lock_socket(path: &Path) -> Result<Option<(std::os::unix::net::UnixListener, std::fs::File)>, ()> {
+fn lock_socket(path: &Path) -> Result<Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>, ()> {
     use std::os::unix::net::{UnixListener, UnixStream};
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -124,14 +128,17 @@ fn lock_socket(path: &Path) -> Result<Option<(std::os::unix::net::UnixListener, 
         .ok();
     match lock.as_ref() {
         Some(f) if f.try_lock().is_ok() => {}
-        _ => {
-            // another instance holds the lock: poke its socket first, so it shows its
-            // window (even when hidden in the tray) before this launch exits
+        Some(_) => {
+            // the lock file opened but is held: another instance — poke its socket
+            // first, so it shows its window (even when hidden in the tray) before exit
             let _ = UnixStream::connect(path);
             return Err(());
         }
+        // The lock file itself couldn't be opened (e.g. a read-only runtime dir): no
+        // flock is possible, so this is NOT a running instance — fall through to
+        // socket-only detection and start anyway, best effort (as on Windows)
+        None => {}
     }
-    let lock = lock.unwrap();
     if UnixStream::connect(path).is_ok() {
         return Err(()); // a live instance (e.g. an older build without the lock file): poke it
     }
@@ -581,7 +588,7 @@ impl App {
         cc: &eframe::CreationContext,
         page: Page,
         screenshot: Option<PathBuf>,
-        #[cfg(unix)] instance: Option<(std::os::unix::net::UnixListener, std::fs::File)>,
+        #[cfg(unix)] instance: Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>,
     ) -> Self {
         let ctx = &cc.egui_ctx;
         setup_fonts(ctx);
@@ -594,15 +601,17 @@ impl App {
         let w = workers::spawn(st.clone(), repaint.clone());
         let (tx, tray_rx) = channel();
         #[cfg(unix)]
-        let instance_lock = instance.map(|(l, lock)| {
-            let (tx, ctx) = (tx.clone(), repaint.clone());
-            std::thread::spawn(move || {
-                for conn in l.incoming() {
-                    instance_poke(&tx, &ctx, conn);
-                }
-            });
-            lock
-        });
+        let instance_lock = instance
+            .map(|(l, lock)| {
+                let (tx, ctx) = (tx.clone(), repaint.clone());
+                std::thread::spawn(move || {
+                    for conn in l.incoming() {
+                        instance_poke(&tx, &ctx, conn);
+                    }
+                });
+                lock
+            })
+            .flatten();
         Self {
             // test runs stay out of the tray and the widget's status file
             tray: screenshot.is_none().then(|| Tray::new(&repaint, tx)).flatten(),
@@ -2012,6 +2021,19 @@ mod tests {
         assert!(poked, "the refused second launch must poke the socket, or a tray-hidden window stays hidden");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&lock);
+    }
+
+    #[test]
+    fn a_lock_file_that_cannot_be_opened_is_not_a_running_instance() {
+        // e.g. a read-only runtime dir: opening rig-hub.lock fails while no instance runs —
+        // startup must continue best-effort (no flock), not exit as if one were running.
+        // A parent dir that doesn't exist makes the lock open, the socket connect and the
+        // bind all fail, without needing special permissions.
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-nodir-{}", std::process::id()));
+        let path = dir.join("rig-hub.sock");
+        assert!(!dir.exists());
+        let r = super::lock_socket(&path).unwrap();
+        assert!(r.is_none(), "no lock file and no live socket: start without the guard");
     }
 
     #[test]

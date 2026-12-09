@@ -632,7 +632,9 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                 });
                 r.map(|()| "LCD updated").map_err(|e| {
                     if wiped {
-                        anyhow::anyhow!("{e:#} — the LCD memory was wiped, so it now shows the liquid temperature screen")
+                        // the liquid-mode switch already invalidated the display; the error
+                        // itself says whether every stored image was also deleted
+                        anyhow::anyhow!("{e:#} — the LCD was switched to the liquid screen, so the previous image is no longer shown")
                     } else {
                         e
                     }
