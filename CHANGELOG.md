@@ -8,6 +8,13 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ## [Unreleased]
 
+### Fixed
+
+- The DPI stage "Use now" button now reads the click from the button's own response — the
+  enclosing scope only senses hover, so the click never registered before. Clicking the
+  already-shown profile in the picker now re-sends the activation too, so after a HID++
+  hardware profile switch the shown profile can be clicked to make ratbagd agree with it.
+
 ## [0.1.0-alpha.7]
 
 ### Changed

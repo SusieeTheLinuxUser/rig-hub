@@ -1254,6 +1254,25 @@ fn capture_target_matches(capture: Option<(u32, usize)>, profile: u32, button: u
     capture == Some((profile, button))
 }
 
+/// One profile pill in the picker. Clicking the already-shown profile still counts:
+/// after a HID++ hardware switch, re-activating the shown profile is how ratbagd is
+/// made to agree with it.
+#[cfg(target_os = "linux")]
+fn profile_pill(ui: &mut Ui, on: bool, index: u32) -> egui::Response {
+    ui.selectable_label(on, format!("  {}  ", index + 1))
+}
+
+/// The "Use now" button for a DPI stage. The enclosing scope only senses hover, so the
+/// click is on the button itself — return the button's response, never the scope's.
+#[cfg(target_os = "linux")]
+fn use_now_button(ui: &mut Ui, enabled: bool, disabled_hint: &str) -> egui::Response {
+    let ir = ui.add_enabled_ui(enabled, |ui| ui.small_button("Use now"));
+    if !enabled {
+        let _ = ir.response.on_hover_text(disabled_hint);
+    }
+    ir.inner
+}
+
 /// What the button physically is, so people don't have to guess what "button 6" means.
 #[cfg(target_os = "linux")]
 fn button_name(model: &str, i: u32) -> String {
@@ -1324,7 +1343,7 @@ impl App {
             ui.label(RichText::new("Profile").color(p.sub));
             for prof in &m.profiles {
                 let on = Some(prof.index) == selected;
-                if ui.selectable_label(on, format!("  {}  ", prof.index + 1)).clicked() && !on {
+                if profile_pill(ui, on, prof.index).clicked() {
                     let _ = self.w.mouse.send(MouseCmd::Activate(prof.path.clone(), "Profile"));
                 }
             }
@@ -1466,15 +1485,8 @@ impl App {
                         // is ratbagd's active one; with the HID++-selected profile shown, the
                         // commit would still succeed but the stage would not change — so only
                         // offer "Use now" when both profiles agree
-                        let response = ui
-                            .add_enabled_ui(active_idx == Some(prof.index), |ui| ui.small_button("Use now"))
-                            .response;
-                        let response = if active_idx != Some(prof.index) {
-                            response.on_hover_text("Activate this profile first (click its number in the picker) — a DPI stage can only be activated on the active profile.")
-                        } else {
-                            response
-                        };
-                        if active_idx == Some(prof.index) && response.clicked() {
+                        let enabled = active_idx == Some(prof.index);
+                        if use_now_button(ui, enabled, "Activate this profile first (click its number in the picker) — a DPI stage can only be activated on the active profile.").clicked() {
                             let _ = self.w.mouse.send(MouseCmd::Activate(r.path.clone(), "Resolution"));
                         }
                     }
@@ -2253,6 +2265,74 @@ mod status_tests {
         assert!(!capture_target_matches(Some((1, 4)), 1, 5));
         // ... and not when nothing is being recorded
         assert!(!capture_target_matches(None, 1, 4));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut f: impl FnMut(&mut egui::Ui)) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| f(ui));
+        // headless: no GPU, so just drop the font-atlas delta instead of applying it
+        out.textures_delta.clear();
+    }
+
+    /// Runs hover, press and release at `pos` — building the UI via `f` in every frame,
+    /// since egui hit-tests against the previous frame's widget rects — and returns
+    /// whether the widget built by `f` in the release frame reported the click.
+    #[cfg(target_os = "linux")]
+    fn click_reports(ctx: &egui::Context, pos: egui::Pos2, mut f: impl FnMut(&mut egui::Ui) -> bool) -> bool {
+        let mods = egui::Modifiers::default();
+        let press = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: mods };
+        let release = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: mods };
+        let mut clicked = false;
+        for events in [vec![egui::Event::PointerMoved(pos)], vec![press], vec![release]] {
+            run_frame(ctx, events, |ui| clicked = f(ui));
+        }
+        clicked
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn use_now_click_is_read_from_the_button_not_the_hover_only_scope() {
+        let ctx = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        run_frame(&ctx, vec![], |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                rect = use_now_button(ui, true, "hint").rect;
+            });
+        });
+        assert!(rect.is_positive(), "the button should have a real rect");
+        // enabled: the click registers (reading the scope's response instead — it only
+        // senses hover — would never see it)
+        let clicked = click_reports(&ctx, rect.center(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| use_now_button(ui, true, "hint").clicked()).inner
+        });
+        assert!(clicked, "the button's own response must carry the click");
+        // disabled: the same click must not activate
+        let clicked = click_reports(&ctx, rect.center(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| use_now_button(ui, false, "hint").clicked()).inner
+        });
+        assert!(!clicked, "a disabled Use now must not activate");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clicking_the_already_selected_profile_pill_still_reports_a_click() {
+        let ctx = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        run_frame(&ctx, vec![], |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                rect = profile_pill(ui, true, 0).rect;
+            });
+        });
+        assert!(rect.is_positive());
+        let clicked = click_reports(&ctx, rect.center(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| profile_pill(ui, true, 0).clicked()).inner
+        });
+        assert!(clicked, "clicking the shown profile must still activate it, so a HID++ hardware switch can be reconciled");
     }
 
     #[cfg(target_os = "linux")]
