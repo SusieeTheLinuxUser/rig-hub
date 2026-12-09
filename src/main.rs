@@ -1248,14 +1248,14 @@ fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, s
 
 // ---------------------------------------------------------------- mouse
 
-/// What the button physically is, so people don't have to guess what "button 6" means.
-#[cfg(target_os = "linux")]
 /// A key recording applies only to the (profile, button) where it started; if the HID++
 /// reading moved to another profile meanwhile, the press is dropped, not retargeted.
 fn capture_target_matches(capture: Option<(u32, usize)>, profile: u32, button: usize) -> bool {
     capture == Some((profile, button))
 }
 
+/// What the button physically is, so people don't have to guess what "button 6" means.
+#[cfg(target_os = "linux")]
 fn button_name(model: &str, i: u32) -> String {
     const COMMON: &[&str] = &["Left click", "Right click", "Wheel click", "Back (thumb)", "Forward (thumb)"];
     const G502: &[&str] = &["Sniper (thumb)", "DPI down", "DPI up", "Below the wheel", "Wheel tilt right", "Wheel tilt left"];
