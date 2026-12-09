@@ -533,7 +533,9 @@ struct App {
     tray_rx: Receiver<TrayMsg>,
     diagram: Option<(String, Option<diagram::Diagram>)>, // (model, artwork)
     selected: Option<usize>,
-    capture: bool,
+    /// a key recording in progress, bound to the (profile index, button index) where it
+    /// started — a HID++ profile change meanwhile must not retarget it
+    capture: Option<(u32, usize)>,
     preview: Option<(PathBuf, f32, Option<TextureHandle>)>,
     /// decoded + downscaled once per file version (path + mtime); only the rotation re-runs
     /// when the angle changes
@@ -578,7 +580,7 @@ impl App {
             tray_rx,
             diagram: None,
             selected: None,
-            capture: false,
+            capture: None,
             preview: None,
             preview_base: None,
             draft_angle: None,
@@ -937,7 +939,7 @@ impl App {
         for (page, icon, label, status) in items {
             if nav_item(ui, p, icon, label, self.page == page, status) {
                 self.page = page;
-                self.capture = false;
+                self.capture = None;
             }
         }
 
@@ -1248,6 +1250,12 @@ fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, s
 
 /// What the button physically is, so people don't have to guess what "button 6" means.
 #[cfg(target_os = "linux")]
+/// A key recording applies only to the (profile, button) where it started; if the HID++
+/// reading moved to another profile meanwhile, the press is dropped, not retargeted.
+fn capture_target_matches(capture: Option<(u32, usize)>, profile: u32, button: usize) -> bool {
+    capture == Some((profile, button))
+}
+
 fn button_name(model: &str, i: u32) -> String {
     const COMMON: &[&str] = &["Left click", "Right click", "Wheel click", "Back (thumb)", "Forward (thumb)"];
     const G502: &[&str] = &["Sniper (thumb)", "DPI down", "DPI up", "Below the wheel", "Wheel tilt right", "Wheel tilt left"];
@@ -1311,6 +1319,7 @@ impl App {
         // profile button, so pick the profile the HID++ reading resolved to when there is one
         let stage = st.dpi_stage;
         let selected = m.profile_for(st.hid_profile).map(|p| p.index);
+        let active_idx = m.active().map(|p| p.index);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Profile").color(p.sub));
             for prof in &m.profiles {
@@ -1344,7 +1353,7 @@ impl App {
                     ui.vertical_centered(|ui| {
                         if let Some(i) = art.show(ui, &labels, self.selected, p.accent, p.text, p.sub) {
                             self.selected = Some(i);
-                            self.capture = false;
+                            self.capture = None;
                         }
                     });
                 }
@@ -1355,7 +1364,7 @@ impl App {
                             let sel = self.selected == Some(b.index as usize);
                             if ui.selectable_label(sel, button_name(&model, b.index)).clicked() {
                                 self.selected = Some(b.index as usize);
-                                self.capture = false;
+                                self.capture = None;
                             }
                             ui.label(RichText::new(b.action.label()).color(p.sub));
                             ui.end_row();
@@ -1389,7 +1398,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Or types").color(p.sub));
-                    if self.capture {
+                    if self.capture.is_some() {
                         pill(ui, "Press a key…", p.accent, theme::on(p.accent));
                         let pressed = ui.input(|i| {
                             i.events.iter().find_map(|e| match e {
@@ -1398,14 +1407,19 @@ impl App {
                             })
                         });
                         if let Some(code) = pressed.and_then(keys::from_egui) {
-                            set = Some(Action::Key(code));
-                            self.capture = false;
+                            // apply only if the editor still targets where recording started;
+                            // a HID++ profile switch meanwhile cancels instead of remapping
+                            // the same button index on the other profile
+                            if capture_target_matches(self.capture, prof.index, b.index as usize) {
+                                set = Some(Action::Key(code));
+                            }
+                            self.capture = None;
                         }
                         if ui.button("Cancel").clicked() {
-                            self.capture = false;
+                            self.capture = None;
                         }
                     } else if ui.button("⌨ Record a key").clicked() {
-                        self.capture = true;
+                        self.capture = Some((prof.index, b.index as usize));
                     }
                     egui::ComboBox::from_id_salt("special-keys").selected_text("Media & modifier keys").show_ui(ui, |ui| {
                         for (code, name) in keys::uncapturable() {
@@ -1447,8 +1461,22 @@ impl App {
                     if r.default {
                         ui.label(RichText::new("default").small().color(p.sub));
                     }
-                    if !active && ui.small_button("Use now").clicked() {
-                        let _ = self.w.mouse.send(MouseCmd::Activate(r.path.clone(), "Resolution"));
+                    if !active {
+                        // libratbag applies a resolution's active state only when its profile
+                        // is ratbagd's active one; with the HID++-selected profile shown, the
+                        // commit would still succeed but the stage would not change — so only
+                        // offer "Use now" when both profiles agree
+                        let response = ui
+                            .add_enabled_ui(active_idx == Some(prof.index), |ui| ui.small_button("Use now"))
+                            .response;
+                        let response = if active_idx != Some(prof.index) {
+                            response.on_hover_text("Activate this profile first (click its number in the picker) — a DPI stage can only be activated on the active profile.")
+                        } else {
+                            response
+                        };
+                        if active_idx == Some(prof.index) && response.clicked() {
+                            let _ = self.w.mouse.send(MouseCmd::Activate(r.path.clone(), "Resolution"));
+                        }
                     }
                 });
             }
@@ -2213,6 +2241,18 @@ mod status_tests {
         st.dpi_stage = Some(1);
         st.hid_profile = Some(9);
         assert_eq!(current_dpi(&st), Some(800));
+    }
+
+    #[test]
+    fn a_key_recording_only_applies_to_the_profile_and_button_where_it_started() {
+        // recording button 4 on profile 1 applies there ...
+        assert!(capture_target_matches(Some((1, 4)), 1, 4));
+        // ... but not after a HID++ switch moved the editor to profile 2 ...
+        assert!(!capture_target_matches(Some((1, 4)), 2, 4));
+        // ... and not on another button of the same profile ...
+        assert!(!capture_target_matches(Some((1, 4)), 1, 5));
+        // ... and not when nothing is being recorded
+        assert!(!capture_target_matches(None, 1, 4));
     }
 
     #[cfg(target_os = "linux")]

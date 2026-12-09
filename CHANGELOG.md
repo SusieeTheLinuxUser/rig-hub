@@ -25,7 +25,9 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
   4096×1) can no longer allocate a multi-GB intermediate and abort the app.
 - After a hardware profile switch on the mouse, the DPI readouts (pop-up, "now" pill,
   tray row, mouse page, profile highlight) no longer use the previous profile: they
-  follow the profile the mouse itself reports over HID++.
+  follow the profile the mouse itself reports over HID++. Limitation: a switch between
+  the initial ratbagd load and the first HID++ sample is stored unresolved, so the
+  readouts keep ratbagd's active profile until the next profile change.
 - Sidetone and auto power-off are now re-sent to the headset on a detected reconnect
   (startup counts, and so does a poll that catches the headset missing or listed-but-off;
   a power cycle that starts and ends entirely between two polls that both see a live
