@@ -31,7 +31,8 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - Sidetone and auto power-off are now re-sent to the headset on a detected reconnect
   (startup counts, and so does a poll that catches the headset missing or listed-but-off;
   a power cycle that starts and ends entirely between two polls that both see a live
-  headset is not detected), but only when the user actually set them, so a fresh install
+  headset is not detected), but only when the user actually set them; a re-send that fails
+  is retried on later polls (bounded), and cancelled by a newer successful write, so a fresh install
   no longer risks pushing default values onto the headset. A rejected change reverts to
   the last value the headset confirmed, but only while it is still the newest slider edit
   for that setting (each save carries a per-field sequence number), so a queued value that

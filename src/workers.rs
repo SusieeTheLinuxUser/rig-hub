@@ -1121,6 +1121,35 @@ fn retry_decision(attempts: u8, r: &anyhow::Result<()>) -> Option<u8> {
     }
 }
 
+/// One retry round over the failed re-sends (run on a later poll, never the one that just
+/// detected the reconnect): attempt each, keep the still-failing ones with their attempt
+/// count bumped, drop the ones that recovered or hit the cap. Returns what is still pending.
+fn retry_round(
+    st: &Shared,
+    ctx: &Context,
+    resend: Vec<Resend>,
+    set: &impl Fn(&str, u32) -> anyhow::Result<()>,
+) -> Vec<Resend> {
+    let mut still = Vec::new();
+    for (flag, value, name, attempts) in resend {
+        let r = set(flag, value);
+        match retry_decision(attempts, &r) {
+            Some(next) => {
+                if let Err(e) = &r {
+                    toast(st, ctx, format!("Headset: couldn't re-apply {name} (try {next}): {e:#}"), true);
+                }
+                still.push((flag, value, name, next));
+            }
+            None => {
+                if let Err(e) = &r {
+                    toast(st, ctx, format!("Headset: gave up re-applying {name} after {attempts} tries: {e:#}"), true);
+                }
+            }
+        }
+    }
+    still
+}
+
 fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
     let mut was_ok = false;
@@ -1146,30 +1175,16 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
         // headsetcontrol can't read sidetone/auto-off back and many headsets go back to their
         // firmware default on power-cycle, so when the headset (re)appears, re-send the values
         // it last confirmed (None = never confirmed, push nothing)
-        if came_back(was_ok, was_off, &dev) {
+        // retries are deferred to later polls: the poll that just detected the (re)connect
+        // must not fire them again immediately — the headset may not take writes yet
+        let came = came_back(was_ok, was_off, &dev);
+        if came {
             resend = reapply(&st, &ctx).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
         }
-        // bounded retry of failed re-sends while the headset stays connected; a later
-        // detected reconnect starts the count over via came_back above
-        if matches!(&dev, Dev::Ok(_)) && !resend.is_empty() {
-            let mut still = Vec::new();
-            for (flag, value, name, attempts) in std::mem::take(&mut resend) {
-                let r = audio::headset_set(flag, value);
-                match retry_decision(attempts, &r) {
-                    Some(next) => {
-                        if let Err(e) = &r {
-                            toast(&st, &ctx, format!("Headset: couldn't re-apply {name} (try {next}): {e:#}"), true);
-                        }
-                        still.push((flag, value, name, next));
-                    }
-                    None => {
-                        if let Err(e) = &r {
-                            toast(&st, &ctx, format!("Headset: gave up re-applying {name} after {attempts} tries: {e:#}"), true);
-                        }
-                    }
-                }
-            }
-            resend = still;
+        // bounded retry of failed re-sends on later live polls while the headset stays
+        // connected; a later detected reconnect restarts the count via came above
+        if !came && matches!(&dev, Dev::Ok(_)) && !resend.is_empty() {
+            resend = retry_round(&st, &ctx, std::mem::take(&mut resend), &audio::headset_set);
         }
         was_ok = matches!(&dev, Dev::Ok(_));
         was_off = matches!(&dev, Dev::Ok(h) if h.battery == audio::Battery::Off);
@@ -1191,10 +1206,10 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
 
         match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
             Ok(HeadsetCmd::Sidetone(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Sidetone, seq, v, &mut resend)
+                set_or_revert(&st, &ctx, HField::Sidetone, seq, v, &mut resend, audio::headset_set)
             }
             Ok(HeadsetCmd::Idle(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Idle, seq, v, &mut resend)
+                set_or_revert(&st, &ctx, HField::Idle, seq, v, &mut resend, audio::headset_set)
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -1302,8 +1317,16 @@ impl HField {
 /// confirmed value, otherwise put the last confirmed value back — but only while this
 /// command is still the newest edit for the field, so an older failed command whose value
 /// merely repeats the newest one can't revert the stored value out from under the newer edit.
-fn set_or_revert(st: &Shared, ctx: &Context, f: HField, seq: u64, v: u32, resend: &mut Vec<Resend>) {
-    let r = audio::headset_set(f.flag(), v);
+fn set_or_revert(
+    st: &Shared,
+    ctx: &Context,
+    f: HField,
+    seq: u64,
+    v: u32,
+    resend: &mut Vec<Resend>,
+    set: impl Fn(&str, u32) -> anyhow::Result<()>,
+) {
+    let r = set(f.flag(), v);
     if r.is_ok() {
         // a newer write succeeded: its field no longer needs a re-send retry
         resend.retain(|(flag, ..)| *flag != f.flag());
@@ -1568,6 +1591,45 @@ mod tests {
         assert_eq!(retry_decision(1, &Err(anyhow::anyhow!("x"))), Some(2));
         assert_eq!(retry_decision(RESEND_RETRIES - 1, &Err(anyhow::anyhow!("x"))), Some(RESEND_RETRIES));
         assert_eq!(retry_decision(RESEND_RETRIES, &Err(anyhow::anyhow!("x"))), None, "at the cap: give up");
+    }
+
+    #[test]
+    fn failed_resends_retry_on_later_polls_until_they_recover_and_a_newer_write_cancels() {
+        let st: Shared = Arc::new(Mutex::new(State::new(Settings {
+            sidetone: Some(64),
+            idle_minutes: Some(30),
+            ..Default::default()
+        })));
+        let ctx = Context::default();
+        // initial reapply failed both (attempts = 1); on later polls -s recovers from the
+        // 3rd call on, -i only from the 5th — so the rounds interleave
+        let calls = std::cell::Cell::new(0u32);
+        let set = |flag: &str, _v: u32| {
+            let k = calls.get() + 1;
+            calls.set(k);
+            // sidetone recovers on the first retry; auto-off only on the second
+            if flag == "-s" || (flag == "-i" && k >= 3) { Ok(()) } else { Err(anyhow::anyhow!("not ready")) }
+        };
+        let pending = vec![("-s", 64, "sidetone", 1), ("-i", 30, "auto-off", 1)];
+        // later poll 1: sidetone recovers, auto-off still fails and keeps its attempt count
+        let still = retry_round(&st, &ctx, pending, &set);
+        assert_eq!(still, vec![("-i", 30, "auto-off", 2)]);
+        // an intervening successful command for sidetone cancels its (already gone) retry
+        // and confirms the new value
+        let mut resend: Vec<Resend> = vec![("-s", 64, "sidetone", 2)];
+        set_or_revert(&st, &ctx, HField::Sidetone, 1, 100, &mut resend, |_, _| Ok(()));
+        assert!(resend.is_empty(), "a newer successful write cancels the field's retry");
+        assert_eq!(lock_state(&st).conf_sidetone, Some(100));
+        // later poll 2: auto-off recovers, nothing left pending
+        let still = retry_round(&st, &ctx, still, &set);
+        assert!(still.is_empty(), "auto-off recovers on a later poll");
+        // if everything keeps failing, the cap ends the retries
+        let never = |_: &str, _: u32| Err(anyhow::anyhow!("nope"));
+        let mut pend = vec![("-s", 64, "sidetone", 1)];
+        for _ in 0..RESEND_RETRIES {
+            pend = retry_round(&st, &ctx, std::mem::take(&mut pend), &never);
+        }
+        assert!(pend.is_empty(), "gives up at the cap");
     }
 
     #[test]
