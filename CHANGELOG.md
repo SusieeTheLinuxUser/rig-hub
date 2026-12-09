@@ -14,6 +14,10 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
   enclosing scope only senses hover, so the click never registered before. Clicking the
   already-shown profile in the picker now re-sends the activation too, so after a HID++
   hardware profile switch the shown profile can be clicked to make ratbagd agree with it.
+- The headset worker's poll deadline is now preserved across command wakeups: a queued
+  command is handled without counting as a poll, so re-send retries only ever run on
+  scheduled polls (5 s cadence) and a burst of commands can't exhaust the retry budget
+  before the headset is ready.
 
 ## [0.1.0-alpha.7]
 

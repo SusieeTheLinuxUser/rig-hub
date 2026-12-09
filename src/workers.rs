@@ -1087,10 +1087,12 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
 
 /// Poll cadence for the headset worker: one headsetcontrol sample every HEADSET_POLL,
 /// measured as a fixed deadline (the receive timeout waits only for the remaining slice),
-/// so device I/O doesn't stretch the gap. Short on purpose: a power cycle that starts and
-/// ends between two polls leaves no trace in the snapshots (`came_back` can only see a poll
-/// that catches the headset Missing or Off), so the blind window is one poll gap. 5 s here
-/// is the same order as the mic worker's 3 s amixer poll.
+/// so device I/O doesn't stretch the gap. The deadline is preserved across command wakeups
+/// (`recv_tick` returns early for a command without moving it), so queued commands can
+/// never trigger a poll — and with it a reapply/retry round — early. Short on purpose: a
+/// power cycle that starts and ends between two polls leaves no trace in the snapshots
+/// (`came_back` can only see a poll that catches the headset Missing or Off), so the blind
+/// window is one poll gap. 5 s here is the same order as the mic worker's 3 s amixer poll.
 const HEADSET_POLL: Duration = Duration::from_secs(5);
 
 /// The low-battery warning decision: (notify now, new warned flag). Warn once at 15% or
@@ -1150,6 +1152,29 @@ fn retry_round(
     still
 }
 
+/// What one wait of the headset worker's receive came back with.
+enum Tick {
+    /// A queued command arrived before the poll deadline. Handling it must not count as a
+    /// poll: the deadline is preserved across command wakeups, so a burst of commands can't
+    /// fire re-sends before a scheduled poll.
+    Command(HeadsetCmd),
+    /// The poll deadline passed: a scheduled poll (and with it the reapply/retry round) is due.
+    Poll,
+    /// The UI side is gone; the worker exits.
+    Disconnected,
+}
+
+/// Waits for a command or the scheduled poll deadline, whichever comes first. Only the
+/// timeout means a poll is due — a command wakeup returns early and leaves `next_poll`
+/// untouched, so the fixed cadence survives queued commands.
+fn recv_tick(rx: &Receiver<HeadsetCmd>, next_poll: Instant, now: Instant) -> Tick {
+    match rx.recv_timeout(next_poll.saturating_duration_since(now)) {
+        Ok(cmd) => Tick::Command(cmd),
+        Err(RecvTimeoutError::Timeout) => Tick::Poll,
+        Err(RecvTimeoutError::Disconnected) => Tick::Disconnected,
+    }
+}
+
 fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
     let mut was_ok = false;
@@ -1159,62 +1184,66 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     // startup, so a crashed-and-restarted worker (go) keeps them: a rejected command reverts
     // to them, and reapply re-sends them on a reconnect — never a still-pending edit in
     // Settings, whose own queued command re-sends (and confirms or reverts) it when it runs.
-    // fixed poll cadence: the receive timeout is only the remaining slice of HEADSET_POLL,
-    // so the device I/O above (headsetcontrol, upower) doesn't stretch the gap between
-    // polls and with it the blind window for a between-polls power cycle
-    let mut next_poll = Instant::now() + HEADSET_POLL;
+    // Fixed poll cadence: the receive waits only for the remaining slice of HEADSET_POLL,
+    // so the device I/O (headsetcontrol, upower) doesn't stretch the gap between polls and
+    // with it the blind window for a between-polls power cycle. A command wakeup returns
+    // early WITHOUT moving the deadline, so a queued command can never trigger a poll (and
+    // with it a reapply/retry round) before the scheduled deadline. next_poll starts at now
+    // so the first poll happens immediately at startup.
+    let mut next_poll = Instant::now();
     loop {
-        let dev = match audio::headset() {
-            Ok(Some(h)) => Dev::Ok(h),
-            Ok(None) => Dev::Missing("No headset found by headsetcontrol.".into()),
-            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
-                Dev::Missing("Needs HeadsetControl (github.com/Sapd/HeadsetControl).".into())
+        match recv_tick(rx, next_poll, Instant::now()) {
+            Tick::Command(HeadsetCmd::Sidetone(seq, v)) => {
+                set_or_revert(&st, &ctx, HField::Sidetone, seq, v, &mut resend, audio::headset_set);
             }
-            Err(e) => Dev::Missing(format!("{e:#}")),
-        };
-        // headsetcontrol can't read sidetone/auto-off back and many headsets go back to their
-        // firmware default on power-cycle, so when the headset (re)appears, re-send the values
-        // it last confirmed (None = never confirmed, push nothing)
-        // retries are deferred to later polls: the poll that just detected the (re)connect
-        // must not fire them again immediately — the headset may not take writes yet
-        let came = came_back(was_ok, was_off, &dev);
-        if came {
-            resend = reapply(&st, &ctx).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
-        }
-        // bounded retry of failed re-sends on later live polls while the headset stays
-        // connected; a later detected reconnect restarts the count via came above
-        if !came && matches!(&dev, Dev::Ok(_)) && !resend.is_empty() {
-            resend = retry_round(&st, &ctx, std::mem::take(&mut resend), &audio::headset_set);
-        }
-        was_ok = matches!(&dev, Dev::Ok(_));
-        was_off = matches!(&dev, Dev::Ok(h) if h.battery == audio::Battery::Off);
-        if let Dev::Ok(h) = &dev {
-            let (notify_low, new_warned) = battery_warn(&h.battery, warned);
-            warned = new_warned;
-            if notify_low
-                && let audio::Battery::Level(p) = h.battery
-                && lock_state(&st).settings.notify_battery
-            {
-                notify("Headset battery low", &format!("{} is at {p}%", h.name));
+            Tick::Command(HeadsetCmd::Idle(seq, v)) => {
+                set_or_revert(&st, &ctx, HField::Idle, seq, v, &mut resend, audio::headset_set);
             }
-        }
-        let batteries = audio::batteries();
-        update(&st, &ctx, |s| {
-            s.headset = dev;
-            s.batteries = batteries;
-        });
+            Tick::Disconnected => return,
+            Tick::Poll => {
+                let dev = match audio::headset() {
+                    Ok(Some(h)) => Dev::Ok(h),
+                    Ok(None) => Dev::Missing("No headset found by headsetcontrol.".into()),
+                    Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
+                        Dev::Missing("Needs HeadsetControl (github.com/Sapd/HeadsetControl).".into())
+                    }
+                    Err(e) => Dev::Missing(format!("{e:#}")),
+                };
+                // headsetcontrol can't read sidetone/auto-off back and many headsets go back to their
+                // firmware default on power-cycle, so when the headset (re)appears, re-send the values
+                // it last confirmed (None = never confirmed, push nothing)
+                // retries are deferred to later polls: the poll that just detected the (re)connect
+                // must not fire them again immediately — the headset may not take writes yet
+                let came = came_back(was_ok, was_off, &dev);
+                if came {
+                    resend = reapply(&st, &ctx).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
+                }
+                // bounded retry of failed re-sends on later live polls while the headset stays
+                // connected; a later detected reconnect restarts the count via came above
+                if !came && matches!(&dev, Dev::Ok(_)) && !resend.is_empty() {
+                    resend = retry_round(&st, &ctx, std::mem::take(&mut resend), &audio::headset_set);
+                }
+                was_ok = matches!(&dev, Dev::Ok(_));
+                was_off = matches!(&dev, Dev::Ok(h) if h.battery == audio::Battery::Off);
+                if let Dev::Ok(h) = &dev {
+                    let (notify_low, new_warned) = battery_warn(&h.battery, warned);
+                    warned = new_warned;
+                    if notify_low
+                        && let audio::Battery::Level(p) = h.battery
+                        && lock_state(&st).settings.notify_battery
+                    {
+                        notify("Headset battery low", &format!("{} is at {p}%", h.name));
+                    }
+                }
+                let batteries = audio::batteries();
+                update(&st, &ctx, |s| {
+                    s.headset = dev;
+                    s.batteries = batteries;
+                });
 
-        match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
-            Ok(HeadsetCmd::Sidetone(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Sidetone, seq, v, &mut resend, audio::headset_set)
+                next_poll = (next_poll + HEADSET_POLL).max(Instant::now());
             }
-            Ok(HeadsetCmd::Idle(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Idle, seq, v, &mut resend, audio::headset_set)
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
         }
-        next_poll = Instant::now() + HEADSET_POLL;
     }
 }
 
@@ -1630,6 +1659,33 @@ mod tests {
             pend = retry_round(&st, &ctx, std::mem::take(&mut pend), &never);
         }
         assert!(pend.is_empty(), "gives up at the cap");
+    }
+
+    #[test]
+    fn command_wakeups_do_not_trigger_polls_only_the_deadline_do() {
+        let (tx, rx) = std::sync::mpsc::channel::<HeadsetCmd>();
+        let start = Instant::now();
+        let next_poll = start + Duration::from_millis(300);
+        // a queued command wakes the receive immediately, long before the deadline: it is
+        // handled as a command, not as a poll
+        tx.send(HeadsetCmd::Sidetone(7, 42)).unwrap();
+        let t = Instant::now();
+        match recv_tick(&rx, next_poll, t) {
+            Tick::Command(HeadsetCmd::Sidetone(seq, v)) => assert_eq!((seq, v), (7, 42)),
+            Tick::Command(HeadsetCmd::Idle(_, _)) => panic!("wrong command variant"),
+            Tick::Poll => panic!("a queued command must not trigger a poll"),
+            Tick::Disconnected => panic!("the sender is alive"),
+        }
+        assert!(t.elapsed() < Duration::from_millis(200), "the command must not wait for the deadline (took {:?})", t.elapsed());
+        // with nothing queued, the same (unchanged) deadline still gates the poll: the
+        // receive waits out the remaining slice and only then reports Poll
+        let t = Instant::now();
+        assert!(matches!(recv_tick(&rx, next_poll, t), Tick::Poll), "only the timeout means a poll is due");
+        assert!(t.elapsed() >= Duration::from_millis(200), "the poll fired before the deadline (after {:?})", t.elapsed());
+        // a deadline already in the past polls immediately (the startup first poll)
+        assert!(matches!(recv_tick(&rx, start, Instant::now()), Tick::Poll));
+        drop(tx);
+        assert!(matches!(recv_tick(&rx, Instant::now(), Instant::now()), Tick::Disconnected));
     }
 
     #[test]
