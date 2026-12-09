@@ -392,7 +392,7 @@ fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
 
 #[cfg(target_os = "linux")]
 fn current_dpi(st: &State) -> Option<u32> {
-    st.mouse.ok()?.active()?.dpi_at(st.dpi_stage).map(|r| r.dpi)
+    st.mouse.ok()?.profile_for(st.hid_profile)?.dpi_at(st.dpi_stage).map(|r| r.dpi)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -533,7 +533,9 @@ struct App {
     tray_rx: Receiver<TrayMsg>,
     diagram: Option<(String, Option<diagram::Diagram>)>, // (model, artwork)
     selected: Option<usize>,
-    capture: bool,
+    /// a key recording in progress, bound to the (profile index, button index) where it
+    /// started — a HID++ profile change meanwhile must not retarget it
+    capture: Option<(u32, usize)>,
     preview: Option<(PathBuf, f32, Option<TextureHandle>)>,
     /// decoded + downscaled once per file version (path + mtime); only the rotation re-runs
     /// when the angle changes
@@ -549,7 +551,8 @@ impl App {
         setup_fonts(ctx);
         let settings = Settings::load();
         theme::apply(ctx, &theme::by_name(&settings.theme));
-        let st = Arc::new(Mutex::new(State { settings: settings.clone(), ..Default::default() }));
+        // State::new seeds the confirmed headset values from Settings once, at startup
+        let st = Arc::new(Mutex::new(State::new(settings.clone())));
         let repaint = workers::Context::default();
         repaint.set(ctx);
         let w = workers::spawn(st.clone(), repaint.clone());
@@ -577,7 +580,7 @@ impl App {
             tray_rx,
             diagram: None,
             selected: None,
-            capture: false,
+            capture: None,
             preview: None,
             preview_base: None,
             draft_angle: None,
@@ -936,7 +939,7 @@ impl App {
         for (page, icon, label, status) in items {
             if nav_item(ui, p, icon, label, self.page == page, status) {
                 self.page = page;
-                self.capture = false;
+                self.capture = None;
             }
         }
 
@@ -1245,6 +1248,31 @@ fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, s
 
 // ---------------------------------------------------------------- mouse
 
+/// A key recording applies only to the (profile, button) where it started; if the HID++
+/// reading moved to another profile meanwhile, the press is dropped, not retargeted.
+fn capture_target_matches(capture: Option<(u32, usize)>, profile: u32, button: usize) -> bool {
+    capture == Some((profile, button))
+}
+
+/// One profile pill in the picker. Clicking the already-shown profile still counts:
+/// after a HID++ hardware switch, re-activating the shown profile is how ratbagd is
+/// made to agree with it.
+#[cfg(target_os = "linux")]
+fn profile_pill(ui: &mut Ui, on: bool, index: u32) -> egui::Response {
+    ui.selectable_label(on, format!("  {}  ", index + 1))
+}
+
+/// The "Use now" button for a DPI stage. The enclosing scope only senses hover, so the
+/// click is on the button itself — return the button's response, never the scope's.
+#[cfg(target_os = "linux")]
+fn use_now_button(ui: &mut Ui, enabled: bool, disabled_hint: &str) -> egui::Response {
+    let ir = ui.add_enabled_ui(enabled, |ui| ui.small_button("Use now"));
+    if !enabled {
+        let _ = ir.response.on_hover_text(disabled_hint);
+    }
+    ir.inner
+}
+
 /// What the button physically is, so people don't have to guess what "button 6" means.
 #[cfg(target_os = "linux")]
 fn button_name(model: &str, i: u32) -> String {
@@ -1306,17 +1334,21 @@ impl App {
             self.diagram = Some((m.model.clone(), art));
         }
 
-        // profile picker + live DPI
+        // profile picker + live DPI. ratbagd's IsActive doesn't follow the mouse's own
+        // profile button, so pick the profile the HID++ reading resolved to when there is one
         let stage = st.dpi_stage;
+        let selected = m.profile_for(st.hid_profile).map(|p| p.index);
+        let active_idx = m.active().map(|p| p.index);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Profile").color(p.sub));
             for prof in &m.profiles {
-                if ui.selectable_label(prof.active, format!("  {}  ", prof.index + 1)).clicked() && !prof.active {
+                let on = Some(prof.index) == selected;
+                if profile_pill(ui, on, prof.index).clicked() {
                     let _ = self.w.mouse.send(MouseCmd::Activate(prof.path.clone(), "Profile"));
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dpi = m.active().and_then(|prof| prof.dpi_at(stage));
+                let dpi = m.profile_for(st.hid_profile).and_then(|prof| prof.dpi_at(stage));
                 if let Some(r) = dpi {
                     pill(ui, &format!("{} DPI", r.dpi), p.accent, theme::on(p.accent));
                     ui.label(RichText::new("now").color(p.sub));
@@ -1326,7 +1358,7 @@ impl App {
         ui.add_space(4.0);
 
         let model = m.model.clone();
-        let Some(prof) = m.profiles.iter_mut().find(|p| p.active) else {
+        let Some(prof) = m.profiles.iter_mut().find(|p| Some(p.index) == selected) else {
             return missing(ui, p, "No active profile", "ratbagd reports no active profile.", &[]);
         };
 
@@ -1340,7 +1372,7 @@ impl App {
                     ui.vertical_centered(|ui| {
                         if let Some(i) = art.show(ui, &labels, self.selected, p.accent, p.text, p.sub) {
                             self.selected = Some(i);
-                            self.capture = false;
+                            self.capture = None;
                         }
                     });
                 }
@@ -1351,7 +1383,7 @@ impl App {
                             let sel = self.selected == Some(b.index as usize);
                             if ui.selectable_label(sel, button_name(&model, b.index)).clicked() {
                                 self.selected = Some(b.index as usize);
-                                self.capture = false;
+                                self.capture = None;
                             }
                             ui.label(RichText::new(b.action.label()).color(p.sub));
                             ui.end_row();
@@ -1385,7 +1417,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Or types").color(p.sub));
-                    if self.capture {
+                    if self.capture.is_some() {
                         pill(ui, "Press a key…", p.accent, theme::on(p.accent));
                         let pressed = ui.input(|i| {
                             i.events.iter().find_map(|e| match e {
@@ -1394,14 +1426,19 @@ impl App {
                             })
                         });
                         if let Some(code) = pressed.and_then(keys::from_egui) {
-                            set = Some(Action::Key(code));
-                            self.capture = false;
+                            // apply only if the editor still targets where recording started;
+                            // a HID++ profile switch meanwhile cancels instead of remapping
+                            // the same button index on the other profile
+                            if capture_target_matches(self.capture, prof.index, b.index as usize) {
+                                set = Some(Action::Key(code));
+                            }
+                            self.capture = None;
                         }
                         if ui.button("Cancel").clicked() {
-                            self.capture = false;
+                            self.capture = None;
                         }
                     } else if ui.button("⌨ Record a key").clicked() {
-                        self.capture = true;
+                        self.capture = Some((prof.index, b.index as usize));
                     }
                     egui::ComboBox::from_id_salt("special-keys").selected_text("Media & modifier keys").show_ui(ui, |ui| {
                         for (code, name) in keys::uncapturable() {
@@ -1443,8 +1480,15 @@ impl App {
                     if r.default {
                         ui.label(RichText::new("default").small().color(p.sub));
                     }
-                    if !active && ui.small_button("Use now").clicked() {
-                        let _ = self.w.mouse.send(MouseCmd::Activate(r.path.clone(), "Resolution"));
+                    if !active {
+                        // libratbag applies a resolution's active state only when its profile
+                        // is ratbagd's active one; with the HID++-selected profile shown, the
+                        // commit would still succeed but the stage would not change — so only
+                        // offer "Use now" when both profiles agree
+                        let enabled = active_idx == Some(prof.index);
+                        if use_now_button(ui, enabled, "Activate this profile first (click its number in the picker) — a DPI stage can only be activated on the active profile.").clicked() {
+                            let _ = self.w.mouse.send(MouseCmd::Activate(r.path.clone(), "Resolution"));
+                        }
                     }
                 });
             }
@@ -1501,16 +1545,27 @@ impl App {
         if h.sidetone {
             card(ui, p, "Sidetone", |ui| {
                 ui.label(RichText::new("Hear your own voice in the headset while you talk.").color(p.sub));
-                if let Some(v) = live_slider(ui, "sidetone", s.sidetone, 0..=128, |v| if v == 0 { "off".into() } else { format!("{}%", v * 100 / 128) }) {
-                    let _ = self.w.headset.send(HeadsetCmd::Sidetone(v, std::mem::replace(&mut s.sidetone, v)));
+                // None (never set) shows the headset's own default; setting it records Some(v)
+                let cur = s.sidetone.unwrap_or(workers::DEFAULT_SIDETONE);
+                if let Some(v) = live_slider(ui, "sidetone", cur, 0..=128, |v| if v == 0 { "off".into() } else { format!("{}%", v * 100 / 128) }) {
+                    // the worker reverts to the last confirmed value if the headset rejects
+                    // it — but only while this is still the newest edit (the seq)
+                    st.sidetone_seq += 1;
+                    let seq = st.sidetone_seq;
+                    s.sidetone = Some(v);
+                    let _ = self.w.headset.send(HeadsetCmd::Sidetone(seq, v));
                 }
             });
         }
         if h.inactive_time {
             card(ui, p, "Auto power-off", |ui| {
                 ui.label(RichText::new("Turn the headset off after this long without sound.").color(p.sub));
-                if let Some(v) = live_slider(ui, "idle", s.idle_minutes, 0..=90, |v| if v == 0 { "never".into() } else { format!("{v} min") }) {
-                    let _ = self.w.headset.send(HeadsetCmd::Idle(v, std::mem::replace(&mut s.idle_minutes, v)));
+                let cur = s.idle_minutes.unwrap_or(workers::DEFAULT_IDLE_MINUTES);
+                if let Some(v) = live_slider(ui, "idle", cur, 0..=90, |v| if v == 0 { "never".into() } else { format!("{v} min") }) {
+                    st.idle_seq += 1;
+                    let seq = st.idle_seq;
+                    s.idle_minutes = Some(v);
+                    let _ = self.w.headset.send(HeadsetCmd::Idle(seq, v));
                 }
             });
         }
@@ -2152,6 +2207,132 @@ mod status_tests {
         // without HID++, fall back to ratbagd's active stage
         st.dpi_stage = None;
         assert_eq!(current_dpi(&st), Some(800));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_dpi_follows_a_hardware_profile_switch() {
+        use crate::mouse::{Mouse, Profile, Resolution};
+        let res = |p: &str, index: u32, dpi: u32, active: bool| Resolution {
+            path: zbus::OwnedObjectPath::try_from(format!("/org/ratbag/{p}/r{index}")).unwrap(),
+            index,
+            dpi,
+            pair: false,
+            allowed: vec![],
+            active,
+            default: false,
+        };
+        let prof = |p: &str, index: u32, active: bool, dpis: &[(u32, u32, bool)]| Profile {
+            path: zbus::OwnedObjectPath::try_from(format!("/org/ratbag/{p}")).unwrap(),
+            index,
+            active,
+            resolutions: dpis.iter().map(|(i, d, a)| res(p, *i, *d, *a)).collect(),
+            buttons: vec![],
+        };
+        // two onboard profiles with different DPI tables; ratbagd still reports profile 0 active
+        let m = Mouse {
+            path: "/org/ratbag/device0".try_into().unwrap(),
+            name: "Test".into(),
+            model: "usb:0000:0000:0".into(),
+            profiles: vec![
+                prof("p0", 0, true, &[(0, 400, true), (1, 800, false)]),
+                prof("p1", 1, false, &[(0, 1600, true), (1, 3200, false)]),
+            ],
+        };
+        let mut st = state();
+        st.mouse = Dev::Ok(m);
+        st.dpi_stage = Some(1);
+        assert_eq!(current_dpi(&st), Some(800), "no HID++ reading: the active profile's stage");
+        // the mouse's own profile button switched to profile 1 and HID++ reported it:
+        // the readout uses that profile's DPI table, not the stale active profile's
+        st.hid_profile = Some(1);
+        assert_eq!(current_dpi(&st), Some(3200));
+        st.dpi_stage = Some(0);
+        assert_eq!(current_dpi(&st), Some(1600));
+        // a resolved index with no matching profile falls back to the active one
+        st.dpi_stage = Some(1);
+        st.hid_profile = Some(9);
+        assert_eq!(current_dpi(&st), Some(800));
+    }
+
+    #[test]
+    fn a_key_recording_only_applies_to_the_profile_and_button_where_it_started() {
+        // recording button 4 on profile 1 applies there ...
+        assert!(capture_target_matches(Some((1, 4)), 1, 4));
+        // ... but not after a HID++ switch moved the editor to profile 2 ...
+        assert!(!capture_target_matches(Some((1, 4)), 2, 4));
+        // ... and not on another button of the same profile ...
+        assert!(!capture_target_matches(Some((1, 4)), 1, 5));
+        // ... and not when nothing is being recorded
+        assert!(!capture_target_matches(None, 1, 4));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut f: impl FnMut(&mut egui::Ui)) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| f(ui));
+        // headless: no GPU, so just drop the font-atlas delta instead of applying it
+        out.textures_delta.clear();
+    }
+
+    /// Runs hover, press and release at `pos` — building the UI via `f` in every frame,
+    /// since egui hit-tests against the previous frame's widget rects — and returns
+    /// whether the widget built by `f` in the release frame reported the click.
+    #[cfg(target_os = "linux")]
+    fn click_reports(ctx: &egui::Context, pos: egui::Pos2, mut f: impl FnMut(&mut egui::Ui) -> bool) -> bool {
+        let mods = egui::Modifiers::default();
+        let press = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: mods };
+        let release = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: mods };
+        let mut clicked = false;
+        for events in [vec![egui::Event::PointerMoved(pos)], vec![press], vec![release]] {
+            run_frame(ctx, events, |ui| clicked = f(ui));
+        }
+        clicked
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn use_now_click_is_read_from_the_button_not_the_hover_only_scope() {
+        let ctx = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        run_frame(&ctx, vec![], |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                rect = use_now_button(ui, true, "hint").rect;
+            });
+        });
+        assert!(rect.is_positive(), "the button should have a real rect");
+        // enabled: the click registers (reading the scope's response instead — it only
+        // senses hover — would never see it)
+        let clicked = click_reports(&ctx, rect.center(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| use_now_button(ui, true, "hint").clicked()).inner
+        });
+        assert!(clicked, "the button's own response must carry the click");
+        // disabled: the same click must not activate
+        let clicked = click_reports(&ctx, rect.center(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| use_now_button(ui, false, "hint").clicked()).inner
+        });
+        assert!(!clicked, "a disabled Use now must not activate");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clicking_the_already_selected_profile_pill_still_reports_a_click() {
+        let ctx = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        run_frame(&ctx, vec![], |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                rect = profile_pill(ui, true, 0).rect;
+            });
+        });
+        assert!(rect.is_positive());
+        let clicked = click_reports(&ctx, rect.center(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| profile_pill(ui, true, 0).clicked()).inner
+        });
+        assert!(clicked, "clicking the shown profile must still activate it, so a HID++ hardware switch can be reconciled");
     }
 
     #[cfg(target_os = "linux")]

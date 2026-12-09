@@ -20,10 +20,16 @@ pub struct Settings {
     pub notify_battery: bool,
     pub lcd_image: Option<PathBuf>,
     pub lcd_angle: f32,
-    // headsetcontrol can't read these back, so we remember what was set
-    pub sidetone: u32,
-    pub idle_minutes: u32,
+    // headsetcontrol can't read these back, so we remember what was set. None = the user
+    // never set it: the headset worker re-sends these on reconnect, and a fresh install
+    // must not push default values onto the headset unasked
+    pub sidetone: Option<u32>,
+    pub idle_minutes: Option<u32>,
 }
+
+/// What the sliders show for a value the user never set (the headset's own defaults).
+pub const DEFAULT_SIDETONE: u32 = 0;
+pub const DEFAULT_IDLE_MINUTES: u32 = 10;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -34,8 +40,8 @@ impl Default for Settings {
             notify_battery: true,
             lcd_image: None,
             lcd_angle: 0.0,
-            sidetone: 0,
-            idle_minutes: 10,
+            sidetone: None,
+            idle_minutes: None,
         }
     }
 }
@@ -251,7 +257,22 @@ pub struct State {
     pub mouse: Dev<crate::mouse::Mouse>,
     /// live DPI stage from the mouse itself (HID++), if readable
     pub dpi_stage: Option<u8>,
+    /// the ratbag profile index a HID++ profile reading resolved to, if readable. ratbagd's
+    /// IsActive doesn't follow the mouse's own profile button, so the DPI readouts pick the
+    /// profile by this index and fall back to IsActive when it's None
+    pub hid_profile: Option<u32>,
     pub headset: Dev<audio::Headset>,
+    /// per-field counters of the newest stored slider edit: the UI bumps one on every save
+    /// and the headset command carries it, so a rejected write reverts the stored value only
+    /// while it is still the newest edit for that field (not merely when the value repeats)
+    pub sidetone_seq: u64,
+    pub idle_seq: u64,
+    /// the last value the headset confirmed per field, seeded from Settings once at startup
+    /// (State::new) and then owned by the headset worker, which updates them on every accepted
+    /// write. Kept in State rather than a worker local so a crashed-and-restarted worker keeps
+    /// them: Settings may hold a still-pending edit that the headset never confirmed.
+    pub conf_sidetone: Option<u32>,
+    pub conf_idle: Option<u32>,
     /// everything else with a battery, from UPower
     pub batteries: Vec<audio::PowerDevice>,
     pub mic: Dev<Mic>,
@@ -270,6 +291,18 @@ pub struct State {
 }
 
 pub type Shared = Arc<Mutex<State>>;
+
+impl State {
+    /// The initial State: the confirmed headset values are seeded from the loaded Settings
+    /// exactly once, here at startup. From then on the headset worker owns them (it updates
+    /// them on every accepted write), so a worker restart re-reads the confirmed values —
+    /// never the current Settings, which may hold a still-pending edit from before a crash.
+    pub fn new(settings: Settings) -> Self {
+        let conf_sidetone = settings.sidetone;
+        let conf_idle = settings.idle_minutes;
+        Self { settings, conf_sidetone, conf_idle, ..Default::default() }
+    }
+}
 
 /// Repaints whichever window is open; on Linux closing to the tray destroys the window and reopening makes a new one.
 #[derive(Clone, Default)]
@@ -360,10 +393,13 @@ pub enum MouseCmd {
     Activate(zbus::OwnedObjectPath, &'static str),
 }
 
-/// (new, previous): the previous value goes back into settings if the headset rejects the new one.
+/// The new value. If the headset rejects it, the worker puts the last value the headset
+/// confirmed back into settings.
 pub enum HeadsetCmd {
-    Sidetone(u32, u32),
-    Idle(u32, u32),
+    /// (edit seq, value): the seq is the field's counter in State at save time, so a rejected
+    /// write reverts the stored value only when no newer edit superseded it
+    Sidetone(u64, u32),
+    Idle(u64, u32),
 }
 
 pub struct MicCmd {
@@ -448,6 +484,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         |s| {
             s.mouse = Dev::Missing("The mouse worker crashed; restarting it.".into());
             s.dpi_stage = None; // the next mouse may not report one
+            s.hid_profile = None;
             if s.busy == Some(MOUSE_BUSY) {
                 s.busy = None;
             }
@@ -630,6 +667,9 @@ fn cant_open(e: &anyhow::Error) -> String {
 fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
     use crate::mouse::{HidppDpi, Ratbag};
 
+    // Mark the mouse missing without touching the calibration pair (the load-Err branch goes
+    // through on_reload_failed, which keeps it too): it is device-scoped and invalidated only
+    // when a reload succeeds with a different device path.
     let missing = |msg: String| update(&st, &ctx, |s| {
         s.mouse = Dev::Missing(msg);
         s.dpi_stage = None; // the next mouse may not report one
@@ -643,7 +683,9 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
     };
     let mut api = hidapi::HidApi::new().ok();
     let mut hidpp: Option<HidppDpi> = None;
-    let mut last: Option<(u16, u8)> = None; // (profile, stage) as the mouse reports it
+    // the HID++ calibration pair (sample, device, resolved profile); resolved is mirrored
+    // into State.hid_profile on every change for the UI
+    let mut calib = HidCalib { resolved: lock_state(&st).hid_profile, ..Default::default() };
     let mut popup: Option<notify_rust::NotificationHandle> = None;
     let mut reload = true;
     // look again now and then while missing (ratbagd started later, mouse plugged in or back from an unplug)
@@ -656,6 +698,8 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             retry_at = None;
             match rb.load() {
                 Ok(m) => {
+                    // a different mouse invalidates the (sample, resolved profile) pair
+                    on_reload_ok(&st, &ctx, &mut calib, &m.path);
                     if hidpp.is_none() {
                         // the device list is a snapshot: a mouse plugged in since isn't on it
                         hidpp = api.as_mut().and_then(|api| {
@@ -669,9 +713,10 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     update(&st, &ctx, |s| s.mouse = Dev::Ok(m));
                 }
                 Err(e) => {
-                    missing(format!("{e:#}"));
+                    // a transient reload failure keeps the calibration pair; a reload that
+                    // later succeeds with a different device path invalidates it above
+                    on_reload_failed(&st, &ctx, &mut calib, format!("{e:#}"));
                     hidpp = None; // ratbagd may pick a different mouse next time
-                    last = None;
                     retry_at = Some(Instant::now() + Duration::from_secs(5));
                 }
             }
@@ -690,6 +735,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     MouseCmd::Activate(path, iface) => rb.set_active(path, iface),
                     };
                 let r = r.and_then(|()| rb.commit(&device));
+                let ok = r.is_ok();
                 update(&st, &ctx, |s| {
                     // only our own marker: an LCD upload may have set it meanwhile
                     if s.busy == Some(MOUSE_BUSY) {
@@ -699,7 +745,17 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 });
                 report(&st, &ctx, r, "Saved to the mouse");
                 reload = true;
-                last = None;
+                if rebaseline_after_command(&cmd, ok) {
+                    // the activated ratbag index pairs the first post-activation HID++ reading
+                    let activated = match &cmd {
+                        MouseCmd::Activate(path, _) => lock_state(&st)
+                            .mouse
+                            .ok()
+                            .and_then(|m| m.profiles.iter().find(|p| &p.path == path).map(|p| p.index)),
+                        _ => None,
+                    };
+                    on_rebaselined(&st, &ctx, &mut calib, activated);
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -710,33 +766,38 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
         let now = match (h.profile(), h.stage()) {
             (Ok(p), Ok(s)) => (p, s),
             _ => {
-                hidpp = None; // unplugged or asleep; reopen on next reload
+                // A failed read is usually transient (device asleep): reopen on the next
+                // reload. The branch keeps the pair — clearing it here would make the first
+                // recovered reading a fresh baseline, and the next hardware switch would
+                // anchor at ratbagd's stale IsActive and resolve to the wrong profile.
+                hidpp = None;
                 reload = true;
-                // fall back to ratbagd's active stage until HID++ reads again (maybe never: another mouse)
-                last = None;
-                update(&st, &ctx, |s| s.dpi_stage = None);
+                on_read_failed(&st, &ctx, &mut calib);
                 continue;
             }
         };
-        if last == Some(now) {
-            continue;
-        }
-        let profile_changed = last.is_some_and(|l| l.0 != now.0);
-        let stage_changed = last.is_some_and(|l| l.1 != now.1);
-        last = Some(now);
-        update(&st, &ctx, |s| s.dpi_stage = Some(now.1));
+        // ratbagd doesn't follow the mouse's profile button either: its IsActive stays on
+        // the old profile, so a changed HID++ reading is resolved to a profile index here
+        // and the UI picks that profile for the DPI readouts. Each delta is anchored at the
+        // previously RESOLVED index (not ratbagd's stale active one), so a second hardware
+        // switch moves from the first switch's result, not from the same stale profile again.
+        let (profile_changed, stage_changed) = on_reading(&st, &ctx, &mut calib, now);
         if profile_changed {
-            reload = true; // ratbagd doesn't follow the mouse's profile button either
+            reload = true;
             continue;
         }
         if !stage_changed || !lock_state(&st).settings.notify_dpi {
             continue;
         }
-        let dpi = lock_state(&st).mouse.ok().and_then(|m| {
-            let res = &m.active()?.resolutions;
-            let n = res.iter().position(|r| r.index == now.1 as u32)?;
-            Some(format!("{} DPI  ·  stage {} of {}", res[n].dpi, n + 1, res.len()))
-        });
+        let dpi = {
+            let s = lock_state(&st);
+            s.mouse.ok().and_then(|m| {
+                let prof = m.profile_for(s.hid_profile)?;
+                let res = &prof.resolutions;
+                let n = res.iter().position(|r| r.index == now.1 as u32)?;
+                Some(format!("{} DPI  ·  stage {} of {}", res[n].dpi, n + 1, res.len()))
+            })
+        };
         let body = dpi.unwrap_or_else(|| format!("Stage {}", now.1 + 1));
         // reuse one notification so fast clicking doesn't stack a pile of them
         match &mut popup {
@@ -757,6 +818,232 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             }
         }
     }
+}
+
+/// After a device command, should the calibration pair be dropped (`on_rebaselined`)? Only a
+/// successful UI profile activation: ratbagd's IsActive is the truth then and mouse_done
+/// cleared `hid_profile`, so re-baseline. Every other command — including failed ones —
+/// keeps the previous HID++ sample paired with the resolved profile, so a hardware profile
+/// switch that happened during the command is still detected and the next delta anchors at
+/// the still-correct `hid_profile` instead of skipping the change.
+#[cfg(target_os = "linux")]
+fn rebaseline_after_command(cmd: &MouseCmd, ok: bool) -> bool {
+    ok && matches!(cmd, MouseCmd::Activate(_, "Profile"))
+}
+
+/// Resolve a changed HID++ profile reading to a ratbag profile index, anchored at the
+/// previously RESOLVED index (`hid_profile`) when there is one — ratbagd's IsActive stays
+/// stale across hardware switches, so re-anchoring on it would apply every delta to the
+/// same old profile. Only with no resolved anchor yet does it fall back to IsActive.
+/// `old` is the previous HID++ sample the calibration is paired with (kept across transient
+/// read failures, invalidated when the device identity changes).
+#[cfg(target_os = "linux")]
+fn resolve_hid_reading(m: &crate::mouse::Mouse, hid_profile: Option<u32>, old: Option<(u16, u8)>, now: (u16, u8)) -> Option<u32> {
+    let anchor = hid_profile.or_else(|| m.active().map(|p| p.index));
+    crate::mouse::resolve_profile_change(&m.profiles, anchor, old?.0, now.0)
+}
+
+/// One calibration event from the mouse worker loop. The worker feeds every branch through
+/// `HidCalib::apply`, so tests can drive these exact transitions.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum HidEvent {
+    /// a HID++ read failed (device asleep or unplugged)
+    ReadFailed,
+    /// a ratbagd reload failed
+    ReloadFailed,
+    /// ratbagd reloaded, reporting this device path
+    Reloaded(zbus::OwnedObjectPath),
+    /// a successful UI profile activation (ratbagd's IsActive is the truth again), carrying
+    /// the activated ratbag profile index when known
+    Rebaselined(Option<u32>),
+    /// a HID++ reading (profile, stage)
+    Reading((u16, u8)),
+}
+
+/// What the worker should mirror into State after an event.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum CalibAction {
+    None,
+    ClearHidProfile,
+    SetHidProfile(Option<u32>),
+}
+
+/// The HID++ calibration: the last (profile, stage) sample the mouse reported, the device
+/// it belongs to, and the ratbag profile index the sample resolved to (mirrored into
+/// State.hid_profile for the UI). Transient failures — a failed HID++ read, a failed
+/// ratbagd reload — keep the pair; only a reload that succeeds with a different device
+/// path, or a successful UI profile activation, invalidates it. Keeping the pair means the
+/// first recovered reading is still compared against the old sample, so a hardware switch
+/// that happened while the device was unreadable resolves as a delta anchored at the
+/// previously resolved index — not as a fresh baseline anchored at ratbagd's stale IsActive.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct HidCalib {
+    sample: Option<(u16, u8)>,
+    device: Option<zbus::OwnedObjectPath>,
+    resolved: Option<u32>,
+    /// the learned HID++ numbering base (hid reading minus resolved index), kept across UI
+    /// activations so the first reading after a re-baseline can be paired without ratbagd's
+    /// (possibly stale) IsActive
+    base: Option<i64>,
+    /// set by a re-baseline: the next reading is the new baseline and must be paired
+    awaiting_pair: bool,
+    /// the index activated in the UI, for pairing the first post-activation reading when no
+    /// base is known yet (raw-number matching alone can't tell 0- from 1-based numbering)
+    pending_activated: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl HidCalib {
+    /// Apply one worker event — the complete state transition for that branch.
+    fn apply(&mut self, m: Option<&crate::mouse::Mouse>, ev: HidEvent) -> CalibAction {
+        match ev {
+            // transient failures: the complete transition is "keep the pair, no action"
+            HidEvent::ReadFailed | HidEvent::ReloadFailed => CalibAction::None,
+            HidEvent::Reloaded(path) => {
+                // a different device invalidates the whole calibration — even with no sample
+                // yet (e.g. right after a re-baseline), so a replacement mouse can't inherit
+                // the old device's numbering base
+                let has_calib = self.sample.is_some() || self.base.is_some() || self.awaiting_pair;
+                let discard = has_calib && self.device.as_ref() != Some(&path);
+                if discard {
+                    self.sample = None;
+                    self.resolved = None;
+                    self.base = None;
+                    self.awaiting_pair = false;
+                    self.pending_activated = None;
+                }
+                self.device = Some(path);
+                if discard { CalibAction::ClearHidProfile } else { CalibAction::None }
+            }
+            HidEvent::Rebaselined(activated) => {
+                // ratbagd's IsActive is the truth at the activation itself, but a hardware
+                // switch inside the activation window would make it wrong for the next
+                // reading — so only the sample is dropped; the base stays to pair it, and
+                // the activated index pairs it when no base is known yet
+                self.sample = None;
+                self.resolved = None;
+                self.awaiting_pair = true;
+                self.pending_activated = activated;
+                CalibAction::ClearHidProfile
+            }
+            HidEvent::Reading(now) => {
+                if self.sample == Some(now) {
+                    return CalibAction::None; // unchanged reading (e.g. first after a failure)
+                }
+                let old = self.sample.replace(now);
+                match (old, m) {
+                    (Some(o), Some(m)) if o.0 != now.0 => {
+                        let r = resolve_hid_reading(m, self.resolved, old, now);
+                        if let Some(r) = r {
+                            self.base = Some(i64::from(now.0) - i64::from(r));
+                        }
+                        self.resolved = r;
+                        CalibAction::SetHidProfile(r)
+                    }
+                    (None, Some(m)) if self.awaiting_pair => {
+                        // first reading after a UI activation: pair the baseline with a known
+                        // index via the learned numbering base (handles a hardware switch in
+                        // the activation window), else with the activated index — never
+                        // IsActive, and never a bare raw-number match (which can't tell 0-
+                        // from 1-based numbering). A base is stored only from a pairing.
+                        self.awaiting_pair = false;
+                        let r = self.pair_baseline(m, now.0);
+                        if let Some(r) = r {
+                            self.base = Some(i64::from(now.0) - i64::from(r));
+                        }
+                        self.resolved = r;
+                        self.pending_activated = None;
+                        CalibAction::SetHidProfile(r)
+                    }
+                    _ => CalibAction::None,
+                }
+            }
+        }
+    }
+
+    /// Pair a baseline HID++ reading with a profile index: via the learned numbering base
+    /// when there is one (a hardware switch inside the activation window stays correct),
+    /// otherwise with the index the UI activated. No raw-number fallback.
+    fn pair_baseline(&self, m: &crate::mouse::Mouse, hid: u16) -> Option<u32> {
+        if let Some(b) = self.base {
+            let cand = i64::from(hid) - b;
+            if cand >= 0 && m.profiles.iter().any(|p| i64::from(p.index) == cand) {
+                return Some(cand as u32);
+            }
+        }
+        self.pending_activated
+    }
+}
+
+/// Mirror a calibration action into State.hid_profile — the only place the mouse worker
+/// writes it (mouse_done's Activate arm aside, which is the same clear).
+#[cfg(target_os = "linux")]
+fn mirror_calib_action(st: &Shared, ctx: &Context, action: CalibAction) {
+    match action {
+        CalibAction::None => {}
+        CalibAction::ClearHidProfile => update(st, ctx, |s| s.hid_profile = None),
+        CalibAction::SetHidProfile(r) => update(st, ctx, |s| s.hid_profile = r),
+    }
+}
+
+// The mouse worker's calibration branches, extracted so tests can drive the exact branch —
+// calibration pair AND the State updates — through failure and recovery.
+
+/// The ratbagd-reload-Ok branch: a different device path invalidates the pair and clears
+/// State.hid_profile.
+#[cfg(target_os = "linux")]
+fn on_reload_ok(st: &Shared, ctx: &Context, calib: &mut HidCalib, path: &zbus::OwnedObjectPath) {
+    mirror_calib_action(st, ctx, calib.apply(None, HidEvent::Reloaded(path.clone())));
+}
+
+/// The ratbagd-reload-Err branch: mark the mouse missing, but keep the calibration pair and
+/// State.hid_profile (a transient failure must not discard them).
+#[cfg(target_os = "linux")]
+fn on_reload_failed(st: &Shared, ctx: &Context, calib: &mut HidCalib, msg: String) {
+    update(st, ctx, |s| {
+        s.mouse = Dev::Missing(msg);
+        s.dpi_stage = None;
+    });
+    mirror_calib_action(st, ctx, calib.apply(None, HidEvent::ReloadFailed));
+}
+
+/// The HID++ read-failure branch: keep the pair and State.hid_profile, clear the live stage.
+#[cfg(target_os = "linux")]
+fn on_read_failed(st: &Shared, ctx: &Context, calib: &mut HidCalib) {
+    mirror_calib_action(st, ctx, calib.apply(None, HidEvent::ReadFailed));
+    update(st, ctx, |s| s.dpi_stage = None);
+}
+
+/// The command-rebaseline branch (successful UI profile activation): drop the pair and clear
+/// State.hid_profile — ratbagd's IsActive is the truth again. `activated` is the ratbag
+/// profile index the UI activated, used to pair the first post-activation reading when no
+/// numbering base is known yet.
+#[cfg(target_os = "linux")]
+fn on_rebaselined(st: &Shared, ctx: &Context, calib: &mut HidCalib, activated: Option<u32>) {
+    mirror_calib_action(st, ctx, calib.apply(None, HidEvent::Rebaselined(activated)));
+}
+
+/// The HID++ reading branch: store the sample, resolve a profile change against the pair and
+/// mirror it into State.hid_profile. Returns (profile_changed, stage_changed).
+#[cfg(target_os = "linux")]
+fn on_reading(st: &Shared, ctx: &Context, calib: &mut HidCalib, now: (u16, u8)) -> (bool, bool) {
+    if calib.sample == Some(now) {
+        // same reading as before (e.g. the first one after a transient failure)
+        update(st, ctx, |s| s.dpi_stage = Some(now.1));
+        return (false, false);
+    }
+    let stage_changed = calib.sample.as_ref().is_some_and(|l| l.1 != now.1);
+    let action = {
+        let s = lock_state(st);
+        calib.apply(s.mouse.ok(), HidEvent::Reading(now))
+    };
+    let profile_changed = matches!(action, CalibAction::SetHidProfile(_));
+    mirror_calib_action(st, ctx, action);
+    update(st, ctx, |s| s.dpi_stage = Some(now.1));
+    (profile_changed, stage_changed)
 }
 
 /// The mouse keeps a change only when ratbagd took it; the UI reads `State`, so it never
@@ -786,11 +1073,27 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
                 }
             }
         }
-        MouseCmd::Activate(..) => {} // the next reload picks up the new active flags from ratbagd
+        MouseCmd::Activate(_, "Profile") => {
+            // ratbagd follows a UI activation, so its IsActive is the new profile now; drop
+            // the HID++ override until the next HID++ reading, because it still points at
+            // the profile we just left
+            st.hid_profile = None;
+        }
+        MouseCmd::Activate(..) => {} // a resolution activation doesn't change the profile
     }
 }
 
 // ---------------------------------------------------------------- headset
+
+/// Poll cadence for the headset worker: one headsetcontrol sample every HEADSET_POLL,
+/// measured as a fixed deadline (the receive timeout waits only for the remaining slice),
+/// so device I/O doesn't stretch the gap. The deadline is preserved across command wakeups
+/// (`recv_tick` returns early for a command without moving it), so queued commands can
+/// never trigger a poll — and with it a reapply/retry round — early. Short on purpose: a
+/// power cycle that starts and ends between two polls leaves no trace in the snapshots
+/// (`came_back` can only see a poll that catches the headset Missing or Off), so the blind
+/// window is one poll gap. 5 s here is the same order as the mic worker's 3 s amixer poll.
+const HEADSET_POLL: Duration = Duration::from_secs(5);
 
 /// The low-battery warning decision: (notify now, new warned flag). Warn once at 15% or
 /// below, re-arm above 20% or while charging, leave everything else unchanged.
@@ -803,54 +1106,284 @@ fn battery_warn(b: &audio::Battery, warned: bool) -> (bool, bool) {
     }
 }
 
-fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
-    let mut warned = false;
-    loop {
-        let dev = match audio::headset() {
-            Ok(Some(h)) => Dev::Ok(h),
-            Ok(None) => Dev::Missing("No headset found by headsetcontrol.".into()),
-            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
-                Dev::Missing("Needs HeadsetControl (github.com/Sapd/HeadsetControl).".into())
+/// A failed re-send waiting for a bounded retry on later live polls:
+/// (flag, value, name, attempts so far, including the initial reapply).
+type Resend = (&'static str, u32, &'static str, u8);
+
+/// Retry a failed re-send at most this many times after the initial attempt.
+const RESEND_RETRIES: u8 = 3;
+
+/// Bounded retry bookkeeping for one failed re-send: None when the write succeeded (or the
+/// cap is reached and the field is given up), otherwise the next attempt count.
+fn retry_decision(attempts: u8, r: &anyhow::Result<()>) -> Option<u8> {
+    match r {
+        Ok(()) => None,
+        Err(_) if attempts < RESEND_RETRIES => Some(attempts + 1),
+        Err(_) => None,
+    }
+}
+
+/// One retry round over the failed re-sends (run on a later poll, never the one that just
+/// detected the reconnect): attempt each, keep the still-failing ones with their attempt
+/// count bumped, drop the ones that recovered or hit the cap. Returns what is still pending.
+fn retry_round(
+    st: &Shared,
+    ctx: &Context,
+    resend: Vec<Resend>,
+    set: &impl Fn(&str, u32) -> anyhow::Result<()>,
+) -> Vec<Resend> {
+    let mut still = Vec::new();
+    for (flag, value, name, attempts) in resend {
+        let r = set(flag, value);
+        match retry_decision(attempts, &r) {
+            Some(next) => {
+                if let Err(e) = &r {
+                    toast(st, ctx, format!("Headset: couldn't re-apply {name} (try {next}): {e:#}"), true);
+                }
+                still.push((flag, value, name, next));
             }
-            Err(e) => Dev::Missing(format!("{e:#}")),
-        };
-        if let Dev::Ok(h) = &dev {
-            let (notify_low, new_warned) = battery_warn(&h.battery, warned);
-            warned = new_warned;
-            if notify_low
-                && let audio::Battery::Level(p) = h.battery
-                && lock_state(&st).settings.notify_battery
-            {
-                notify("Headset battery low", &format!("{} is at {p}%", h.name));
+            None => {
+                if let Err(e) = &r {
+                    toast(st, ctx, format!("Headset: gave up re-applying {name} after {attempts} tries: {e:#}"), true);
+                }
             }
         }
-        let batteries = audio::batteries();
-        update(&st, &ctx, |s| {
-            s.headset = dev;
-            s.batteries = batteries;
-        });
+    }
+    still
+}
 
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(HeadsetCmd::Sidetone(v, prev)) => set_or_revert(&st, &ctx, "-s", v, prev, |s| &mut s.sidetone, "Sidetone set"),
-            Ok(HeadsetCmd::Idle(v, prev)) => set_or_revert(&st, &ctx, "-i", v, prev, |s| &mut s.idle_minutes, "Auto-off set"),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+/// What one wait of the headset worker's receive came back with.
+enum Tick {
+    /// A queued command arrived before the poll deadline. Handling it must not count as a
+    /// poll: the deadline is preserved across command wakeups, so a burst of commands can't
+    /// fire re-sends before a scheduled poll.
+    Command(HeadsetCmd),
+    /// The poll deadline passed: a scheduled poll (and with it the reapply/retry round) is due.
+    Poll,
+    /// The UI side is gone; the worker exits.
+    Disconnected,
+}
+
+/// Waits for a command or the scheduled poll deadline, whichever comes first. Only the
+/// timeout means a poll is due — a command wakeup returns early and leaves `next_poll`
+/// untouched, so the fixed cadence survives queued commands.
+fn recv_tick(rx: &Receiver<HeadsetCmd>, next_poll: Instant, now: Instant) -> Tick {
+    match rx.recv_timeout(next_poll.saturating_duration_since(now)) {
+        Ok(cmd) => Tick::Command(cmd),
+        Err(RecvTimeoutError::Timeout) => Tick::Poll,
+        Err(RecvTimeoutError::Disconnected) => Tick::Disconnected,
+    }
+}
+
+fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
+    let mut warned = false;
+    let mut was_ok = false;
+    let mut was_off = false;
+    let mut resend: Vec<Resend> = Vec::new();
+    // the confirmed values live in State (conf_sidetone/conf_idle), seeded from Settings at
+    // startup, so a crashed-and-restarted worker (go) keeps them: a rejected command reverts
+    // to them, and reapply re-sends them on a reconnect — never a still-pending edit in
+    // Settings, whose own queued command re-sends (and confirms or reverts) it when it runs.
+    // Fixed poll cadence: the receive waits only for the remaining slice of HEADSET_POLL,
+    // so the device I/O (headsetcontrol, upower) doesn't stretch the gap between polls and
+    // with it the blind window for a between-polls power cycle. A command wakeup returns
+    // early WITHOUT moving the deadline, so a queued command can never trigger a poll (and
+    // with it a reapply/retry round) before the scheduled deadline. next_poll starts at now
+    // so the first poll happens immediately at startup.
+    let mut next_poll = Instant::now();
+    loop {
+        match recv_tick(rx, next_poll, Instant::now()) {
+            Tick::Command(HeadsetCmd::Sidetone(seq, v)) => {
+                set_or_revert(&st, &ctx, HField::Sidetone, seq, v, &mut resend, audio::headset_set);
+            }
+            Tick::Command(HeadsetCmd::Idle(seq, v)) => {
+                set_or_revert(&st, &ctx, HField::Idle, seq, v, &mut resend, audio::headset_set);
+            }
+            Tick::Disconnected => return,
+            Tick::Poll => {
+                let dev = match audio::headset() {
+                    Ok(Some(h)) => Dev::Ok(h),
+                    Ok(None) => Dev::Missing("No headset found by headsetcontrol.".into()),
+                    Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
+                        Dev::Missing("Needs HeadsetControl (github.com/Sapd/HeadsetControl).".into())
+                    }
+                    Err(e) => Dev::Missing(format!("{e:#}")),
+                };
+                // headsetcontrol can't read sidetone/auto-off back and many headsets go back to their
+                // firmware default on power-cycle, so when the headset (re)appears, re-send the values
+                // it last confirmed (None = never confirmed, push nothing)
+                // retries are deferred to later polls: the poll that just detected the (re)connect
+                // must not fire them again immediately — the headset may not take writes yet
+                let came = came_back(was_ok, was_off, &dev);
+                if came {
+                    resend = reapply(&st, &ctx).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
+                }
+                // bounded retry of failed re-sends on later live polls while the headset stays
+                // connected; a later detected reconnect restarts the count via came above
+                if !came && matches!(&dev, Dev::Ok(_)) && !resend.is_empty() {
+                    resend = retry_round(&st, &ctx, std::mem::take(&mut resend), &audio::headset_set);
+                }
+                was_ok = matches!(&dev, Dev::Ok(_));
+                was_off = matches!(&dev, Dev::Ok(h) if h.battery == audio::Battery::Off);
+                if let Dev::Ok(h) = &dev {
+                    let (notify_low, new_warned) = battery_warn(&h.battery, warned);
+                    warned = new_warned;
+                    if notify_low
+                        && let audio::Battery::Level(p) = h.battery
+                        && lock_state(&st).settings.notify_battery
+                    {
+                        notify("Headset battery low", &format!("{} is at {p}%", h.name));
+                    }
+                }
+                let batteries = audio::batteries();
+                update(&st, &ctx, |s| {
+                    s.headset = dev;
+                    s.batteries = batteries;
+                });
+
+                next_poll = (next_poll + HEADSET_POLL).max(Instant::now());
+            }
         }
     }
 }
 
-/// The slider already saved `v`; put `prev` back if the headset didn't take it (unless it moved on since).
-fn set_or_revert(st: &Shared, ctx: &Context, flag: &str, v: u32, prev: u32, field: fn(&mut Settings) -> &mut u32, ok: &str) {
-    let r = audio::headset_set(flag, v);
-    if r.is_err() {
-        update(st, ctx, |s| {
-            let f = field(&mut s.settings);
-            if *f == v {
-                *f = prev;
-            }
-        });
+/// True on a (re)connect: the previous poll saw no usable headset and this one does. A
+/// headset that answers but reports its battery "off" counts as absent, so a power cycle
+/// that any poll catches — empty device list (Missing) or listed-but-off — is detected even
+/// when the polls before and after both saw an Ok headset. (A cycle that starts and ends
+/// entirely inside one HEADSET_POLL gap, with a live battery reading at both samples,
+/// still leaves no trace in headsetcontrol's output; the 5 s poll keeps that window small.)
+/// Startup with a headset counts: was_ok starts false.
+fn came_back(was_ok: bool, was_off: bool, dev: &Dev<audio::Headset>) -> bool {
+    match dev {
+        Dev::Ok(h) => !was_ok || (was_off && h.battery != audio::Battery::Off),
+        _ => false,
     }
-    report(st, ctx, r, ok);
+}
+
+/// The (flag, value, name) commands to re-send to a headset that just came back: only values
+/// the headset last confirmed (State.conf_*, Some), so a fresh install pushes nothing onto
+/// the headset, and a still-pending edit in Settings is not pushed here — its own queued
+/// command re-sends it.
+fn reapply_list(s: &State) -> Vec<(&'static str, u32, &'static str)> {
+    let mut v = Vec::new();
+    if let Some(x) = s.conf_sidetone {
+        v.push(("-s", x, "sidetone"));
+    }
+    if let Some(x) = s.conf_idle {
+        v.push(("-i", x, "auto-off"));
+    }
+    v
+}
+
+/// Re-send the last confirmed sidetone/auto-off to a headset that just (re)appeared.
+/// Returns the entries that failed, for the bounded retry on later polls.
+fn reapply(st: &Shared, ctx: &Context) -> Vec<(&'static str, u32, &'static str)> {
+    reapply_with(st, ctx, audio::headset_set)
+}
+
+/// The todo list is computed under the lock and the lock released before any device I/O:
+/// holding it across the loop would stall the UI during each write and deadlock the worker
+/// on the first failed re-send, when `toast` locks the same mutex. Returns the failed entries.
+fn reapply_with(
+    st: &Shared,
+    ctx: &Context,
+    set: impl Fn(&str, u32) -> anyhow::Result<()>,
+) -> Vec<(&'static str, u32, &'static str)> {
+    let todo = reapply_list(&lock_state(st));
+    let mut failed = Vec::new();
+    for (flag, value, name) in todo {
+        if let Err(e) = set(flag, value) {
+            toast(st, ctx, format!("Headset: couldn't re-apply {name}: {e:#}"), true);
+            failed.push((flag, value, name));
+        }
+    }
+    failed
+}
+
+/// One writable headset setting: how to reach its stored value, confirmed value and edit
+/// counter in State.
+#[derive(Clone, Copy)]
+enum HField {
+    Sidetone,
+    Idle,
+}
+
+impl HField {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Sidetone => "-s",
+            Self::Idle => "-i",
+        }
+    }
+    fn ok(self) -> &'static str {
+        match self {
+            Self::Sidetone => "Sidetone set",
+            Self::Idle => "Auto-off set",
+        }
+    }
+    fn value(self, s: &mut State) -> &mut Option<u32> {
+        match self {
+            Self::Sidetone => &mut s.settings.sidetone,
+            Self::Idle => &mut s.settings.idle_minutes,
+        }
+    }
+    fn conf(self, s: &mut State) -> &mut Option<u32> {
+        match self {
+            Self::Sidetone => &mut s.conf_sidetone,
+            Self::Idle => &mut s.conf_idle,
+        }
+    }
+    fn seq(self, s: &mut State) -> &mut u64 {
+        match self {
+            Self::Sidetone => &mut s.sidetone_seq,
+            Self::Idle => &mut s.idle_seq,
+        }
+    }
+}
+
+/// The slider already saved `v` as edit `seq`; if the headset took it, remember it as the new
+/// confirmed value, otherwise put the last confirmed value back — but only while this
+/// command is still the newest edit for the field, so an older failed command whose value
+/// merely repeats the newest one can't revert the stored value out from under the newer edit.
+fn set_or_revert(
+    st: &Shared,
+    ctx: &Context,
+    f: HField,
+    seq: u64,
+    v: u32,
+    resend: &mut Vec<Resend>,
+    set: impl Fn(&str, u32) -> anyhow::Result<()>,
+) {
+    let r = set(f.flag(), v);
+    if r.is_ok() {
+        // a newer write succeeded: its field no longer needs a re-send retry
+        resend.retain(|(flag, ..)| *flag != f.flag());
+    }
+    update(st, ctx, |s| {
+        if r.is_ok() {
+            *f.conf(s) = Some(v);
+        } else {
+            let c = *f.conf(s);
+            revert_if_latest(s, f, seq, v, c);
+        }
+    });
+    report(st, ctx, r, f.ok());
+}
+
+/// Revert the stored field when `seq` is still the newest edit stored for it; a newer edit
+/// owns the field now and its own command will revert (or confirm) it.
+fn revert_if_latest(s: &mut State, f: HField, seq: u64, v: u32, confirmed: Option<u32>) {
+    if *f.seq(s) == seq {
+        revert_to_confirmed(f.value(s), v, confirmed);
+    }
+}
+
+/// Put the last confirmed value back when the stored one is still the value that failed.
+fn revert_to_confirmed(f: &mut Option<u32>, v: u32, confirmed: Option<u32>) {
+    if *f == Some(v) {
+        *f = confirmed;
+    }
 }
 
 // -------------------------------------------------------------------- mic
@@ -1022,6 +1555,258 @@ mod tests {
     }
 
     #[test]
+    fn a_headset_coming_back_reapplies_only_what_was_confirmed() {
+        // fresh install (nothing ever confirmed): re-apply nothing
+        assert!(reapply_list(&State::default()).is_empty());
+        // confirmed values are re-sent, in a stable order
+        let s = State::new(Settings { sidetone: Some(64), idle_minutes: Some(30), ..Default::default() });
+        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+        // only one of them confirmed
+        let s = State::new(Settings { idle_minutes: Some(0), ..Default::default() });
+        assert_eq!(reapply_list(&s), vec![("-i", 0, "auto-off")]);
+    }
+
+    #[test]
+    fn reapply_sends_confirmed_values_not_a_pending_edit() {
+        // Settings can hold a pending edit whose command hasn't run yet; the headset last
+        // confirmed 64, so a reconnect must re-send 64, not the pending 100 — the queued
+        // command for 100 runs right after reapply and confirms (or reverts) it itself. (If
+        // reapply pushed the pending 100 and that command then failed, the rollback would
+        // leave the stored value different from what the headset actually has.)
+        let mut s = State::new(Settings { sidetone: Some(64), ..Default::default() });
+        s.settings.sidetone = Some(100); // pending edit, not confirmed
+        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone")]);
+        // never confirmed: push nothing even though a pending edit exists
+        let mut s = State::default();
+        s.settings.sidetone = Some(100);
+        assert!(reapply_list(&s).is_empty());
+    }
+
+    #[test]
+    fn a_failed_reapply_toasts_and_never_holds_the_lock_across_device_io() {
+        let st: Shared = Arc::new(Mutex::new(State::new(Settings {
+            sidetone: Some(64),
+            idle_minutes: Some(30),
+            ..Default::default()
+        })));
+        let ctx = Context::default();
+        // run reapply on a thread with a timeout: if the todo list were computed in the for
+        // head, the guard would live across the loop and the first failed re-send would
+        // deadlock in toast's lock on the same mutex — this would time out instead
+        let (done_tx, done_rx) = channel();
+        let (st2, ctx2) = (st.clone(), ctx.clone());
+        let failed = std::thread::spawn(move || {
+            let failed = reapply_with(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")));
+            let _ = done_tx.send(());
+            failed
+        });
+        assert!(done_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "reapply deadlocked on the state lock");
+        let failed = failed.join().unwrap();
+        let s = lock_state(&st);
+        let t = s.toast.as_ref().expect("a failed re-send must raise an error toast");
+        assert!(t.error);
+        assert!(t.text.contains("couldn't re-apply"), "{}", t.text);
+        // both confirmed values were attempted; the folded toast names both
+        assert!(t.text.contains("sidetone") && t.text.contains("auto-off"), "{}", t.text);
+        // ... and both are returned for the bounded retry on later polls
+        assert_eq!(failed.len(), 2);
+        assert!(failed.iter().any(|(f, ..)| *f == "-s"));
+        assert!(failed.iter().any(|(f, ..)| *f == "-i"));
+    }
+
+    #[test]
+    fn a_failed_resend_is_retried_only_a_bounded_number_of_times() {
+        assert_eq!(retry_decision(1, &Ok(())), None, "a success stops the retry");
+        assert_eq!(retry_decision(1, &Err(anyhow::anyhow!("x"))), Some(2));
+        assert_eq!(retry_decision(RESEND_RETRIES - 1, &Err(anyhow::anyhow!("x"))), Some(RESEND_RETRIES));
+        assert_eq!(retry_decision(RESEND_RETRIES, &Err(anyhow::anyhow!("x"))), None, "at the cap: give up");
+    }
+
+    #[test]
+    fn failed_resends_retry_on_later_polls_until_they_recover_and_a_newer_write_cancels() {
+        let st: Shared = Arc::new(Mutex::new(State::new(Settings {
+            sidetone: Some(64),
+            idle_minutes: Some(30),
+            ..Default::default()
+        })));
+        let ctx = Context::default();
+        // initial reapply failed both (attempts = 1); on later polls -s recovers from the
+        // 3rd call on, -i only from the 5th — so the rounds interleave
+        let calls = std::cell::Cell::new(0u32);
+        let set = |flag: &str, _v: u32| {
+            let k = calls.get() + 1;
+            calls.set(k);
+            // sidetone recovers on the first retry; auto-off only on the second
+            if flag == "-s" || (flag == "-i" && k >= 3) { Ok(()) } else { Err(anyhow::anyhow!("not ready")) }
+        };
+        let pending = vec![("-s", 64, "sidetone", 1), ("-i", 30, "auto-off", 1)];
+        // later poll 1: sidetone recovers, auto-off still fails and keeps its attempt count
+        let still = retry_round(&st, &ctx, pending, &set);
+        assert_eq!(still, vec![("-i", 30, "auto-off", 2)]);
+        // an intervening successful command for sidetone cancels its (already gone) retry
+        // and confirms the new value
+        let mut resend: Vec<Resend> = vec![("-s", 64, "sidetone", 2)];
+        set_or_revert(&st, &ctx, HField::Sidetone, 1, 100, &mut resend, |_, _| Ok(()));
+        assert!(resend.is_empty(), "a newer successful write cancels the field's retry");
+        assert_eq!(lock_state(&st).conf_sidetone, Some(100));
+        // later poll 2: auto-off recovers, nothing left pending
+        let still = retry_round(&st, &ctx, still, &set);
+        assert!(still.is_empty(), "auto-off recovers on a later poll");
+        // if everything keeps failing, the cap ends the retries
+        let never = |_: &str, _: u32| Err(anyhow::anyhow!("nope"));
+        let mut pend = vec![("-s", 64, "sidetone", 1)];
+        for _ in 0..RESEND_RETRIES {
+            pend = retry_round(&st, &ctx, std::mem::take(&mut pend), &never);
+        }
+        assert!(pend.is_empty(), "gives up at the cap");
+    }
+
+    #[test]
+    fn command_wakeups_do_not_trigger_polls_only_the_deadline_do() {
+        let (tx, rx) = std::sync::mpsc::channel::<HeadsetCmd>();
+        let start = Instant::now();
+        let next_poll = start + Duration::from_millis(300);
+        // a queued command wakes the receive immediately, long before the deadline: it is
+        // handled as a command, not as a poll
+        tx.send(HeadsetCmd::Sidetone(7, 42)).unwrap();
+        let t = Instant::now();
+        match recv_tick(&rx, next_poll, t) {
+            Tick::Command(HeadsetCmd::Sidetone(seq, v)) => assert_eq!((seq, v), (7, 42)),
+            Tick::Command(HeadsetCmd::Idle(_, _)) => panic!("wrong command variant"),
+            Tick::Poll => panic!("a queued command must not trigger a poll"),
+            Tick::Disconnected => panic!("the sender is alive"),
+        }
+        assert!(t.elapsed() < Duration::from_millis(200), "the command must not wait for the deadline (took {:?})", t.elapsed());
+        // with nothing queued, the same (unchanged) deadline still gates the poll: the
+        // receive waits out the remaining slice and only then reports Poll
+        let t = Instant::now();
+        assert!(matches!(recv_tick(&rx, next_poll, t), Tick::Poll), "only the timeout means a poll is due");
+        assert!(t.elapsed() >= Duration::from_millis(200), "the poll fired before the deadline (after {:?})", t.elapsed());
+        // a deadline already in the past polls immediately (the startup first poll)
+        assert!(matches!(recv_tick(&rx, start, Instant::now()), Tick::Poll));
+        drop(tx);
+        assert!(matches!(recv_tick(&rx, Instant::now(), Instant::now()), Tick::Disconnected));
+    }
+
+    #[test]
+    fn a_restarted_headset_worker_keeps_confirmed_values_not_a_pending_edit() {
+        // startup seeds the confirmed values from Settings exactly once (State::new)
+        let mut s = State::new(Settings { sidetone: Some(64), idle_minutes: Some(30), ..Default::default() });
+        assert_eq!((s.conf_sidetone, s.conf_idle), (Some(64), Some(30)));
+        // the user queues a new sidetone edit, then the worker panics before running it;
+        // `go` restarts the worker with the queue intact — the restart must read the
+        // confirmed values from State, not the pending edit now sitting in Settings
+        s.settings.sidetone = Some(100);
+        s.sidetone_seq += 1;
+        // the startup reapply of the restarted worker sends the confirmed 64, not 100
+        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+        // the queued command for 100 then fails: it is the newest edit, so the stored value
+        // reverts to the confirmed 64 — not to itself, which would make every later
+        // reconnect retry a value the headset rejected
+        let (seq, c) = (s.sidetone_seq, s.conf_sidetone);
+        revert_if_latest(&mut s, HField::Sidetone, seq, 100, c);
+        assert_eq!(s.settings.sidetone, Some(64), "a rejected value must not survive as confirmed");
+        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+    }
+
+    #[test]
+    fn a_rejected_write_reverts_only_while_it_is_still_the_newest_edit() {
+        // the user queued 64, 100, then 64 (edits 1, 2, 3) and the UI already stored the last
+        let mut s = State { sidetone_seq: 3, ..Default::default() };
+        s.settings.sidetone = Some(64);
+        // cmd1 (64, seq 1) fails, but edit 3 superseded it: no revert, even though the value
+        // in the field matches cmd1's value
+        revert_if_latest(&mut s, HField::Sidetone, 1, 64, None);
+        assert_eq!(s.settings.sidetone, Some(64), "a newer edit must survive an older command's failure");
+        // cmd2 (100, seq 2) then succeeded, so the worker's confirmed value is now 100 ...
+        // cmd3 (64, seq 3) fails and is still the newest edit: revert to the confirmed 100
+        revert_if_latest(&mut s, HField::Sidetone, 3, 64, Some(100));
+        assert_eq!(s.settings.sidetone, Some(100), "the headset holds 100, so that is what stays stored");
+        // a command that is not the newest edit never touches the field, whatever the values
+        let mut s = State { sidetone_seq: 5, ..Default::default() };
+        s.settings.sidetone = Some(90);
+        revert_if_latest(&mut s, HField::Sidetone, 4, 90, Some(100));
+        assert_eq!(s.settings.sidetone, Some(90));
+        // the newest edit failing does revert, to the confirmed value (or to never-set)
+        let mut s = State { idle_seq: 2, ..Default::default() };
+        s.settings.idle_minutes = Some(45);
+        revert_if_latest(&mut s, HField::Idle, 2, 45, None);
+        assert_eq!(s.settings.idle_minutes, None);
+    }
+
+    #[test]
+    fn came_back_fires_on_a_reconnect_even_between_ok_polls() {
+        let on = audio::Headset {
+            name: "HS80".into(),
+            battery: audio::Battery::Level(80),
+            sidetone: true,
+            inactive_time: true,
+        };
+        let off = audio::Headset { battery: audio::Battery::Off, ..on.clone() };
+        // startup with a headset counts as coming back
+        assert!(came_back(false, false, &Dev::Ok(on.clone())));
+        // still connected and on: no re-apply
+        assert!(!came_back(true, false, &Dev::Ok(on.clone())));
+        // still missing: nothing
+        assert!(!came_back(false, false, &Dev::Missing("off".into())));
+        assert!(!came_back(true, false, &Dev::Missing("gone".into())));
+        // Missing → Ok: a power cycle caught by a poll while off
+        assert!(came_back(false, false, &Dev::Ok(on.clone())));
+        // Ok but listed as off → Ok with a level: also a power cycle, seen between Ok samples
+        assert!(came_back(true, true, &Dev::Ok(on.clone())), "off-but-listed → on is a reconnect");
+        // off and still off: nothing
+        assert!(!came_back(true, true, &Dev::Ok(off.clone())));
+        // a battery-less (wired) headset that always reports Off still gets the startup re-apply
+        assert!(came_back(false, false, &Dev::Ok(off)));
+    }
+
+    #[test]
+    fn a_rejected_headset_value_reverts_to_the_last_confirmed_one() {
+        // two quick slider changes, both rejected by the headset: the stored value must go
+        // back to the last value the headset CONFIRMED, not to the UI's intermediate value
+        let mut f = Some(100); // the UI already stored the second change
+        let confirmed = Some(0); // what the headset actually has
+        revert_to_confirmed(&mut f, 64, confirmed); // cmd1 (64): the field moved on, no revert
+        assert_eq!(f, Some(100));
+        revert_to_confirmed(&mut f, 100, confirmed); // cmd2 (100) failed: revert
+        assert_eq!(f, Some(0), "the headset never got 64 or 100, so neither may stay stored");
+        // starting from None (never set), two rejected writes must not leave a rejected value
+        let mut f = Some(100);
+        revert_to_confirmed(&mut f, 64, None);
+        revert_to_confirmed(&mut f, 100, None);
+        assert_eq!(f, None, "reapply must not push a value the headset rejected");
+        // a single rejected change reverts too
+        let mut f = Some(64);
+        revert_to_confirmed(&mut f, 64, Some(0));
+        assert_eq!(f, Some(0));
+    }
+
+    #[test]
+    fn old_settings_files_with_plain_sidetone_values_load_as_set() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-hs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        // alpha.6 and older stored plain numbers: those count as "the user set this"
+        std::fs::write(&p, r#"{"sidetone": 64, "idle_minutes": 30}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.sidetone, Some(64));
+        assert_eq!(s.idle_minutes, Some(30));
+        assert!(!dir.join("settings.json.bad").exists(), "nothing was dropped");
+        // null / missing: never set, and nothing is dropped either
+        std::fs::write(&p, r#"{"sidetone": null, "idle_minutes": 0}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.sidetone, None);
+        assert_eq!(s.idle_minutes, Some(0));
+        assert!(!dir.join("settings.json.bad").exists());
+        // a wrong-typed value falls back to "never set" and is kept as .bad
+        std::fs::write(&p, r#"{"sidetone": -1}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.sidetone, None);
+        assert!(dir.join("settings.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn settings_roundtrip() {
         let s = Settings { theme: "Nord".into(), lcd_angle: -90.0, ..Default::default() };
         let json = serde_json::to_string(&s).unwrap();
@@ -1030,7 +1815,7 @@ mod tests {
         let partial: Settings = serde_json::from_str(r#"{"theme":"Dracula"}"#).unwrap();
         assert!(partial.theme == "Dracula");
         assert!(partial.close_to_tray);
-        assert!(partial.idle_minutes == 10);
+        assert!(partial.idle_minutes.is_none(), "never set: no re-apply on reconnect");
         // unknown fields are ignored (a future version may add some)
         let extra: Settings = serde_json::from_str(r#"{"theme":"Nord","nonsense":1}"#).unwrap();
         assert!(extra.theme == "Nord");
@@ -1118,6 +1903,177 @@ mod tests {
         // accepted rotation: now it moves
         angle_done(&mut st, &Ok(()), 90.0);
         assert!(st.settings.lcd_angle == 90.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hidpp_calibration_and_state_survive_read_and_reload_failures() {
+        use crate::mouse::{Mouse, Profile};
+        // profiles 0..=2, ratbagd's IsActive stale at 0; HID++ numbers profiles 1-based
+        let dev0: zbus::OwnedObjectPath = "/org/ratbag/device0".try_into().unwrap();
+        let dev1: zbus::OwnedObjectPath = "/org/ratbag/device1".try_into().unwrap();
+        let m = Mouse {
+            path: dev0.clone(),
+            name: "G502 HERO".into(),
+            model: "g502-hero".into(),
+            profiles: (0..=2)
+                .map(|i| Profile {
+                    path: format!("/org/ratbag/profile{i}").try_into().unwrap(),
+                    index: i,
+                    active: i == 0,
+                    resolutions: vec![],
+                    buttons: vec![],
+                })
+                .collect(),
+        };
+        // drive the worker's actual branch functions against a real shared State
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let ctx = Context::default();
+        let mut calib = HidCalib::default();
+        let pair = |c: &HidCalib| (c.sample, c.resolved);
+        let hid = |st: &Shared| lock_state(st).hid_profile;
+        // reload Ok with device0: no sample yet, nothing invalidated
+        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
+        assert_eq!(hid(&st), None);
+        // first reading is the baseline; switch 1 -> 2 anchors at stale IsActive 0 -> index 1
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (1, 0)), (false, false));
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (true, false));
+        assert_eq!(pair(&calib), (Some((2, 0)), Some(1)));
+        assert_eq!(hid(&st), Some(1), "the resolved index must reach State.hid_profile");
+        // the read-failure branch: pair AND State.hid_profile survive
+        on_read_failed(&st, &ctx, &mut calib);
+        assert_eq!(pair(&calib), (Some((2, 0)), Some(1)), "the read-failure branch must keep the pair");
+        assert_eq!(hid(&st), Some(1), "the read-failure branch must keep State.hid_profile");
+        // the reload-failure branch (marks the mouse missing): both survive too
+        on_reload_failed(&st, &ctx, &mut calib, "ratbagd gone".into());
+        assert!(matches!(lock_state(&st).mouse, Dev::Missing(_)));
+        assert_eq!(pair(&calib), (Some((2, 0)), Some(1)), "the reload-failure branch must keep the pair");
+        assert_eq!(hid(&st), Some(1), "missing() must not clear State.hid_profile");
+        // the same device reloads: pair and State survive; the recovered reading is no change
+        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
+        assert_eq!(hid(&st), Some(1));
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (false, false));
+        // the next switch 2 -> 3 anchors at the RESOLVED 1 -> index 2 (hardware truth), mirrored
+        // into State; had the failures cleared the pair, it would resolve to index 1
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (3, 0)), (true, false));
+        assert_eq!(pair(&calib), (Some((3, 0)), Some(2)));
+        assert_eq!(hid(&st), Some(2));
+        // a different device reloads: the WHOLE calibration is invalidated, State cleared —
+        // even with no sample yet, so a replacement mouse can't inherit the old base
+        on_reload_ok(&st, &ctx, &mut calib, &dev1);
+        assert_eq!(pair(&calib), (None, None));
+        assert_eq!(hid(&st), None);
+        assert_eq!(calib.base, None);
+        // the new device's first reading is a fresh baseline anchored at IsActive again
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (1, 0)), (false, false));
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (true, false));
+        assert_eq!(hid(&st), Some(1));
+        assert_eq!(calib.base, Some(1), "1-based HID++ learned: hid 2 resolved to index 1");
+        // a successful UI profile activation re-baselines pair and State but KEEPS the base
+        on_rebaselined(&st, &ctx, &mut calib, None);
+        assert_eq!(pair(&calib), (None, None));
+        assert_eq!(hid(&st), None);
+        assert_eq!(calib.base, Some(1), "the numbering base survives the activation");
+        // ... but a device change right after the activation clears it too (no sample yet)
+        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        assert_eq!(calib.base, None, "a different device must not inherit the old base");
+        assert_eq!(hid(&st), None);
+        // reload the same device, learn the base again, then activate
+        on_reload_ok(&st, &ctx, &mut calib, &dev1);
+        update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (1, 0)), (false, false));
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (true, false));
+        assert_eq!(calib.base, Some(1));
+        on_rebaselined(&st, &ctx, &mut calib, None);
+        // the mouse switches profile inside the activation window: the next reading pairs
+        // with a known index via the base (HID 3 with base 1 -> index 2), never IsActive
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (3, 0)), (true, false));
+        assert_eq!(hid(&st), Some(2), "the post-activation baseline pairs by numbering base");
+        // switching back (HID 3 -> 2, delta -1) anchors at the resolved 2 -> index 1;
+        // anchoring at stale IsActive 0 would wrongly give index 0
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (true, false));
+        assert_eq!(hid(&st), Some(1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_first_activation_pairs_the_baseline_with_the_activated_index_not_a_raw_match() {
+        use crate::mouse::{Mouse, Profile};
+        // 1-based HID++ device, profiles 0..=2: activating index 1 shows raw 2, which a
+        // bare 0-based raw match would misread as index 2
+        let dev0: zbus::OwnedObjectPath = "/org/ratbag/device0".try_into().unwrap();
+        let dev1: zbus::OwnedObjectPath = "/org/ratbag/device1".try_into().unwrap();
+        let m = Mouse {
+            path: dev0.clone(),
+            name: "G502 HERO".into(),
+            model: "g502-hero".into(),
+            profiles: (0..=2)
+                .map(|i| Profile {
+                    path: format!("/org/ratbag/profile{i}").try_into().unwrap(),
+                    index: i,
+                    active: i == 0,
+                    resolutions: vec![],
+                    buttons: vec![],
+                })
+                .collect(),
+        };
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let ctx = Context::default();
+        let mut calib = HidCalib::default();
+        let hid = |st: &Shared| lock_state(st).hid_profile;
+        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
+        // baseline reading, then a UI activation of index 1 (raw 2 on this device)
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (false, false));
+        on_rebaselined(&st, &ctx, &mut calib, Some(1));
+        assert_eq!(calib.base, None, "no base before any pairing");
+        // the first post-activation reading pairs with the ACTIVATED index, and the base is
+        // stored from that pairing (2 - 1 = 1, i.e. 1-based) — not from a raw match
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (true, false));
+        assert_eq!(hid(&st), Some(1), "pairs with the activated index, not the raw number");
+        assert_eq!(calib.base, Some(1));
+        // later deltas anchor correctly: HID 2 -> 3 moves index 1 -> 2
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (3, 0)), (true, false));
+        assert_eq!(hid(&st), Some(2));
+        // with neither a base nor an activated index, the baseline stays unresolved and no
+        // base is stored (a device change discards the learned base first)
+        on_reload_ok(&st, &ctx, &mut calib, &dev1);
+        assert_eq!(calib.base, None, "the device change discarded the base");
+        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
+        on_rebaselined(&st, &ctx, &mut calib, None);
+        assert_eq!(calib.base, None);
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (true, false));
+        assert_eq!(hid(&st), None, "unresolved without base or activated index");
+        assert_eq!(calib.base, None, "an unresolved pairing must not store a base");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_successful_profile_activation_rebaselines_the_hidpp_sample() {
+        use crate::mouse::{Action, Resolution};
+        let path: zbus::OwnedObjectPath = "/p0".try_into().unwrap();
+        let res = Resolution {
+            path: "/p0/r0".try_into().unwrap(),
+            index: 0,
+            dpi: 800,
+            pair: false,
+            allowed: vec![400, 800],
+            active: true,
+            default: false,
+        };
+        // successful UI profile activation: re-baseline (IsActive is the truth again)
+        assert!(rebaseline_after_command(&MouseCmd::Activate(path.clone(), "Profile"), true));
+        // failed activation: keep the sample and the hid_profile override
+        assert!(!rebaseline_after_command(&MouseCmd::Activate(path.clone(), "Profile"), false));
+        // a resolution activation doesn't change profiles: keep the sample
+        assert!(!rebaseline_after_command(&MouseCmd::Activate(path, "Resolution"), true));
+        // other commands keep the sample too, so a hardware switch during them is detected
+        assert!(!rebaseline_after_command(&MouseCmd::Dpi(res.clone(), 1600), true));
+        assert!(!rebaseline_after_command(&MouseCmd::Dpi(res, 1600), false));
+        assert!(!rebaseline_after_command(&MouseCmd::Action("/p0/b0".try_into().unwrap(), Action::Button(5)), true));
     }
 
     #[cfg(target_os = "linux")]
@@ -1368,7 +2324,7 @@ mod tests {
         std::fs::write(&p, r#"{"theme": 5, "sidetone": 40}"#).unwrap();
         let s = Settings::load_from(&p);
         assert!(s.theme == "Midnight", "the wrong-typed field falls back to its default");
-        assert!(s.sidetone == 40, "the good field must survive");
+        assert!(s.sidetone == Some(40), "the good field must survive");
         assert!(s.close_to_tray, "untouched fields keep their defaults");
         assert_eq!(
             std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(),
@@ -1402,7 +2358,7 @@ mod tests {
         std::fs::write(&p, r#"{"theme": null, "sidetone": 30}"#).unwrap();
         let s = Settings::load_from(&p);
         assert!(s.theme == "Midnight");
-        assert!(s.sidetone == 30);
+        assert!(s.sidetone == Some(30));
         assert!(dir.join("settings.json.bad").exists(), "the dropped field is kept for recovery");
         // null is a real value for an optional field: kept, nothing dropped
         let dir2 = std::env::temp_dir().join(format!("rig-hub-test-null2-{}", std::process::id()));
@@ -1550,7 +2506,7 @@ mod tests {
         let _ = std::fs::remove_file(dir.join("settings.json.bad"));
         std::fs::write(&p, b"{\"theme\":\"\xff\",\"sidetone\":7}").unwrap();
         let s = Settings::load_from(&p);
-        assert!(s.sidetone == 7);
+        assert!(s.sidetone == Some(7));
         assert_eq!(std::fs::read(dir.join("settings.json.bad")).unwrap(), b"{\"theme\":\"\xff\",\"sidetone\":7}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1648,8 +2604,8 @@ mod prop_tests {
             any::<bool>(),
             prop::option::of(proptest::collection::vec(any::<char>(), 0..20).prop_map(|cs| PathBuf::from(cs.into_iter().collect::<String>()))),
             any::<f32>().prop_filter("finite", |f| f.is_finite()),
-            any::<u32>(),
-            any::<u32>(),
+            prop::option::of(any::<u32>()),
+            prop::option::of(any::<u32>()),
         )
             .prop_map(
                 |(theme, close_to_tray, notify_dpi, notify_battery, lcd_image, lcd_angle, sidetone, idle_minutes)| Settings {
