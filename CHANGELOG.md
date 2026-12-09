@@ -18,6 +18,11 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
   command is handled without counting as a poll, so re-send retries only ever run on
   scheduled polls (5 s cadence) and a burst of commands can't exhaust the retry budget
   before the headset is ready.
+- The mouse worker no longer deadlocks when a command arrives while the mouse is marked
+  missing: the commit device path is extracted (and the State lock released) before the
+  "not connected" toast re-locks State.
+- A refused second launch now pokes the running instance's socket before exiting, so a
+  window hidden in the tray is shown again instead of staying hidden.
 
 ## [0.1.0-alpha.7]
 

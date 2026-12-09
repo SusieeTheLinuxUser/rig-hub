@@ -693,6 +693,14 @@ fn cant_open(e: &anyhow::Error) -> String {
 
 // ------------------------------------------------------------------ mouse
 
+/// The device path a mouse command must commit to. The State guard is dropped before
+/// returning — never hold it across `not_connected`, which re-locks State (that deadlocks
+/// the worker and blocks the UI and every other worker).
+#[cfg(target_os = "linux")]
+fn mouse_cmd_device(st: &Shared) -> Option<zbus::OwnedObjectPath> {
+    lock_state(st).mouse.ok().map(|m| m.path.clone())
+}
+
 #[cfg(target_os = "linux")]
 fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
     use crate::mouse::{HidppDpi, Ratbag};
@@ -754,12 +762,13 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
 
         match rx.recv_timeout(Duration::from_millis(400)) {
             Ok(cmd) => {
-                let device = match lock_state(&st).mouse.ok() {
-                    Some(m) => m.path.clone(),
-                    None => {
-                        not_connected(&st, &ctx, "Mouse");
-                        continue;
-                    }
+                // extract the owned path first: the State guard must be dropped before
+                // not_connected re-locks it — a guard held across the match deadlocks
+                // the worker and blocks the UI and every other worker
+                let device = mouse_cmd_device(&st);
+                let Some(device) = device else {
+                    not_connected(&st, &ctx, "Mouse");
+                    continue;
                 };
                 update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
                 let r = match &cmd {
@@ -1951,6 +1960,23 @@ mod tests {
         // accepted rotation: now it moves
         angle_done(&mut st, &Ok(()), 90.0);
         assert!(st.settings.lcd_angle == 90.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extracting_the_mouse_command_device_never_holds_the_state_lock() {
+        use crate::mouse::Mouse;
+        // with a mouse: the command's commit path; without: None and the caller drops the
+        // command with a toast — which re-locks State, so the guard must already be gone
+        let dev0: zbus::OwnedObjectPath = "/org/ratbag/device0".try_into().unwrap();
+        let m = Mouse { path: dev0.clone(), name: "G502".into(), model: "g502".into(), profiles: vec![] };
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        st.lock().unwrap().mouse = Dev::Ok(m);
+        assert_eq!(mouse_cmd_device(&st), Some(dev0));
+        assert!(st.try_lock().is_ok(), "the State guard must be released after extracting the device path");
+        st.lock().unwrap().mouse = Dev::Missing("gone".into());
+        assert_eq!(mouse_cmd_device(&st), None);
+        assert!(st.try_lock().is_ok(), "the guard must be released — not_connected re-locks State and would deadlock");
     }
 
     #[cfg(target_os = "linux")]

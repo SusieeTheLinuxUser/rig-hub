@@ -124,7 +124,12 @@ fn lock_socket(path: &Path) -> Result<Option<(std::os::unix::net::UnixListener, 
         .ok();
     match lock.as_ref() {
         Some(f) if f.try_lock().is_ok() => {}
-        _ => return Err(()), // another instance holds the lock
+        _ => {
+            // another instance holds the lock: poke its socket first, so it shows its
+            // window (even when hidden in the tray) before this launch exits
+            let _ = UnixStream::connect(path);
+            return Err(());
+        }
     }
     let lock = lock.unwrap();
     if UnixStream::connect(path).is_ok() {
@@ -1982,6 +1987,33 @@ mod arg_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn a_refused_second_launch_still_pokes_the_running_instance() {
+        let path = std::env::temp_dir().join(format!("rig-hub-test-poke-{}.sock", std::process::id()));
+        let lock = path.with_extension("lock");
+        let first = super::lock_socket(&path).unwrap();
+        assert!(first.is_some());
+        let (listener, _lockfile) = first.unwrap(); // keep the flock held for the whole test
+        listener.set_nonblocking(true).unwrap();
+        // the second launch is refused, but must connect to the socket so the running
+        // instance's accept loop sends TrayMsg::Show (a tray-hidden window comes back)
+        assert!(super::lock_socket(&path).is_err());
+        let mut poked = false;
+        for _ in 0..100 {
+            match listener.accept() {
+                Ok(_) => {
+                    poked = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        }
+        assert!(poked, "the refused second launch must poke the socket, or a tray-hidden window stays hidden");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&lock);
+    }
+
     #[test]
     fn second_launch_is_refused() {
         let path = std::env::temp_dir().join(format!("rig-hub-test-{}.sock", std::process::id()));
