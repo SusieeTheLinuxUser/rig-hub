@@ -224,8 +224,16 @@ fn ensure_taken(r: Result<bool>, what: &str) -> Result<()> {
 /// into a black screen. `prepared` instead of the `prepare` method so tests can run it
 /// without hardware.
 fn prepared(img: RgbaImage, side: u32, angle: f32) -> RgbaImage {
+    // Crop to the LCD's aspect ratio BEFORE resizing: resize_to_fill scales first and crops
+    // after, so a very wide/short frame makes a huge intermediate — a 4096×1 frame becomes
+    // 2,621,440×640 ≈ 6.7 GB RGBA and aborts the process before any size check can run.
+    // Cropping first keeps the largest intermediate at min(w, h)² and the following uniform
+    // resize is the same scale resize_to_fill would have used.
+    let (w, h) = (img.width(), img.height());
+    let m = w.min(h);
+    let img = image::imageops::crop_imm(&img, (w - m) / 2, (h - m) / 2, m, m).to_image();
     let img = DynamicImage::ImageRgba8(img)
-        .resize_to_fill(side, side, FilterType::CatmullRom)
+        .resize_exact(side, side, FilterType::CatmullRom)
         .to_rgba8();
     let angle = if angle.is_finite() { angle.rem_euclid(360.0) } else { 0.0 };
     if angle == 0.0 {
@@ -533,7 +541,24 @@ mod tests {
         assert!(gif_for_lcd(&p, 64, 0.0).is_err(), "over the side cap");
         std::fs::write(&p, with_logical_screen(small, MAX_GIF_SIDE as u16, 10)).unwrap();
         assert!(gif_for_lcd(&p, 64, 0.0).is_ok(), "at the side cap");
+        // an extreme aspect inside the side cap (1×1 frame, 4096×1 logical screen) passes
+        // the decoder limits; the resize must not explode into a ~6.7 GB intermediate
+        std::fs::write(&p, with_logical_screen(encode_gif(&[(1, 1, image::Rgba([255, 0, 0, 255]))]), MAX_GIF_SIDE as u16, 1)).unwrap();
+        let out = gif_for_lcd(&p, 64, 0.0).expect("an extreme-aspect GIF at the side cap encodes fine");
+        assert!(!out.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepared_crops_before_resizing_so_wide_frames_stay_small() {
+        // resize_to_fill would scale this 4096×1 frame up to 2,621,440×640 (~6.7 GB RGBA)
+        // before cropping; crop-first keeps every intermediate at min(w, h)²
+        let img = RgbaImage::from_pixel(MAX_GIF_SIDE, 1, image::Rgba([9, 8, 7, 255]));
+        let out = prepared(img, 64, 0.0);
+        assert_eq!((out.width(), out.height()), (64, 64));
+        let img = RgbaImage::from_pixel(1, MAX_GIF_SIDE, image::Rgba([9, 8, 7, 255]));
+        let out = prepared(img, 64, 0.0);
+        assert_eq!((out.width(), out.height()), (64, 64));
     }
 
     #[test]

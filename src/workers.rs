@@ -875,6 +875,12 @@ struct HidCalib {
     sample: Option<(u16, u8)>,
     device: Option<zbus::OwnedObjectPath>,
     resolved: Option<u32>,
+    /// the learned HID++ numbering base (hid reading minus resolved index), kept across UI
+    /// activations so the first reading after a re-baseline can be paired without ratbagd's
+    /// (possibly stale) IsActive
+    base: Option<i64>,
+    /// set by a re-baseline: the next reading is the new baseline and must be paired
+    awaiting_pair: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -889,13 +895,19 @@ impl HidCalib {
                 if discard {
                     self.sample = None;
                     self.resolved = None;
+                    self.base = None;
+                    self.awaiting_pair = false;
                 }
                 self.device = Some(path);
                 if discard { CalibAction::ClearHidProfile } else { CalibAction::None }
             }
             HidEvent::Rebaselined => {
+                // ratbagd's IsActive is the truth at the activation itself, but a hardware
+                // switch inside the activation window would make it wrong for the next
+                // reading — so only the sample is dropped; the base stays to pair it
                 self.sample = None;
                 self.resolved = None;
+                self.awaiting_pair = true;
                 CalibAction::ClearHidProfile
             }
             HidEvent::Reading(now) => {
@@ -906,6 +918,21 @@ impl HidCalib {
                 match (old, m) {
                     (Some(o), Some(m)) if o.0 != now.0 => {
                         let r = resolve_hid_reading(m, self.resolved, old, now);
+                        if let Some(r) = r {
+                            self.base = Some(i64::from(now.0) - i64::from(r));
+                        }
+                        self.resolved = r;
+                        CalibAction::SetHidProfile(r)
+                    }
+                    (None, Some(m)) if self.awaiting_pair => {
+                        // first reading after a UI activation: pair the baseline with a known
+                        // index via the learned numbering base — never IsActive, which a
+                        // hardware switch in the activation window would have made stale
+                        self.awaiting_pair = false;
+                        let r = self.pair_baseline(m, now.0);
+                        if let Some(r) = r {
+                            self.base = Some(i64::from(now.0) - i64::from(r));
+                        }
                         self.resolved = r;
                         CalibAction::SetHidProfile(r)
                     }
@@ -913,6 +940,18 @@ impl HidCalib {
                 }
             }
         }
+    }
+
+    /// Pair a baseline HID++ reading with a profile index using the learned numbering base;
+    /// fall back to raw 0-based, then 1-based, matching.
+    fn pair_baseline(&self, m: &crate::mouse::Mouse, hid: u16) -> Option<u32> {
+        if let Some(b) = self.base {
+            let cand = i64::from(hid) - b;
+            if cand >= 0 && m.profiles.iter().any(|p| i64::from(p.index) == cand) {
+                return Some(cand as u32);
+            }
+        }
+        crate::mouse::resolve_profile_change(&m.profiles, None, hid, hid)
     }
 }
 
@@ -1717,13 +1756,23 @@ mod tests {
         assert_eq!(pair(&calib), (None, None));
         assert_eq!(hid(&st), None);
         // the new device's first reading is a fresh baseline anchored at IsActive again
-        assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (false, false));
-        assert_eq!(on_reading(&st, &ctx, &mut calib, (3, 0)), (true, false));
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (1, 0)), (false, false));
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (true, false));
         assert_eq!(hid(&st), Some(1));
-        // a successful UI profile activation re-baselines pair and State
+        assert_eq!(calib.base, Some(1), "1-based HID++ learned: hid 2 resolved to index 1");
+        // a successful UI profile activation re-baselines pair and State but KEEPS the base
         on_rebaselined(&st, &ctx, &mut calib);
         assert_eq!(pair(&calib), (None, None));
         assert_eq!(hid(&st), None);
+        assert_eq!(calib.base, Some(1), "the numbering base survives the activation");
+        // the mouse switches profile inside the activation window: the next reading pairs
+        // with a known index via the base (HID 3 with base 1 -> index 2), never IsActive
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (3, 0)), (true, false));
+        assert_eq!(hid(&st), Some(2), "the post-activation baseline pairs by numbering base");
+        // switching back (HID 3 -> 2, delta -1) anchors at the resolved 2 -> index 1;
+        // anchoring at stale IsActive 0 would wrongly give index 0
+        assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (true, false));
+        assert_eq!(hid(&st), Some(1));
     }
 
     #[cfg(target_os = "linux")]

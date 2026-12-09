@@ -20,7 +20,9 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - A crafted GIF whose header declares a huge logical screen (e.g. 65535×65535 in a few
   dozen bytes) could make the GIF decoder allocate ~17 GB and abort the whole app. The
   LCD GIF path now decodes with limits (512 MiB allocation cap, 4096 px per side) and
-  rejects such files with a clean error instead.
+  rejects such files with a clean error instead. The resize to the LCD also crops to the
+  screen's aspect ratio before scaling, so an extreme-aspect frame inside the cap (e.g.
+  4096×1) can no longer allocate a multi-GB intermediate and abort the app.
 - After a hardware profile switch on the mouse, the DPI readouts (pop-up, "now" pill,
   tray row, mouse page, profile highlight) no longer use the previous profile: they
   follow the profile the mouse itself reports over HID++.
