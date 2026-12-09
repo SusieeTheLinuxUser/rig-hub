@@ -30,9 +30,10 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
   bucket deletion refuses) now reports the display invalidation immediately — the UI
   forgets the old image and the error says the screen was switched but the wipe may be
   incomplete — instead of claiming the old image is still shown.
-- Kraken 2023 (0x300E) units on firmware 2.x now refuse LCD uploads up front with an
-  explicit error (GIFs are unsupported there entirely, per liquidctl issue #631) instead
-  of failing mid-transfer over the legacy bucket protocol.
+- Kraken 2023 (0x300E) units now refuse LCD uploads up front unless the firmware is
+  read back as 1.x: firmware 2.x needs a different transfer path (GIFs are unsupported
+  there entirely, per liquidctl issue #631) and an unknown/truncated firmware read is
+  refused too, instead of failing mid-transfer over the legacy bucket protocol.
 
 ## [0.1.0-alpha.7]
 

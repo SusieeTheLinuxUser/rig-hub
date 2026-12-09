@@ -68,34 +68,35 @@ pub struct Kraken {
     hid: HidDevice,
     pid: u16,
     /// firmware major, read at open for the one model that needs it (0x300E);
-    /// None = unknown (read failed): keep the legacy path
+    /// None = unknown (read failed or truncated reply) — refused by upload_gate there
     fw_major: Option<u8>,
 }
 
-/// Firmware major from a firmware-info reply: request [0x10, 0x01] is answered by
-/// [0x11, 0x01] with the version at bytes 0x11..0x14 (liquidctl `parse_firm_info`).
-fn fw_major_from_report(report: &[u8; REPORT]) -> u8 {
-    report[0x11]
+/// Firmware major from a firmware-info reply — None when the reply is too short to hold
+/// the version bytes or has the wrong prefix: a truncated reply must not read as version 0.
+/// Request [0x10, 0x01] is answered by [0x11, 0x01] with the version at 0x11..0x14
+/// (liquidctl `parse_firm_info`).
+fn fw_major_from_reply(buf: &[u8; REPORT], n: usize) -> Option<u8> {
+    (n >= 0x14 && buf[..2] == [0x11, 0x01]).then_some(buf[0x11])
 }
 
-/// liquidctl gates only the Kraken 2023 (0x300E) running firmware 2.x away from the
-/// legacy bucket transfer: there it fails with `missing messages (attempts=12, missing=1)`,
-/// and GIF uploads are unsupported outright (liquidctl issue #631). The 2023 Elite
-/// (0x300C) and the 2024 models are not affected.
-fn fw2_legacy_lcd_broken(pid: u16, fw_major: u8) -> bool {
-    pid == 0x300E && fw_major == 2
-}
-
-/// Why an LCD upload must refuse before sending anything, if so.
+/// Why an LCD upload must refuse before sending anything, if so. liquidctl gates only the
+/// Kraken 2023 (0x300E) running firmware 2.x away from the legacy bucket transfer: there it
+/// fails with `missing messages (attempts=12, missing=1)` (after possibly wiping the LCD),
+/// and GIF uploads are unsupported outright (liquidctl issue #631). The 2023 Elite (0x300C)
+/// and the 2024 models are not affected. On the 0x300E an UNKNOWN firmware is refused too:
+/// fw 2.x is only detectable by that read, and a failed/truncated read must not silently
+/// allow the broken legacy path.
 fn upload_gate(pid: u16, fw_major: Option<u8>, gif: bool) -> Option<anyhow::Error> {
-    match fw_major {
-        Some(fw) if fw2_legacy_lcd_broken(pid, fw) => Some(anyhow::Error::msg(if gif {
-            "Kraken 2023 firmware 2.x does not support GIF uploads (liquidctl issue #631); refusing before sending anything"
-        } else {
-            "Kraken 2023 firmware 2.x needs a different LCD image transfer path (liquidctl issue #631); refusing before sending anything over the legacy protocol"
-        })),
-        _ => None,
+    if pid == 0x300E && !matches!(fw_major, Some(fw) if fw != 2) {
+        let why = match fw_major {
+            Some(2) if gif => "Kraken 2023 firmware 2.x does not support GIF uploads (liquidctl issue #631)",
+            Some(2) => "Kraken 2023 firmware 2.x needs a different LCD image transfer path (liquidctl issue #631)",
+            _ => "Kraken 2023 firmware version unknown (read failed or truncated); refusing rather than risking the legacy path that fails on firmware 2.x",
+        };
+        return Some(anyhow::Error::msg(format!("{why}; refusing before sending anything")));
     }
+    None
 }
 
 impl Kraken {
@@ -112,11 +113,8 @@ impl Kraken {
                 let hid = info.open_device(api).with_context(|| format!("found {name} but can't open it"))?;
                 let mut k = Self { name, side, chunk, hid, pid, fw_major: None };
                 if pid == 0x300E {
-                    // detect firmware 2.x, which liquidctl keeps off the legacy LCD path;
-                    // a failed read leaves it unknown and the legacy path stays in use
-                    if let Ok(fw) = k.transact(&[0x10, 0x01]) {
-                        k.fw_major = Some(fw_major_from_report(&fw));
-                    }
+                    // detect firmware 2.x, which liquidctl keeps off the legacy LCD path
+                    k.fw_major = k.read_fw_major();
                 }
                 return Ok(Some(k));
             }
@@ -152,6 +150,21 @@ impl Kraken {
         self.clear();
         self.write(data)?;
         self.read_until([data[0] + 1, data[1]])
+    }
+
+    /// Firmware major (request [0x10, 0x01] → reply [0x11, 0x01], version at 0x11..0x14).
+    /// None = the read failed or the reply was truncated — never a fake version 0.
+    fn read_fw_major(&self) -> Option<u8> {
+        self.clear();
+        self.write(&[0x10, 0x01]).ok()?;
+        let mut buf = [0u8; REPORT];
+        for _ in 0..MAX_READ_ATTEMPTS {
+            let n = self.hid.read_timeout(&mut buf, 1000).ok()?;
+            if n >= 2 && buf[..2] == [0x11, 0x01] {
+                return fw_major_from_reply(&buf, n);
+            }
+        }
+        None
     }
 
     /// (brightness %, orientation 0..3)
@@ -527,28 +540,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn firmware2_kraken2023_is_gated_off_the_legacy_lcd_path() {
-        // liquidctl gates only 0x300E on firmware major 2 (issue #631)
-        assert!(fw2_legacy_lcd_broken(0x300E, 2));
-        assert!(!fw2_legacy_lcd_broken(0x300E, 1));
-        assert!(!fw2_legacy_lcd_broken(0x300C, 2), "the 2023 Elite is not affected");
-        assert!(!fw2_legacy_lcd_broken(0x3012, 2), "the 2024 Elite is not affected");
-        // firmware-info reply: [0x11, 0x01] prefix, version bytes at 0x11..0x14
-        let mut rep = [0u8; REPORT];
-        rep[0] = 0x11;
-        rep[1] = 0x01;
-        rep[0x11] = 2;
-        rep[0x12] = 0;
-        rep[0x13] = 9;
-        assert_eq!(fw_major_from_report(&rep), 2);
-        // the gate refuses before anything is sent: GIF with liquidctl's own reasoning
+    fn kraken2023_uploads_are_refused_unless_the_firmware_is_known_1x() {
+        // 0x300E + firmware 2.x: refused for GIF and image (liquidctl issue #631)
         let gif = upload_gate(0x300E, Some(2), true).unwrap();
         assert!(format!("{gif}").contains("GIF"), "{gif}");
         let img = upload_gate(0x300E, Some(2), false).unwrap();
-        assert!(format!("{img}").contains("legacy"), "{img}");
+        assert!(format!("{img}").contains("2.x"), "{img}");
+        // 0x300E + unknown firmware (read failed or truncated): refused too — a truncated
+        // reply must not read as version 0 and silently allow the broken legacy path
+        let unknown = upload_gate(0x300E, None, false).unwrap();
+        assert!(format!("{unknown}").contains("unknown"), "{unknown}");
+        assert!(upload_gate(0x300E, None, true).is_some());
+        // 0x300E + known firmware 1.x: allowed
         assert!(upload_gate(0x300E, Some(1), true).is_none());
-        assert!(upload_gate(0x300E, None, true).is_none(), "unknown firmware (read failed): keep the legacy path");
-        assert!(upload_gate(0x300C, Some(2), false).is_none());
+        // other models are never gated, whatever the firmware
+        assert!(upload_gate(0x300C, Some(2), false).is_none(), "the 2023 Elite is not affected");
+        assert!(upload_gate(0x300C, None, true).is_none());
+        assert!(upload_gate(0x3012, Some(2), true).is_none(), "the 2024 Elite is not affected");
+        // firmware-info reply parsing: [0x11, 0x01] prefix, version at 0x11, needs n >= 0x14
+        let mut rep = [0u8; REPORT];
+        rep[..2].copy_from_slice(&[0x11, 0x01]);
+        rep[0x11] = 2;
+        rep[0x12] = 0;
+        rep[0x13] = 9;
+        assert_eq!(fw_major_from_reply(&rep, REPORT), Some(2));
+        assert_eq!(fw_major_from_reply(&rep, 2), None, "a truncated reply must not read as fw 0");
+        assert_eq!(fw_major_from_reply(&rep, 0x13), None);
+        let mut wrong = [0u8; REPORT];
+        wrong[..2].copy_from_slice(&[0x31, 0x01]);
+        wrong[0x11] = 2;
+        assert_eq!(fw_major_from_reply(&wrong, REPORT), None, "wrong reply prefix");
     }
 
     #[test]
