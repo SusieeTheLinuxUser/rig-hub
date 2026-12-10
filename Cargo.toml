@@ -9,13 +9,13 @@ repository = "https://github.com/SusieeTheLinuxUser/rig-hub"
 [dependencies]
 anyhow = "1"
 dirs = "7"
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 imageproc = { version = "0.27", default-features = false }
 notify-rust = "4"
 nusb = "0.2"
-resvg = { version = "0.50", default-features = false, features = ["text"] }
+resvg = { version = "0.51", default-features = false, features = ["text"] }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
