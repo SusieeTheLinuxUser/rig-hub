@@ -534,7 +534,14 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
     let due_id = id.with("due");
     // a stored edit outside the range (the device changed meanwhile) is stale: drop it, so it
     // can never index past a shorter DPI list or be sent to the new device
-    let mut v = ui.data(|d| d.get_temp::<u32>(id)).filter(|x| range.contains(x)).unwrap_or(current);
+    let stored = ui.data(|d| d.get_temp::<u32>(id));
+    if stored.is_some_and(|x| !range.contains(&x)) {
+        ui.data_mut(|d| {
+            d.remove::<u32>(id);
+            d.remove::<f64>(due_id);
+        });
+    }
+    let mut v = stored.filter(|x| range.contains(x)).unwrap_or(current);
     let r = ui.add(
         Slider::new(&mut v, range)
             .clamping(egui::SliderClamping::Edits)
