@@ -540,7 +540,11 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
     );
     let now = ui.input(|i| i.time);
     let due = ui.data(|d| d.get_temp::<f64>(due_id));
-    if r.drag_stopped() || due.is_some_and(|t| now >= t && !r.changed() && !r.dragged()) {
+    // a held key may repeat slower than KEY_SETTLE (KDE waits 600 ms before the first repeat),
+    // so the settle only starts once the arrow keys are up
+    use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+    let held = ui.input(|i| [ArrowLeft, ArrowRight, ArrowUp, ArrowDown].iter().any(|k| i.key_down(*k)));
+    if r.drag_stopped() || due.is_some_and(|t| now >= t && !held && !r.changed() && !r.dragged()) {
         ui.data_mut(|d| {
             d.remove::<u32>(id);
             d.remove::<f64>(due_id);
@@ -552,9 +556,15 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
             d.insert_temp(id, v);
             d.insert_temp(due_id, now + KEY_SETTLE);
         });
-        ui.ctx().request_repaint_after(Duration::from_secs_f64(KEY_SETTLE));
+    } else if held && due.is_some() {
+        // restart the settle from the last frame the key was down
+        ui.data_mut(|d| d.insert_temp(due_id, now + KEY_SETTLE));
     } else if r.dragged() {
         ui.data_mut(|d| d.insert_temp(id, v));
+    }
+    if ui.data(|d| d.get_temp::<f64>(due_id)).is_some() {
+        // keep frames coming while a keyboard edit is pending, so it settles without new input
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
     None
 }
@@ -1585,6 +1595,7 @@ impl App {
             ui.label(RichText::new("Your mouse's DPI buttons step through these.").color(p.sub));
             ui.add_space(4.0);
             let n = prof.resolutions.len();
+            let prof_index = prof.index;
             for (i, r) in prof.resolutions.iter_mut().enumerate() {
                 let active = stage.map_or(r.active, |s| s as u32 == r.index);
                 ui.horizontal(|ui| {
@@ -1593,7 +1604,8 @@ impl App {
                     let new = if r.allowed.len() > 1 {
                         let at = dpi_slider_index(&r.allowed, r.dpi) as u32;
                         let allowed = r.allowed.clone();
-                        live_slider(ui, &format!("dpi{i}"), at, 0..=allowed.len() as u32 - 1, move |n| format!("{} DPI", allowed[n as usize]))
+                        // the id carries the profile, so a pending keyboard edit can never land on another profile
+                        live_slider(ui, &format!("dpi{}-{i}", prof_index), at, 0..=allowed.len() as u32 - 1, move |n| format!("{} DPI", allowed[n as usize]))
                             .map(|n| r.allowed[n as usize])
                     } else {
                         ui.label(format!("{} DPI", r.dpi));

@@ -645,7 +645,7 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                     if wiped {
                         // the old image was deleted (liquid-mode wipe, or slot 0 freed when every
                         // slot was full); the error itself says which, and how far it got
-                        anyhow::anyhow!("{e:#} — the previous image was removed from the LCD memory, so it may no longer be shown")
+                        anyhow::anyhow!("{e:#} — the previous image may no longer be shown on the LCD")
                     } else {
                         e
                     }
