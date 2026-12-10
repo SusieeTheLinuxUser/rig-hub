@@ -532,7 +532,9 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
     const KEY_SETTLE: f64 = 0.4; // seconds
     let id = ui.scope_id().with(id);
     let due_id = id.with("due");
-    let mut v = ui.data(|d| d.get_temp::<u32>(id)).unwrap_or(current);
+    // a stored edit outside the range (the device changed meanwhile) is stale: drop it, so it
+    // can never index past a shorter DPI list or be sent to the new device
+    let mut v = ui.data(|d| d.get_temp::<u32>(id)).filter(|x| range.contains(x)).unwrap_or(current);
     let r = ui.add(
         Slider::new(&mut v, range)
             .clamping(egui::SliderClamping::Edits)
@@ -556,11 +558,11 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
             d.insert_temp(id, v);
             d.insert_temp(due_id, now + KEY_SETTLE);
         });
+    } else if r.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, v));
     } else if held && due.is_some() {
         // restart the settle from the last frame the key was down
         ui.data_mut(|d| d.insert_temp(due_id, now + KEY_SETTLE));
-    } else if r.dragged() {
-        ui.data_mut(|d| d.insert_temp(id, v));
     }
     if ui.data(|d| d.get_temp::<f64>(due_id)).is_some() {
         // keep frames coming while a keyboard edit is pending, so it settles without new input
