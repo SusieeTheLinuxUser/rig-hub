@@ -10,6 +10,21 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Fixed
 
+- Opening the Headset page no longer sends anything to the headset. An out-of-range
+  sidetone or auto-off in settings.json used to be clamped to the maximum and sent; it now
+  loads as "never set", and sliders only send a value the user changed.
+- Mouse edits now say "Sent to the mouse" instead of "Saved": ratbagd writes the mouse's
+  memory in the background and can't confirm it, so the page reloads again ~3 s later to
+  show what ratbagd actually kept.
+- The profile's only left click can no longer be changed or disabled from the button
+  editor; set another button to "Left click" first.
+- A mouse whose HID++ reads keep failing is no longer reopened about twice a second; the
+  retry backs off up to 30 s.
+- When every LCD memory slot is full and an upload fails, the app no longer claims the old
+  image is still shown (it was deleted to make room).
+- Holding an arrow key on a focused slider now sends one value after you let go, not one
+  per key repeat.
+
 - The DPI stage "Use now" button now reads the click from the button's own response — the
   enclosing scope only senses hover, so the click never registered before. Clicking the
   already-shown profile in the picker now re-sends the activation too, so after a HID++

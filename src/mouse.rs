@@ -80,6 +80,13 @@ impl Action {
     }
 }
 
+/// True when the button doing `action` is the profile's only left click (`left_clicks` counts
+/// the buttons mapped to it). Changing it would write a profile with no left click onto the
+/// mouse, which is hard to undo without a second pointing device, so the UI refuses.
+pub fn only_left_click(action: &Action, left_clicks: usize) -> bool {
+    *action == Action::Button(1) && left_clicks <= 1
+}
+
 #[derive(Clone, Debug)]
 pub struct Resolution {
     pub path: OwnedObjectPath,
@@ -590,6 +597,14 @@ mod tests {
         assert_eq!(mixed.len(), 11 + SPECIALS.len() - 1 + 1);
         // a device without these types offers nothing for them
         assert_eq!(Action::choices(&[MACRO]), Vec::<Action>::new());
+    }
+
+    #[test]
+    fn the_only_left_click_is_locked() {
+        assert!(only_left_click(&Action::Button(1), 1));
+        assert!(!only_left_click(&Action::Button(1), 2), "another left click exists");
+        assert!(!only_left_click(&Action::Button(2), 1), "not the left click");
+        assert!(!only_left_click(&Action::None, 0));
     }
 
     #[test]

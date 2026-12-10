@@ -522,16 +522,38 @@ fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, hint: &str) -> b
 }
 
 /// Slider that only reports a value when the user lets go, so devices
-/// aren't spammed with every intermediate value while dragging.
+/// aren't spammed with every intermediate value while dragging. Clamping is
+/// left to edits only, so an out-of-range current value (e.g. from a hand-
+/// edited settings.json) fills the slider without counting as a user change
+/// and sending anything to the device. Keyboard steps (a held arrow key fires
+/// one per repeat) are debounced: only the value KEY_SETTLE after the last
+/// step is reported, so a held key sends one value, not dozens.
 fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclusive<u32>, fmt: impl Fn(u32) -> String) -> Option<u32> {
+    const KEY_SETTLE: f64 = 0.4; // seconds
     let id = ui.scope_id().with(id);
+    let due_id = id.with("due");
     let mut v = ui.data(|d| d.get_temp::<u32>(id)).unwrap_or(current);
-    let r = ui.add(Slider::new(&mut v, range).custom_formatter(|n, _| fmt(n as u32)));
-    if r.drag_stopped() || (r.changed() && !r.dragged()) {
-        ui.data_mut(|d| d.remove::<u32>(id));
+    let r = ui.add(
+        Slider::new(&mut v, range)
+            .clamping(egui::SliderClamping::Edits)
+            .custom_formatter(|n, _| fmt(n as u32)),
+    );
+    let now = ui.input(|i| i.time);
+    let due = ui.data(|d| d.get_temp::<f64>(due_id));
+    if r.drag_stopped() || due.is_some_and(|t| now >= t && !r.changed() && !r.dragged()) {
+        ui.data_mut(|d| {
+            d.remove::<u32>(id);
+            d.remove::<f64>(due_id);
+        });
         return Some(v);
     }
-    if r.dragged() {
+    if r.changed() && !r.dragged() {
+        ui.data_mut(|d| {
+            d.insert_temp(id, v);
+            d.insert_temp(due_id, now + KEY_SETTLE);
+        });
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(KEY_SETTLE));
+    } else if r.dragged() {
         ui.data_mut(|d| d.insert_temp(id, v));
     }
     None
@@ -1492,11 +1514,17 @@ impl App {
             }
         });
 
+        let left_clicks = prof.buttons.iter().filter(|b| b.action == Action::Button(1)).count();
         if let Some(b) = self.selected.and_then(|i| prof.buttons.iter_mut().find(|b| b.index as usize == i)) {
             let mut set = None;
             card(ui, p, &format!("{} · button {}", button_name(&model, b.index), b.index + 1), |ui| {
                 if b.action == Action::Macro || b.types == [MACRO] {
                     ui.label("This button runs a macro. Macros can be edited in Piper for now.");
+                    return;
+                }
+                if mouse::only_left_click(&b.action, left_clicks) {
+                    // one misclick here would write a profile with no left click onto the mouse
+                    ui.label("This is the only left click on this profile, so it can't be changed here. Set another button to \"Left click\" first.");
                     return;
                 }
                 ui.horizontal(|ui| {
