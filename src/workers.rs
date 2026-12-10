@@ -1120,14 +1120,15 @@ fn on_reading(st: &Shared, ctx: &Context, calib: &mut HidCalib, now: (u16, u8)) 
     (profile_changed, stage_changed)
 }
 
-/// The mouse keeps a change only when ratbagd took it; the UI reads `State`, so it never
-/// shows a button or DPI the mouse refused.
 #[cfg(target_os = "linux")]
 /// Wait before reopening HID++ after `fails` read failures in a row: 2, 4, 8, 16, then 30 s.
 fn hidpp_backoff(fails: u32) -> Duration {
     Duration::from_secs((1u64 << fails.clamp(1, 5)).min(30))
 }
 
+/// The mouse keeps a change only when ratbagd took it; the UI reads `State`, so it never
+/// shows a button or DPI the mouse refused.
+#[cfg(target_os = "linux")]
 fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
     if r.is_err() {
         return;
@@ -1876,6 +1877,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn hidpp_backoff_doubles_up_to_30_s() {
         let secs: Vec<u64> = (1..=7).map(|n| hidpp_backoff(n).as_secs()).collect();
         assert_eq!(secs, [2, 4, 8, 16, 30, 30, 30]);
