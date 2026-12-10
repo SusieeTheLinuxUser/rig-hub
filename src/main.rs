@@ -54,7 +54,7 @@ pub fn cpu_temp() -> Option<f32> {
 
 /// App icon as straight (non-premultiplied) RGBA.
 fn icon_rgba(size: u32) -> Vec<u8> {
-    let tree = usvg::Tree::from_data(ICON_SVG, &usvg::Options::default()).expect("bundled icon");
+    let tree = usvg::Tree::from_data(ICON_SVG, &usvg::Options::default(), &usvg::Resolvers::default()).expect("bundled icon");
     let mut pm = tiny_skia::Pixmap::new(size, size).unwrap();
     let s = size as f32 / tree.size().width();
     resvg::render(&tree, tiny_skia::Transform::from_scale(s, s), &mut pm.as_mut());
@@ -831,8 +831,8 @@ impl eframe::App for App {
                 let path = path.clone();
                 self.screenshot = None;
                 ctx.request_screenshot(move |img| {
-                    let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-                    match image::save_buffer(&path, &rgba, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8) {
+                    let rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                    match image::save_buffer(&path, &rgba, img.width() as u32, img.height() as u32, image::ColorType::Rgba8) {
                         Ok(()) => std::process::exit(0),
                         Err(e) => {
                             eprintln!("screenshot: {e}");
@@ -2341,9 +2341,9 @@ mod status_tests {
         let mut img = image::RgbaImage::from_pixel(220, 220, image::Rgba([0, 0, 0, 255]));
         img.put_pixel(10, 20, image::Rgba([255, 0, 0, 255]));
         let plain = rotated(&img, 0.0);
-        assert_eq!(rotated(&img, 360.0).pixels, plain.pixels);
-        assert_eq!(rotated(&img, f32::NAN).pixels, plain.pixels);
-        assert_eq!(rotated(&img, f32::INFINITY).pixels, plain.pixels);
+        assert_eq!(rotated(&img, 360.0).pixels(), plain.pixels());
+        assert_eq!(rotated(&img, f32::NAN).pixels(), plain.pixels());
+        assert_eq!(rotated(&img, f32::INFINITY).pixels(), plain.pixels());
     }
 
     #[cfg(target_os = "linux")]

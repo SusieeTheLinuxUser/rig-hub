@@ -52,7 +52,7 @@ const SIDE: f32 = 190.0;
 
 impl Diagram {
     pub fn new(svg: &[u8]) -> Option<Self> {
-        let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).ok()?;
+        let tree = usvg::Tree::from_data(svg, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
         Some(Self { tree, texture: None })
     }
 
