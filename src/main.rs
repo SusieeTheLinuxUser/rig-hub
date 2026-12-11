@@ -1099,14 +1099,17 @@ impl App {
     /// Read-only — every setting stays on the device pages.
     fn overview(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
         header(ui, p, "Overview", "Your devices at a glance");
-        let not_found = |ui: &mut Ui, why: &str| {
+        // still looking (Dev::Loading at startup) is not the same as not found
+        let not_found = |ui: &mut Ui, looking: bool, why: &str| {
+            if looking {
+                return loading(ui, p);
+            }
             ui.label(RichText::new("Not found").font(bold(20.0)).color(p.sub));
             ui.label(RichText::new(why).small().color(p.sub));
         };
         let mut go = None;
         let n = fit_columns(ui.available_width(), 300.0, 2);
         ui.columns(n, |cols| {
-
             // cooler: temps come from hwmon, so they show even without the LCD
             let i = 0;
             let status = if st.liquid.is_some() { p.good } else { dot(&st.cooler, p) };
@@ -1128,16 +1131,19 @@ impl App {
             // mouse
             let i = 1 % n;
             #[cfg(target_os = "linux")]
+            let mouse_looking = matches!(st.mouse, Dev::Loading);
             let (status, mouse) = (dot(&st.mouse, p), st.mouse.ok().map(|m| (m.name.clone(), m.profile_for(st.hid_profile).map(|p| p.index))));
             #[cfg(not(target_os = "linux"))]
             let (status, mouse): (Color32, Option<(String, Option<u32>)>) = (p.sub.gamma_multiply(0.5), None);
+            #[cfg(not(target_os = "linux"))]
+            let mouse_looking = false;
             if device_card(&mut cols[i], p, "Mouse", status, |ui| match mouse {
                 Some((name, profile)) => {
                     big_number(ui, p, &current_dpi(st).map_or("–".into(), |d| d.to_string()), "DPI", p.accent);
                     let profile = profile.map_or(String::new(), |i| format!("  ·  profile {}", i + 1));
                     ui.label(RichText::new(format!("{name}{profile}")).color(p.sub));
                 }
-                None => not_found(ui, if cfg!(target_os = "linux") { "Needs ratbagd" } else { "Linux only for now" }),
+                None => not_found(ui, mouse_looking, if cfg!(target_os = "linux") { "Needs ratbagd" } else { "Linux only for now" }),
             }) {
                 go = Some(Page::Mouse);
             }
@@ -1150,20 +1156,28 @@ impl App {
                     big_number(ui, p, &value, "battery", battery_color(p, level));
                     ui.label(RichText::new(format!("{}  ·  {sub}", h.name)).color(p.sub));
                 }
-                None => not_found(ui, "Needs HeadsetControl"),
+                None => not_found(ui, matches!(st.headset, Dev::Loading), "Needs HeadsetControl"),
             }) {
                 go = Some(Page::Headset);
             }
 
             // mic
             let i = 3 % n;
-            if device_card(&mut cols[i], p, "Microphone", dot(&st.mic, p), |ui| match st.mic.ok().and_then(|m| m.gain.as_ref()) {
-                Some(g) => {
-                    let (text, c) = if g.on { ("Live", p.good) } else { ("Muted", p.bad) };
-                    big_number(ui, p, text, "", c);
-                    ui.label(RichText::new(format!("Gain {}%", percent(g.value, g.max))).color(p.sub));
-                }
-                None => not_found(ui, "No Blue Yeti found"),
+            if device_card(&mut cols[i], p, "Microphone", dot(&st.mic, p), |ui| match &st.mic {
+                Dev::Ok(m) => match &m.gain {
+                    Some(g) => {
+                        let (text, c) = if g.on { ("Live", p.good) } else { ("Muted", p.bad) };
+                        big_number(ui, p, text, "", c);
+                        ui.label(RichText::new(format!("Gain {}%", percent(g.value, g.max))).color(p.sub));
+                    }
+                    // the mic is there, only its gain control can't be read
+                    None => {
+                        ui.label(RichText::new("Connected").font(bold(20.0)).color(p.good));
+                        ui.label(RichText::new("Gain not readable").small().color(p.sub));
+                    }
+                },
+                Dev::Loading => not_found(ui, true, ""),
+                Dev::Missing(_) => not_found(ui, false, "No Blue Yeti found"),
             }) {
                 go = Some(Page::Mic);
             }
