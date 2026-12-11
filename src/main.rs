@@ -1199,7 +1199,8 @@ impl App {
                 Some(h) => {
                     let (value, sub, level) = battery_text(&h.battery);
                     big_number(ui, p, &value, "battery", battery_color(p, level));
-                    ui.horizontal(|ui| {
+                    // the product name is long; wrap so "Mic muted" stays inside the card
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("{}  ·  {sub}", h.name)).color(p.sub));
                         mic_muted_label(ui, p, h.mic_muted);
                     });
@@ -1862,7 +1863,7 @@ impl App {
         let (value, sub, level) = battery_text(&h.battery);
         let color = battery_color(p, level);
         card(ui, p, "Battery", |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&value).font(bold(40.0)).color(color));
                 ui.label(RichText::new(&sub).color(p.sub));
                 mic_muted_label(ui, p, h.mic_muted);
