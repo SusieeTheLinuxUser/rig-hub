@@ -1284,12 +1284,14 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 let dev = match audio::headset() {
                     Ok(Some(mut h)) => {
                         // HeadsetControl reports the percent and always says
-                        // "available" for this receiver; the charge flag is a
-                        // separate read. A miss leaves the percent as it was.
+                        // "available" for this receiver. Charge (0x10) and boom
+                        // mute (0xa6) are two GETs on one open. A miss leaves
+                        // the percent as it was and the mute indicator hidden.
                         if audio::is_hs80_max(&h.name)
-                            && let Some(reply) = audio::read_hs80_charge_reply()
+                            && let Some(flags) = audio::read_hs80_flags()
                         {
-                            h.battery = audio::apply_hs80_charge(h.battery, audio::parse_hs80_charging(&reply));
+                            h.battery = audio::apply_hs80_charge(h.battery, flags.charging);
+                            h.mic_muted = flags.mic_muted;
                         }
                         Dev::Ok(h)
                     }
@@ -1846,6 +1848,7 @@ mod tests {
             battery: audio::Battery::Level(80),
             sidetone: true,
             inactive_time: true,
+            mic_muted: None,
         };
         let off = audio::Headset { battery: audio::Battery::Off, ..on.clone() };
         // startup with a headset counts as coming back

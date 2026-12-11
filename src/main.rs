@@ -649,6 +649,13 @@ fn temp_color(p: &Palette, t: f32, warm: f32, hot: f32) -> Color32 {
 }
 
 /// (big value, small note, level) for a headset battery reading.
+/// "Mic muted" when the HS80 boom read is known-up. Unmuted and unknown stay blank.
+fn mic_muted_label(ui: &mut Ui, p: &Palette, muted: Option<bool>) {
+    if muted == Some(true) {
+        ui.label(RichText::new("Mic muted").small().color(p.bad));
+    }
+}
+
 fn battery_text(b: &audio::Battery) -> (String, String, Option<u8>) {
     match *b {
         audio::Battery::Level(n) => (format!("{n}%"), "on battery".into(), Some(n)),
@@ -1192,7 +1199,10 @@ impl App {
                 Some(h) => {
                     let (value, sub, level) = battery_text(&h.battery);
                     big_number(ui, p, &value, "battery", battery_color(p, level));
-                    ui.label(RichText::new(format!("{}  ·  {sub}", h.name)).color(p.sub));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{}  ·  {sub}", h.name)).color(p.sub));
+                        mic_muted_label(ui, p, h.mic_muted);
+                    });
                 }
                 None => not_found(ui, matches!(st.headset, Dev::Loading), "Needs HeadsetControl"),
             }) {
@@ -1855,6 +1865,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&value).font(bold(40.0)).color(color));
                 ui.label(RichText::new(&sub).color(p.sub));
+                mic_muted_label(ui, p, h.mic_muted);
             });
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
             ui.painter().rect_filled(rect, 5.0, p.surface2);
@@ -2450,6 +2461,7 @@ mod status_tests {
                 battery: audio::Battery::Level(42),
                 sidetone: true,
                 inactive_time: false,
+                mic_muted: None,
             }),
             batteries: vec![audio::PowerDevice {
                 name: "G305".into(),
@@ -2518,6 +2530,7 @@ mod status_tests {
                 battery: audio::Battery::Off,
                 sidetone: false,
                 inactive_time: false,
+                mic_muted: None,
             }),
             ..Default::default()
         };
@@ -2807,6 +2820,7 @@ mod status_tests {
                 battery: audio::Battery::Level(42),
                 sidetone: true,
                 inactive_time: false,
+                mic_muted: None,
             }),
             cooler: Dev::Missing("x y".into()),
             ..Default::default()
