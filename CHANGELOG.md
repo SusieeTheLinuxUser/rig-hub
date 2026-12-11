@@ -29,7 +29,7 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - A mouse whose HID++ reads keep failing is no longer reopened about twice a second; the
   retry backs off up to 30 s.
 - When every LCD memory slot is full and an upload fails, the app no longer claims the old
-  image is still shown (it was deleted to make room).
+  image is still shown (it may have been deleted to make room).
 - Holding an arrow key on a focused slider now sends one value after you let go, not one
   per key repeat.
 
