@@ -83,7 +83,7 @@ impl Settings {
         };
         // the normal case: every field is fine, so serde takes the whole struct
         if let Ok(s) = serde_json::from_value::<Self>(serde_json::Value::Object(map.clone())) {
-            return s;
+            return s.in_range();
         }
         let mut s = Self::default();
         let mut dropped = false;
@@ -111,7 +111,18 @@ impl Settings {
             // what was dropped can be recovered by hand (first copy wins, like below)
             keep_bad_copy(path, &bytes);
         }
-        s
+        s.in_range()
+    }
+
+    /// Values loaded from the file only fill the UI; only a user change is ever sent to
+    /// the headset. An out-of-range sidetone/auto-off (hand edit, old scale) is dropped to
+    /// "never set", not clamped to the maximum: these values also seed the confirmed
+    /// values that `reapply` re-sends on a reconnect, so a clamped 500 would push the
+    /// loudest sidetone onto the headset without the user touching anything.
+    fn in_range(mut self) -> Self {
+        self.sidetone = self.sidetone.filter(|v| *v <= 128);
+        self.idle_minutes = self.idle_minutes.filter(|v| *v <= 90);
+        self
     }
 
     /// True when the settings reached the disk. A full disk or a read-only config dir
@@ -632,9 +643,9 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                 });
                 r.map(|()| "LCD updated").map_err(|e| {
                     if wiped {
-                        // the liquid-mode switch already invalidated the display; the error
-                        // itself says whether every stored image was also deleted
-                        anyhow::anyhow!("{e:#} — the LCD was switched to the liquid screen, so the previous image is no longer shown")
+                        // the old image was deleted (liquid-mode wipe, or slot 0 freed when every
+                        // slot was full); the error itself says which, and how far it got
+                        anyhow::anyhow!("{e:#} — the previous image may no longer be shown on the LCD")
                     } else {
                         e
                     }
@@ -731,11 +742,16 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
     // look again now and then while missing (ratbagd started later, mouse plugged in or back from an unplug)
     // or without HID++, whose failing reads are otherwise the only sign of an unplug
     let mut retry_at: Option<Instant> = None;
+    // consecutive HID++ read failures, for the backoff below
+    let mut hidpp_read_fails = 0u32;
+    // a second reload a few seconds after a commit, see below
+    let mut recheck_at: Option<Instant> = None;
 
     loop {
-        if reload || retry_at.is_some_and(|t| Instant::now() >= t) {
+        if reload || [retry_at, recheck_at].iter().flatten().any(|t| Instant::now() >= *t) {
             reload = false;
             retry_at = None;
+            recheck_at = recheck_at.filter(|t| Instant::now() < *t);
             match rb.load() {
                 Ok(m) => {
                     // a different mouse invalidates the (sample, resolved profile) pair
@@ -787,8 +803,15 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     }
                     mouse_done(s, &r, &cmd);
                 });
-                report(&st, &ctx, r, "Saved to the mouse");
+                // ratbagd's Commit() only accepts the data; the flash write is asynchronous
+                // and a failure only surfaces later as a Resync, so this can't be confirmed
+                // here — say "sent", not "saved", and re-read the state once more after a
+                // few seconds to pick up the post-commit values
+                report(&st, &ctx, r, "Sent to the mouse");
                 reload = true;
+                if ok {
+                    recheck_at = Some(Instant::now() + Duration::from_secs(3));
+                }
                 if rebaseline_after_command(&cmd, ok) {
                     // the activated ratbag index pairs the first post-activation HID++ reading
                     let activated = match &cmd {
@@ -808,14 +831,21 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
         // live DPI tracking: catches the mouse's own DPI buttons
         let Some(h) = &hidpp else { continue };
         let now = match (h.profile(), h.stage()) {
-            (Ok(p), Ok(s)) => (p, s),
+            (Ok(p), Ok(s)) => {
+                hidpp_read_fails = 0;
+                (p, s)
+            }
             _ => {
                 // A failed read is usually transient (device asleep): reopen on the next
                 // reload. The branch keeps the pair — clearing it here would make the first
                 // recovered reading a fresh baseline, and the next hardware switch would
                 // anchor at ratbagd's stale IsActive and resolve to the wrong profile.
+                // Back off instead of reloading at once: a mouse whose reads keep failing
+                // would otherwise be reopened about twice a second forever — double the
+                // wait after each failure, up to 30 s.
                 hidpp = None;
-                reload = true;
+                hidpp_read_fails = hidpp_read_fails.saturating_add(1);
+                retry_at = Some(Instant::now() + hidpp_backoff(hidpp_read_fails));
                 on_read_failed(&st, &ctx, &mut calib);
                 continue;
             }
@@ -1088,6 +1118,12 @@ fn on_reading(st: &Shared, ctx: &Context, calib: &mut HidCalib, now: (u16, u8)) 
     mirror_calib_action(st, ctx, action);
     update(st, ctx, |s| s.dpi_stage = Some(now.1));
     (profile_changed, stage_changed)
+}
+
+#[cfg(target_os = "linux")]
+/// Wait before reopening HID++ after `fails` read failures in a row: 2, 4, 8, 16, then 30 s.
+fn hidpp_backoff(fails: u32) -> Duration {
+    Duration::from_secs((1u64 << fails.clamp(1, 5)).min(30))
 }
 
 /// The mouse keeps a change only when ratbagd took it; the UI reads `State`, so it never
@@ -1851,6 +1887,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn hidpp_backoff_doubles_up_to_30_s() {
+        let secs: Vec<u64> = (1..=7).map(|n| hidpp_backoff(n).as_secs()).collect();
+        assert_eq!(secs, [2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(hidpp_backoff(u32::MAX).as_secs(), 30);
+    }
+
+    #[test]
     fn old_settings_files_with_plain_sidetone_values_load_as_set() {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-hs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1872,6 +1916,14 @@ mod tests {
         let s = Settings::load_from(&p);
         assert_eq!(s.sidetone, None);
         assert!(dir.join("settings.json.bad").exists());
+        // out of the UI range (hand edit): "never set", not clamped to the loudest value,
+        // because these seed the confirmed values reapply re-sends on a reconnect
+        std::fs::write(&p, r#"{"sidetone": 500, "idle_minutes": 91}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!((s.sidetone, s.idle_minutes), (None, None));
+        std::fs::write(&p, r#"{"sidetone": 128, "idle_minutes": 90}"#).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!((s.sidetone, s.idle_minutes), (Some(128), Some(90)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2694,8 +2746,9 @@ mod prop_tests {
             any::<bool>(),
             prop::option::of(proptest::collection::vec(any::<char>(), 0..20).prop_map(|cs| PathBuf::from(cs.into_iter().collect::<String>()))),
             any::<f32>().prop_filter("finite", |f| f.is_finite()),
-            prop::option::of(any::<u32>()),
-            prop::option::of(any::<u32>()),
+            // the valid UI ranges: an out-of-range value loads as "never set" (tested separately)
+            prop::option::of(0..=128u32),
+            prop::option::of(0..=90u32),
         )
             .prop_map(
                 |(theme, close_to_tray, notify_dpi, notify_battery, lcd_image, lcd_angle, sidetone, idle_minutes)| Settings {

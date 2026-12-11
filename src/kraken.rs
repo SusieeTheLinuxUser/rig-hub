@@ -235,6 +235,12 @@ impl Kraken {
                 .map(|i| self.transact(&[0x30, 0x04, i]))
                 .collect::<Result<_>>()?;
             let free = buckets.iter().position(|b| b[15..].iter().all(|&x| x == 0));
+            if free.is_none() {
+                // Every slot is full, so slot 0 is deleted to make room, and after enough
+                // uploads that is the image on screen. Report it as gone from here on, so a
+                // failed upload doesn't leave the UI claiming the old image.
+                wiped = true;
+            }
             let mut index = self.prepare_bucket(free.unwrap_or(0) as u8, free.is_none())?;
 
             let mut header = vec![0x12, 0xFA, 0x01, 0xE8, 0xAB, 0xCD, 0xEF, 0x98, 0x76, 0x54, 0x32, 0x10];
@@ -271,6 +277,8 @@ impl Kraken {
             ensure_taken(self.switch_bucket(index, 0x04), "switch to the new image")?;
             Ok(())
         })();
+        // the full-memory path deleted the oldest stored image before the failing step
+        let r = r.map_err(|e| if wiped { e.context("the LCD memory was full") } else { e });
         Upload { r, wiped }
     }
 

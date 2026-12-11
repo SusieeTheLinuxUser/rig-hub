@@ -507,17 +507,58 @@ fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, hint: &str) -> b
 }
 
 /// Slider that only reports a value when the user lets go, so devices
-/// aren't spammed with every intermediate value while dragging.
+/// aren't spammed with every intermediate value while dragging. Clamping is
+/// left to edits only, so an out-of-range current value (e.g. from a hand-
+/// edited settings.json) fills the slider without counting as a user change
+/// and sending anything to the device. Keyboard steps (a held arrow key fires
+/// one per repeat) are debounced: only the value KEY_SETTLE after the last
+/// step is reported, so a held key sends one value, not dozens.
 fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclusive<u32>, fmt: impl Fn(u32) -> String) -> Option<u32> {
+    const KEY_SETTLE: f64 = 0.4; // seconds
     let id = ui.scope_id().with(id);
-    let mut v = ui.data(|d| d.get_temp::<u32>(id)).unwrap_or(current);
-    let r = ui.add(Slider::new(&mut v, range).custom_formatter(|n, _| fmt(n as u32)));
-    if r.drag_stopped() || (r.changed() && !r.dragged()) {
-        ui.data_mut(|d| d.remove::<u32>(id));
+    let due_id = id.with("due");
+    // a stored edit outside the range (the device changed meanwhile) is stale: drop it, so it
+    // can never index past a shorter DPI list or be sent to the new device
+    let stored = ui.data(|d| d.get_temp::<u32>(id));
+    if stored.is_some_and(|x| !range.contains(&x)) {
+        ui.data_mut(|d| {
+            d.remove::<u32>(id);
+            d.remove::<f64>(due_id);
+        });
+    }
+    let mut v = stored.filter(|x| range.contains(x)).unwrap_or(current);
+    let r = ui.add(
+        Slider::new(&mut v, range)
+            .clamping(egui::SliderClamping::Edits)
+            .custom_formatter(|n, _| fmt(n as u32)),
+    );
+    let now = ui.input(|i| i.time);
+    let due = ui.data(|d| d.get_temp::<f64>(due_id));
+    // a held key may repeat slower than KEY_SETTLE (KDE waits 600 ms before the first repeat),
+    // so the settle only starts once the arrow keys are up
+    use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+    let held = ui.input(|i| [ArrowLeft, ArrowRight, ArrowUp, ArrowDown].iter().any(|k| i.key_down(*k)));
+    if r.drag_stopped() || due.is_some_and(|t| now >= t && !held && !r.changed() && !r.dragged()) {
+        ui.data_mut(|d| {
+            d.remove::<u32>(id);
+            d.remove::<f64>(due_id);
+        });
         return Some(v);
     }
-    if r.dragged() {
+    if r.changed() && !r.dragged() {
+        ui.data_mut(|d| {
+            d.insert_temp(id, v);
+            d.insert_temp(due_id, now + KEY_SETTLE);
+        });
+    } else if r.dragged() {
         ui.data_mut(|d| d.insert_temp(id, v));
+    } else if held && due.is_some() {
+        // restart the settle from the last frame the key was down
+        ui.data_mut(|d| d.insert_temp(due_id, now + KEY_SETTLE));
+    }
+    if ui.data(|d| d.get_temp::<f64>(due_id)).is_some() {
+        // keep frames coming while a keyboard edit is pending, so it settles without new input
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
     None
 }
@@ -1678,11 +1719,17 @@ impl App {
             }
         });
 
+        let left_clicks = prof.buttons.iter().filter(|b| b.action == Action::Button(1)).count();
         if let Some(b) = self.selected.and_then(|i| prof.buttons.iter_mut().find(|b| b.index as usize == i)) {
             let mut set = None;
             card(ui, p, &format!("{} · button {}", button_name(&model, b.index), b.index + 1), |ui| {
                 if b.action == Action::Macro || b.types == [MACRO] {
                     ui.label("This button runs a macro. Macros can be edited in Piper for now.");
+                    return;
+                }
+                if mouse::only_left_click(&b.action, left_clicks) {
+                    // one misclick here would write a profile with no left click onto the mouse
+                    ui.label("This is the only left click on this profile, so it can't be changed here. Set another button to \"Left click\" first.");
                     return;
                 }
                 ui.horizontal(|ui| {
@@ -1743,6 +1790,7 @@ impl App {
             ui.label(RichText::new("Your mouse's DPI buttons step through these.").color(p.sub));
             ui.add_space(4.0);
             let n = prof.resolutions.len();
+            let prof_index = prof.index;
             for (i, r) in prof.resolutions.iter_mut().enumerate() {
                 let active = stage.map_or(r.active, |s| s as u32 == r.index);
                 ui.horizontal(|ui| {
@@ -1751,7 +1799,8 @@ impl App {
                     let new = if r.allowed.len() > 1 {
                         let at = dpi_slider_index(&r.allowed, r.dpi) as u32;
                         let allowed = r.allowed.clone();
-                        live_slider(ui, &format!("dpi{i}"), at, 0..=allowed.len() as u32 - 1, move |n| format!("{} DPI", allowed[n as usize]))
+                        // the id carries the profile, so a pending keyboard edit can never land on another profile
+                        live_slider(ui, &format!("dpi{}-{i}", prof_index), at, 0..=allowed.len() as u32 - 1, move |n| format!("{} DPI", allowed[n as usize]))
                             .map(|n| r.allowed[n as usize])
                     } else {
                         ui.label(format!("{} DPI", r.dpi));
