@@ -8,6 +8,14 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ## [Unreleased]
 
+### Changed
+
+- New look: an Overview start page with one card per device (cooler temps as ring gauges,
+  mouse DPI, headset battery, mic live/muted), each with an "Open" link to its page. The
+  cooler page shows liquid, CPU, pump and fan as ring gauges. Rounder corners, softer hover
+  states and a slightly deeper Midnight theme; all six themes stay. `--page overview` is the
+  new default; `--page cooler` opens the cooler page.
+
 ### Fixed
 
 - The DPI stage "Use now" button now reads the click from the button's own response — the
