@@ -8,6 +8,13 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ## [Unreleased]
 
+### Added
+
+- The HS80 MAX headset card shows charging while the USB-C cable is in. HeadsetControl
+  reports the percent and always says "on battery" for this receiver; the charge flag
+  is a separate read of the receiver's battery-status report. A failed read leaves the
+  percent as HeadsetControl reported it.
+
 ### Changed
 
 - New look: an Overview start page with one card per device (cooler temps as ring gauges,

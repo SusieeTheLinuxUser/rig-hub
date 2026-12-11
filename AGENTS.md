@@ -13,7 +13,7 @@ Handoff notes for coding agents and fresh sessions. Keep this current after mean
 
 Rig Hub: one native Rust/egui app for a mouse (via ratbagd), NZXT Kraken cooler (temps + LCD), headset (via HeadsetControl) and Blue Yeti mic (via ALSA `amixer`). Tray icon, KDE Plasma 6 widget, six themes. Linux first; Windows/macOS only get the cooler LCD and headset (see the platform table in `README.md`). Alpha. License GPL-3.0-or-later (Kraken LCD code is ported from liquidctl).
 
-Scope: keyboards and RGB are out (OpenRGB does that).
+Scope: keyboards are in scope for remapping and status; RGB lighting stays out (OpenRGB does that).
 
 ## Layout
 
@@ -96,6 +96,6 @@ Unit tests and CI can't cover these; test by hand and say so in the PR:
 
 - Mouse remapping, DPI stages, profiles, DPI pop-up, unplug/replug recovery (dev rig: Logitech G502 HERO). On the G502, check that a hardware profile switch moves `State::hid_profile` by the same number of profiles as the HID++ reading (the delta in `mouse::resolve_profile_change` is base-independent; the raw-number fallback assumes HID++ matches ratbag's `Index`).
 - Kraken temps/RPM and LCD upload, rotation, brightness (dev rig: Kraken Elite 2024, hwmon `kraken2024elite`). Kraken Z and Windows/macOS LCD are untested. The 2023 models (0x300C/0x300E) were added to the LCD model table from liquidctl's match table — liquidctl marks the 2023 Elite "(broken)", so its LCD needs a hand test too. The old nzxt-kraken2 driver (X42-X72) has swapped fan labels and no pwm; the label-based mapping is unit-tested but not hardware-tested.
-- Headset battery, sidetone, auto-off, low-battery warning, and the sidetone/auto-off re-apply on reconnect (dev rig: Corsair HS80 MAX).
+- Headset battery, charging (HS80 MAX: plug and unplug the USB-C cable and check the card says "charging" then "on battery"; the percent still comes from headsetcontrol), sidetone, auto-off, low-battery warning, and the sidetone/auto-off re-apply on reconnect (dev rig: Corsair HS80 MAX, receiver 1b1c:0a97). The charge read is one GET of Bragi property 0x10, preferring usage page 0xFF42 usage 0x0001, retried once if that reply is not a charge flag. If hidapi reports no usage page, the open falls back to USB interface 4 without checking usage, so that GET is not verified as FF42/0001. It does not send the software-mode switch. Needs HeadsetControl >= 4.0.0 or the receiver is "not found" and the charge read never runs.
 - Mic mute sync, gain, monitoring (Blue Yeti).
 - Tray, KDE widget, and window raise on KDE Plasma 6 Wayland.

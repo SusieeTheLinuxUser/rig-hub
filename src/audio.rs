@@ -98,6 +98,111 @@ pub fn headset_set(flag: &str, value: u32) -> Result<()> {
     Ok(())
 }
 
+const HS80_VID: u16 = 0x1b1c;
+const HS80_PID: u16 = 0x0a97;
+/// One timed read. A stalled receiver must not sit on the headset poll.
+const HS80_READ_MS: i32 = 500;
+
+/// HeadsetControl 4.0 names this receiver "CORSAIR HS80 MAX …". The older HS80
+/// (0x0a6b and similar) is a different protocol, so the name has to say MAX.
+pub fn is_hs80_max(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("hs80 max")
+}
+
+/// Charge flag from a Bragi property 0x10 reply, report id included.
+///
+/// Captured on an HS80 MAX receiver (1b1c:0a97) in chrisingram22/hs80-battery-widget
+/// RESULTS.md (2026-10-16): `01 01 02 00 01 00` while USB-C charging, `01 01 02 00 02 00`
+/// on battery. The reply echoes the GET (`02`) and a zero status, not the property id,
+/// so only those two values count. A battery-level reply (`01 01 02 00 c2 01` = 45.0%)
+/// must not read as charging.
+pub fn parse_hs80_charging(buf: &[u8]) -> Option<bool> {
+    if buf.len() < 6 || buf[0..4] != [0x01, 0x01, 0x02, 0x00] || buf[5] != 0x00 {
+        return None;
+    }
+    match buf[4] {
+        0x01 => Some(true),
+        0x02 => Some(false),
+        _ => None,
+    }
+}
+
+/// Fold a charge-flag read into the level HeadsetControl already reported.
+/// `None` leaves the level alone (the read failed). Off stays off: a dongle with
+/// the headset asleep is not "charging".
+pub fn apply_hs80_charge(battery: Battery, charging: Option<bool>) -> Battery {
+    let Some(charging) = charging else {
+        return battery;
+    };
+    match battery {
+        Battery::Level(n) | Battery::Charging(Some(n)) => {
+            if charging { Battery::Charging(Some(n)) } else { Battery::Level(n) }
+        }
+        Battery::Charging(None) | Battery::Unknown => {
+            if charging { Battery::Charging(None) } else { Battery::Unknown }
+        }
+        Battery::Off => Battery::Off,
+    }
+}
+
+/// One GET of Bragi property 0x10 on the HS80 MAX receiver's vendor collection
+/// (usage page 0xFF42, usage 0x0001). None if it isn't plugged in, can't be
+/// opened, or the reply isn't the shape above.
+///
+/// The write is the Linux hidapi form HeadsetControl uses (`00 02 09 02 10`,
+/// 65 bytes). It does not send the software-mode switch (`02 08 01 03 00 02`),
+/// which takes the headset over and pops the audio.
+pub fn read_hs80_charge_reply() -> Option<Vec<u8>> {
+    let api = hidapi::HidApi::new().ok()?;
+    let info = hs80_control_device(&api)?;
+    let dev = info.open_device(&api).ok()?;
+    let mut junk = [0u8; 64];
+    for _ in 0..8 {
+        match dev.read_timeout(&mut junk, 0) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    let mut req = [0u8; 65];
+    req[..5].copy_from_slice(&[0x00, 0x02, 0x09, 0x02, 0x10]);
+    // The first answer is sometimes the paired headset id, not the property.
+    // HeadsetControl retries the battery read for the same reason; one retry here.
+    for _ in 0..2 {
+        if dev.write(&req).is_err() {
+            return None;
+        }
+        let mut buf = [0u8; 64];
+        let n = dev.read_timeout(&mut buf, HS80_READ_MS).ok()?;
+        if parse_hs80_charging(&buf[..n]).is_some() {
+            return Some(buf[..n].to_vec());
+        }
+    }
+    None
+}
+
+/// Vendor collection that answers Bragi GETs. Usage page wins. Interface 4 is
+/// only a fallback when hidapi couldn't read any usage (HeadsetControl's Linux
+/// choice). A parsed usage that isn't FF42/0001 is a different collection
+/// (consumer, telephony) and must not be written.
+fn hs80_control_device(api: &hidapi::HidApi) -> Option<&hidapi::DeviceInfo> {
+    let mut fallback = None;
+    let mut saw_usage = false;
+    for info in api.device_list() {
+        if info.vendor_id() != HS80_VID || info.product_id() != HS80_PID {
+            continue;
+        }
+        if info.usage_page() == 0xff42 && info.usage() == 0x0001 {
+            return Some(info);
+        }
+        if info.usage_page() != 0 {
+            saw_usage = true;
+        } else if info.interface_number() == 4 {
+            fallback = Some(info);
+        }
+    }
+    if saw_usage { None } else { fallback }
+}
+
 // -------------------------------------------------------------- batteries
 
 #[derive(Clone, Debug, PartialEq)]
@@ -282,6 +387,46 @@ mod tests {
         // available but no level yet (headsetcontrol's -1 / omitted percent)
         let unknown = r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":-1}}]}"#;
         assert_eq!(parse_headset(unknown).unwrap().unwrap().battery, Battery::Unknown);
+    }
+
+    #[test]
+    fn hs80_charge_reply_uses_the_captured_bytes() {
+        // USB-C charging capture, 2026-10-16: property 0x10 flipped to 1 within a second of plug-in
+        assert_eq!(parse_hs80_charging(&[0x01, 0x01, 0x02, 0x00, 0x01, 0x00]), Some(true));
+        // same session, a minute earlier, on battery at 43%
+        assert_eq!(parse_hs80_charging(&[0x01, 0x01, 0x02, 0x00, 0x02, 0x00]), Some(false));
+        // battery property 0x0f at 45.0% (raw 450 = 0x01c2). Same prefix, not a charge flag.
+        assert_eq!(parse_hs80_charging(&[0x01, 0x01, 0x02, 0x00, 0xc2, 0x01, 0x00, 0x00]), None);
+        // headset heartbeat value 0x0a96, the packet HeadsetControl retries past
+        assert_eq!(parse_hs80_charging(&[0x01, 0x01, 0x02, 0x00, 0x96, 0x0a]), None);
+        // NAK, short, and a trailing non-zero where the capture has 0x00
+        assert_eq!(parse_hs80_charging(&[0x01, 0xf0]), None);
+        assert_eq!(parse_hs80_charging(&[0x01, 0x01, 0x02, 0x00, 0x01]), None);
+        assert_eq!(parse_hs80_charging(&[0x01, 0x01, 0x02, 0x00, 0x01, 0x01]), None);
+        // a 64-byte report: only the first six bytes decide
+        let mut full = [0u8; 64];
+        full[..6].copy_from_slice(&[0x01, 0x01, 0x02, 0x00, 0x01, 0x00]);
+        assert_eq!(parse_hs80_charging(&full), Some(true));
+
+        assert!(is_hs80_max("CORSAIR HS80 MAX WIRELESS Gaming Receiver"));
+        assert!(!is_hs80_max("Corsair HS80 RGB Wireless"));
+        assert!(!is_hs80_max("Corsair Wireless V2 Headset Device"));
+    }
+
+    #[test]
+    fn hs80_charge_flag_folds_into_the_headsetcontrol_level() {
+        // the percent stays; only the label changes
+        assert_eq!(apply_hs80_charge(Battery::Level(45), Some(true)), Battery::Charging(Some(45)));
+        assert_eq!(apply_hs80_charge(Battery::Level(45), Some(false)), Battery::Level(45));
+        // a failed read must not wipe a good percent
+        assert_eq!(apply_hs80_charge(Battery::Level(45), None), Battery::Level(45));
+        // unplugging the cable clears a charge flag a previous poll stored
+        assert_eq!(apply_hs80_charge(Battery::Charging(Some(45)), Some(false)), Battery::Level(45));
+        // no usable level, but the flag itself is charging
+        assert_eq!(apply_hs80_charge(Battery::Unknown, Some(true)), Battery::Charging(None));
+        // asleep / out of range stays that way even if a stale flag says charging
+        assert_eq!(apply_hs80_charge(Battery::Off, Some(true)), Battery::Off);
+        assert_eq!(apply_hs80_charge(Battery::Off, Some(false)), Battery::Off);
     }
 
     #[test]
@@ -676,6 +821,16 @@ mod prop_tests {
         #[test]
         fn parse_headset_output_never_panics(success in any::<bool>(), out in any::<String>(), err in any::<String>()) {
             let _ = parse_headset_output(success, &out, &err);
+        }
+
+        #[test]
+        fn parse_hs80_charging_never_panics(buf in proptest::collection::vec(any::<u8>(), 0..80)) {
+            let parsed = parse_hs80_charging(&buf);
+            let flagged = buf.len() >= 6
+                && buf[0..4] == [0x01, 0x01, 0x02, 0x00]
+                && buf[5] == 0x00
+                && matches!(buf[4], 0x01 | 0x02);
+            prop_assert_eq!(parsed.is_some(), flagged);
         }
 
         #[test]

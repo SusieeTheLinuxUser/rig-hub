@@ -44,7 +44,7 @@ Rig Hub stands on the shoulders of existing open-source drivers, so it supports 
 
 Tested on: Logitech G502 HERO, NZXT Kraken Elite 2024, Corsair HS80 MAX, Blue Yeti.
 
-Keyboards and RGB are out of scope. [OpenRGB](https://openrgb.org) does that well.
+Keyboards: key remapping and status are planned (not built yet). RGB lighting stays out of scope; [OpenRGB](https://openrgb.org) does that well.
 
 ### Platform status
 
