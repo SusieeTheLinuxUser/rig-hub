@@ -20,7 +20,7 @@ Scope: keyboards are in scope for remapping and status; RGB lighting stays out (
 | Path | What |
 |---|---|
 | `CHANGELOG.md` | Keep-a-Changelog release notes (new in 0.1.0-alpha.7) |
-| `src/main.rs` | UI, tray, single-instance socket, update-version parsing, KDE widget install, KWin window raise, status file for the widget |
+| `src/main.rs` | UI, tray (Overview start page plus one page per device; see "UI structure"), single-instance socket, update-version parsing, KDE widget install, KWin window raise, status file for the widget |
 | `src/workers.rs` | Shared `State`, `Settings` (load/save), one background thread per device (cooler, mouse, headset, mic) plus a one-shot update check. The UI only reads `State` and sends commands |
 | `src/mouse.rs` | ratbagd over D-Bus (zbus) + live DPI stage from Logitech HID++ (hidapi). Linux only |
 | `src/kraken.rs` | Kraken status (hwmon, Linux) and LCD protocol over USB (nusb/hidapi), ported from liquidctl `kraken3` |
@@ -59,6 +59,13 @@ Tests are unit tests for command output parsing, version handling, single-instan
 
 At startup a worker thread runs `curl -sSI --max-time 10 <repo>/releases/latest` and reads the tag from the `location:` redirect header (no GitHub API: it allows only 60 requests/hour). If that tag is newer than `CARGO_PKG_VERSION`, a "⬆ Rig Hub X is out" button shows and opens the release page. Nothing is downloaded. Silent on any failure. Version compare understands `X.Y.Z` plus `-alpha.N` / `-beta.N` / `-rc.N`, anything else counts as "no update". That's why the tag must match `Cargo.toml`: a stale version makes the app say its own release "is out".
 
+## UI structure
+
+- Left nav (`nav`, `nav_item`) picks a `Page`: Overview (start page), Cooler, Mouse, Headset, Microphone, Settings. Status dots come from `dot(&Dev, p)`.
+- Overview (`App::overview`) is read-only: one `device_card(ui, p, title, status, |ui| …)` per device, laid out in `fit_columns` columns (2 when wide, 1 when narrow). `device_card` returns true when its "Open" link is clicked. To add a device, add one more `device_card` call there and a page. Every setting stays on the device pages.
+- Shared widgets in `main.rs`: `card` (titled section), `gauge` (270° ring, `frac` 0..=1 or None = unknown), `big_number`, `pill`, `toggle`, `live_slider`, `battery_text`/`battery_color`, `temp_color`/`temp_frac`. Colors come only from the `Palette` (`theme.rs`); `theme::apply` sets corner radius, spacing and hover/selected fills for all six themes.
+- The cooler page shows four gauges (liquid, CPU, pump %, fans %) four across, or 2×2 when narrow.
+
 ## Gotchas (learned the hard way)
 
 - **headsetcontrol exits 1** with an empty device list when no headset is reachable (e.g. dongle in, headset off). That's normal, not an error: `audio::headset()` skips the exit-status check and parses stdout. Setting commands (`-s`, `-i`) do check it.
@@ -79,7 +86,7 @@ At startup a worker thread runs `curl -sSI --max-time 10 <repo>/releases/latest`
 - **Wayland close-to-tray:** winit can't hide a window, so on Linux closing destroys the window while `App`, workers and tray live on; `main()` reruns `eframe::run_native` to reopen. Raising the window goes through a KWin script over D-Bus.
 - **Tray menu event handler:** with `tray-icon` 0.27 (muda 0.22), `MenuEvent::set_event_handler` needs an `Arc` closure; `TrayIconEvent::set_event_handler` still accepts a plain closure.
 - **Single instance (Unix only):** an flock on `rig-hub.lock` next to the socket `rig-hub.sock` (runtime dir, or the system temp dir when there's none, e.g. macOS) picks exactly one winner even on a simultaneous double launch; a second launch pokes the first over the socket to show itself and exits — including the lock-contention path, which connects to the socket before returning, so a window hidden in the tray comes back too. A lock file that cannot be opened at all (e.g. a read-only runtime dir) is NOT a running instance: startup then continues without the flock, best effort. Not guaranteed: Windows has no guard, `--screenshot` runs skip it, and a failed bind still starts the app. So don't assume exclusive access to settings or devices.
-- **CLI flags:** `--page cooler|mouse|headset|mic|settings`, `--screenshot <file>` (saves the window to an image after ~4 s and exits; no tray, no lock), `--version`. `--page` only applies to a fresh start: a second launch just shows the running window on its current page.
+- **CLI flags:** `--page overview|cooler|mouse|headset|mic|settings` (default `overview`), `--screenshot <file>` (saves the window to an image after ~4 s and exits; no tray, no lock), `--version`. `--page` only applies to a fresh start: a second launch just shows the running window on its current page.
 - **Windows:** the app has no console, so every child process (`headsetcontrol`, `curl`, …) needs `CREATE_NO_WINDOW` or a black window flashes.
 - **KDE widget** is reinstalled into `~/.local/share/plasma/plasmoids/com.susiee.righub` whenever its embedded files change (KDE sessions only). Plasma picks it up after re-adding the widget or restarting Plasma.
 
