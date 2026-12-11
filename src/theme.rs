@@ -23,7 +23,7 @@ const fn hex(c: u32) -> Color32 {
 }
 
 pub const THEMES: &[Palette] = &[
-    Palette { name: "Midnight", dark: true, bg: hex(0x0E1016), surface: hex(0x161922), surface2: hex(0x1F2330), border: hex(0x2A2F3D), text: hex(0xE6E8EF), sub: hex(0x8B93A7), accent: hex(0x8B5CF6), good: hex(0x34D399), warn: hex(0xFBBF24), bad: hex(0xF87171) },
+    Palette { name: "Midnight", dark: true, bg: hex(0x0B0D12), surface: hex(0x14171F), surface2: hex(0x1E222D), border: hex(0x262B37), text: hex(0xE6E8EF), sub: hex(0x8B93A7), accent: hex(0x8B5CF6), good: hex(0x34D399), warn: hex(0xFBBF24), bad: hex(0xF87171) },
     Palette { name: "Daylight", dark: false, bg: hex(0xF3F4F7), surface: hex(0xFFFFFF), surface2: hex(0xECEEF3), border: hex(0xDDE1E8), text: hex(0x1B1F2A), sub: hex(0x5D6577), accent: hex(0x6D28D9), good: hex(0x059669), warn: hex(0xD97706), bad: hex(0xDC2626) },
     Palette { name: "Catppuccin Mocha", dark: true, bg: hex(0x11111B), surface: hex(0x1E1E2E), surface2: hex(0x313244), border: hex(0x45475A), text: hex(0xCDD6F4), sub: hex(0xA6ADC8), accent: hex(0xCBA6F7), good: hex(0xA6E3A1), warn: hex(0xF9E2AF), bad: hex(0xF38BA8) },
     Palette { name: "Nord", dark: true, bg: hex(0x272C36), surface: hex(0x2E3440), surface2: hex(0x3B4252), border: hex(0x4C566A), text: hex(0xECEFF4), sub: hex(0xA3ACBD), accent: hex(0x88C0D0), good: hex(0xA3BE8C), warn: hex(0xEBCB8B), bad: hex(0xBF616A) },
@@ -43,7 +43,7 @@ pub fn on(c: Color32) -> Color32 {
 
 pub fn apply(ctx: &egui::Context, p: &Palette) {
     let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
-    let r = CornerRadius::same(8);
+    let r = CornerRadius::same(10);
     v.panel_fill = p.bg;
     v.window_fill = p.surface;
     v.extreme_bg_color = p.surface2;
@@ -59,9 +59,9 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     for (w, fill, stroke) in [
         (&mut v.widgets.noninteractive, p.surface, p.border),
         (&mut v.widgets.inactive, p.surface2, p.border),
-        (&mut v.widgets.hovered, p.surface2, p.accent),
+        (&mut v.widgets.hovered, p.surface2.lerp_to_gamma(p.accent, 0.12), p.accent),
         (&mut v.widgets.active, p.accent, p.accent),
-        (&mut v.widgets.open, p.surface2, p.accent),
+        (&mut v.widgets.open, p.surface2.lerp_to_gamma(p.accent, 0.12), p.accent),
     ] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;

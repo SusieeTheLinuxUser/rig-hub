@@ -54,7 +54,7 @@ pub fn cpu_temp() -> Option<f32> {
 
 /// App icon as straight (non-premultiplied) RGBA.
 fn icon_rgba(size: u32) -> Vec<u8> {
-    let tree = usvg::Tree::from_data(ICON_SVG, &usvg::Options::default()).expect("bundled icon");
+    let tree = usvg::Tree::from_data(ICON_SVG, &usvg::Options::default(), &usvg::Resolvers::default()).expect("bundled icon");
     let mut pm = tiny_skia::Pixmap::new(size, size).unwrap();
     let s = size as f32 / tree.size().width();
     resvg::render(&tree, tiny_skia::Transform::from_scale(s, s), &mut pm.as_mut());
@@ -441,8 +441,8 @@ fn card<R>(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Ui) -> R
     Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(14)
-        .inner_margin(18)
+        .corner_radius(16)
+        .inner_margin(20)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !title.is_empty() {
@@ -452,21 +452,6 @@ fn card<R>(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Ui) -> R
             add(ui)
         })
         .inner
-}
-
-fn tile(ui: &mut Ui, p: &Palette, label: &str, value: &str, sub: &str, color: Color32) {
-    Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(14)
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(label.to_uppercase()).font(bold(11.5)).color(p.sub));
-            ui.label(RichText::new(value).font(bold(28.0)).color(color));
-            ui.label(RichText::new(sub).small().color(p.sub));
-        });
 }
 
 fn header(ui: &mut Ui, p: &Palette, title: &str, sub: &str) {
@@ -584,10 +569,109 @@ fn pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
     });
 }
 
+/// One device on the Overview: status dot + title, an "Open" link to its page, then `add`.
+/// Returns true when "Open" was clicked. Shared so new devices (e.g. more headsets) are one call.
+fn device_card(ui: &mut Ui, p: &Palette, title: &str, status: Color32, add: impl FnOnce(&mut Ui)) -> bool {
+    let mut open = false;
+    card(ui, p, "", |ui| {
+        ui.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.5, status);
+            ui.label(RichText::new(title).font(bold(16.0)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                open = ui.add(egui::Button::new(RichText::new("Open ›").color(p.accent)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            });
+        });
+        ui.add_space(6.0);
+        add(ui);
+    });
+    open
+}
+
+/// A ring gauge: a 270° track, an arc filled to `frac` (0..=1, None = unknown, no arc),
+/// the value big in the middle and a small label under it.
+fn gauge(ui: &mut Ui, p: &Palette, frac: Option<f32>, value: &str, label: &str, sub: &str, color: Color32) {
+    ui.vertical_centered(|ui| {
+        let side = ui.available_width().clamp(90.0, 150.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+        let width = (side * 0.075).max(6.0);
+        let r = side / 2.0 - width;
+        let painter = ui.painter();
+        painter.add(egui::Shape::line(gauge_arc(rect.center(), r, 1.0), Stroke::new(width, p.surface2)));
+        if let Some(f) = frac.map(|f| f.clamp(0.0, 1.0)).filter(|&f| f > 0.0) {
+            let pts = gauge_arc(rect.center(), r, f);
+            // round caps
+            for end in [pts[0], pts[pts.len() - 1]] {
+                painter.circle_filled(end, width / 2.0, color);
+            }
+            painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+        }
+        painter.text(rect.center(), Align2::CENTER_CENTER, value, bold(side * 0.22), color);
+        painter.text(rect.center() + vec2(0.0, side * 0.2), Align2::CENTER_CENTER, label.to_uppercase(), bold(11.0), p.sub);
+        if !sub.is_empty() {
+            ui.label(RichText::new(sub).small().color(p.sub));
+        }
+    });
+}
+
+/// Points along the gauge's 270° arc (opening at the bottom), from its start to `frac` of the way.
+fn gauge_arc(c: Pos2, r: f32, frac: f32) -> Vec<Pos2> {
+    let (start, sweep) = (0.75 * std::f32::consts::PI, 1.5 * std::f32::consts::PI * frac);
+    let n = ((64.0 * frac).ceil() as usize).max(2);
+    (0..=n).map(|i| {
+        let a = start + sweep * i as f32 / n as f32;
+        c + r * vec2(a.cos(), a.sin())
+    }).collect()
+}
+
+/// How many cards fit side by side at `min` px each (at least 1, at most `max`).
+fn fit_columns(width: f32, min: f32, max: usize) -> usize {
+    ((width / min) as usize).clamp(1, max)
+}
+
+/// Where a temperature sits between `lo` and `hi`, for a gauge.
+fn temp_frac(t: f32, lo: f32, hi: f32) -> f32 {
+    ((t - lo) / (hi - lo)).clamp(0.0, 1.0)
+}
+
+/// A big live number with a small label beside it.
+fn big_number(ui: &mut Ui, p: &Palette, value: &str, label: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(value).font(bold(40.0)).color(color));
+        if !label.is_empty() {
+            ui.label(RichText::new(label.to_uppercase()).font(bold(12.0)).color(p.sub));
+        }
+    });
+}
+
+fn temp_color(p: &Palette, t: f32, warm: f32, hot: f32) -> Color32 {
+    if t >= hot { p.bad } else if t >= warm { p.warn } else { p.good }
+}
+
+/// (big value, small note, level) for a headset battery reading.
+fn battery_text(b: &audio::Battery) -> (String, String, Option<u8>) {
+    match *b {
+        audio::Battery::Level(n) => (format!("{n}%"), "on battery".into(), Some(n)),
+        audio::Battery::Charging(n) => (n.map_or("⚡".into(), |n| format!("{n}%")), "charging".into(), n),
+        audio::Battery::Off => ("off".into(), "turned off or out of range".into(), None),
+        audio::Battery::Unknown => ("unknown".into(), "no level reported".into(), None),
+    }
+}
+
+fn battery_color(p: &Palette, level: Option<u8>) -> Color32 {
+    match level {
+        Some(n) if n <= 15 => p.bad,
+        Some(n) if n <= 35 => p.warn,
+        Some(_) => p.good,
+        None => p.sub,
+    }
+}
+
 // --------------------------------------------------------------------- app
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Page {
+    Overview,
     Cooler,
     Mouse,
     Headset,
@@ -872,8 +956,8 @@ impl eframe::App for App {
                 let path = path.clone();
                 self.screenshot = None;
                 ctx.request_screenshot(move |img| {
-                    let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-                    match image::save_buffer(&path, &rgba, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8) {
+                    let rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                    match image::save_buffer(&path, &rgba, img.width() as u32, img.height() as u32, image::ColorType::Rgba8) {
                         Ok(()) => std::process::exit(0),
                         Err(e) => {
                             eprintln!("screenshot: {e}");
@@ -914,6 +998,7 @@ impl eframe::App for App {
             .frame(Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 24, bottom: 16 }))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page {
+                    Page::Overview => self.overview(ui, &p, &mut st),
                     Page::Cooler => self.cooler(ui, &p, &mut st),
                     #[cfg(target_os = "linux")]
                     Page::Mouse => self.mouse(ui, &p, &mut st),
@@ -1009,18 +1094,12 @@ impl App {
         });
         ui.add_space(18.0);
 
-        fn dot<T>(d: &Dev<T>, p: &Palette) -> Color32 {
-            match d {
-                Dev::Ok(_) => p.good,
-                Dev::Missing(_) => p.sub.gamma_multiply(0.5),
-                Dev::Loading => p.warn,
-            }
-        }
         #[cfg(target_os = "linux")]
         let mouse_dot = dot(&st.mouse, p);
         #[cfg(not(target_os = "linux"))]
         let mouse_dot = p.sub.gamma_multiply(0.5);
         let items = [
+            (Page::Overview, "🏠", "Overview", None),
             (Page::Cooler, "❄", "Cooler", Some(dot(&st.cooler, p))),
             (Page::Mouse, "🖱", "Mouse", Some(mouse_dot)),
             (Page::Headset, "🎧", "Headset", Some(dot(&st.headset, p))),
@@ -1055,6 +1134,98 @@ impl App {
         });
     }
 
+    // ---------------------------------------------------------- overview
+
+    /// The start page: one card per device with its live numbers; "Open" goes to its page.
+    /// Read-only — every setting stays on the device pages.
+    fn overview(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
+        header(ui, p, "Overview", "Your devices at a glance");
+        // still looking (Dev::Loading at startup) is not the same as not found
+        let not_found = |ui: &mut Ui, looking: bool, why: &str| {
+            if looking {
+                return loading(ui, p);
+            }
+            ui.label(RichText::new("Not found").font(bold(20.0)).color(p.sub));
+            ui.label(RichText::new(why).small().color(p.sub));
+        };
+        let mut go = None;
+        let n = fit_columns(ui.available_width(), 300.0, 2);
+        ui.columns(n, |cols| {
+            // cooler: temps come from hwmon, so they show even without the LCD
+            let i = 0;
+            let status = if st.liquid.is_some() { p.good } else { dot(&st.cooler, p) };
+            if device_card(&mut cols[i], p, "Cooler", status, |ui| {
+                ui.columns(2, |g| {
+                    let liq = st.liquid.as_ref().and_then(|s| s.liquid_c);
+                    gauge(&mut g[0], p, liq.map(|t| temp_frac(t, 20.0, 60.0)), &liq.map_or("–".into(), |t| format!("{t:.0}°")), "Liquid", "", liq.map_or(p.sub, |t| temp_color(p, t, 40.0, 50.0)));
+                    let cpu = st.cpu_c;
+                    gauge(&mut g[1], p, cpu.map(|t| temp_frac(t, 20.0, 100.0)), &cpu.map_or("–".into(), |t| format!("{t:.0}°")), "CPU", "", cpu.map_or(p.sub, |t| temp_color(p, t, 75.0, 90.0)));
+                });
+                if let Some(s) = &st.liquid {
+                    let pct = |d: Option<f32>| d.map_or("–".into(), |d| format!("{d:.0}%"));
+                    ui.label(RichText::new(format!("Pump {}  ·  Fans {}", pct(s.pump_pct), pct(s.fan_pct))).color(p.sub));
+                }
+            }) {
+                go = Some(Page::Cooler);
+            }
+
+            // mouse
+            let i = 1 % n;
+            #[cfg(target_os = "linux")]
+            let (mouse_looking, status, mouse) = (matches!(st.mouse, Dev::Loading), dot(&st.mouse, p), st.mouse.ok().map(|m| (m.name.clone(), m.profile_for(st.hid_profile).map(|p| p.index))));
+            #[cfg(not(target_os = "linux"))]
+            let (mouse_looking, status, mouse): (bool, Color32, Option<(String, Option<u32>)>) = (false, p.sub.gamma_multiply(0.5), None);
+            if device_card(&mut cols[i], p, "Mouse", status, |ui| match mouse {
+                Some((name, profile)) => {
+                    big_number(ui, p, &current_dpi(st).map_or("–".into(), |d| d.to_string()), "DPI", p.accent);
+                    let profile = profile.map_or(String::new(), |i| format!("  ·  profile {}", i + 1));
+                    ui.label(RichText::new(format!("{name}{profile}")).color(p.sub));
+                }
+                None => not_found(ui, mouse_looking, if cfg!(target_os = "linux") { "Needs ratbagd" } else { "Linux only for now" }),
+            }) {
+                go = Some(Page::Mouse);
+            }
+
+            // headset
+            let i = 2 % n;
+            if device_card(&mut cols[i], p, "Headset", dot(&st.headset, p), |ui| match st.headset.ok() {
+                Some(h) => {
+                    let (value, sub, level) = battery_text(&h.battery);
+                    big_number(ui, p, &value, "battery", battery_color(p, level));
+                    ui.label(RichText::new(format!("{}  ·  {sub}", h.name)).color(p.sub));
+                }
+                None => not_found(ui, matches!(st.headset, Dev::Loading), "Needs HeadsetControl"),
+            }) {
+                go = Some(Page::Headset);
+            }
+
+            // mic
+            let i = 3 % n;
+            if device_card(&mut cols[i], p, "Microphone", dot(&st.mic, p), |ui| match &st.mic {
+                Dev::Ok(m) => match &m.gain {
+                    Some(g) => {
+                        let (text, c) = if g.on { ("Live", p.good) } else { ("Muted", p.bad) };
+                        big_number(ui, p, text, "", c);
+                        ui.label(RichText::new(format!("Gain {}%", percent(g.value, g.max))).color(p.sub));
+                    }
+                    // the mic is there, only its gain control can't be read
+                    None => {
+                        ui.label(RichText::new("Connected").font(bold(20.0)).color(p.good));
+                        ui.label(RichText::new("Gain not readable").small().color(p.sub));
+                    }
+                },
+                Dev::Loading => not_found(ui, true, ""),
+                Dev::Missing(_) => not_found(ui, false, "No Blue Yeti found"),
+            }) {
+                go = Some(Page::Mic);
+            }
+        });
+        if let Some(page) = go {
+            self.page = page;
+            self.capture = None;
+        }
+    }
+
     // ------------------------------------------------------------ cooler
 
     fn cooler(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
@@ -1067,25 +1238,31 @@ impl App {
 
         // temps come from the kernel driver, so they show even when the LCD can't be opened
         let s = st.liquid.clone();
-        let temp_color = |t: f32, warm: f32, hot: f32| if t >= hot { p.bad } else if t >= warm { p.warn } else { p.text };
-        ui.columns(4, |cols| {
-            match &s {
-                Some(s) => {
-                    // unreadable readings are "–", not a fake 0.0° / 0 rpm / 0%
-                    let liq = s.liquid_c;
-                    tile(&mut cols[0], p, "Liquid", &liq.map_or("–".into(), |t| format!("{t:.1}°")), "coolant temperature", liq.map_or(p.sub, |t| temp_color(t, 40.0, 50.0)));
-                    tile(&mut cols[2], p, "Pump", &s.pump_rpm.map_or("–".into(), |r| format!("{r}")), &s.pump_pct.map_or("rpm".into(), |d| format!("rpm · {d:.0}% duty")), p.text);
-                    tile(&mut cols[3], p, "Fans", &s.fan_rpm.map_or("–".into(), |r| format!("{r}")), &s.fan_pct.map_or("rpm".into(), |d| format!("rpm · {d:.0}% duty")), p.text);
-                }
-                None => {
-                    for i in [0, 2, 3] {
-                        tile(&mut cols[i], p, ["Liquid", "", "Pump", "Fans"][i], "–", "kernel driver not loaded", p.sub);
+        // unreadable readings are "–", not a fake 0.0° / 0 rpm / 0%
+        let dash = || "–".to_string();
+        let no_driver = "kernel driver not loaded";
+        let liq = s.as_ref().and_then(|s| s.liquid_c);
+        let duty = |pct: Option<f32>, rpm: Option<u32>| match (&s, pct) {
+            (None, _) => (None, dash(), no_driver.to_string()),
+            (Some(_), pct) => (pct.map(|d| d / 100.0), pct.map_or_else(dash, |d| format!("{d:.0}%")), rpm.map_or("– rpm".into(), |r| format!("{r} rpm"))),
+        };
+        let (pump_f, pump_v, pump_s) = duty(s.as_ref().and_then(|s| s.pump_pct), s.as_ref().and_then(|s| s.pump_rpm));
+        let (fan_f, fan_v, fan_s) = duty(s.as_ref().and_then(|s| s.fan_pct), s.as_ref().and_then(|s| s.fan_rpm));
+        let gauges = [
+            (liq.map(|t| temp_frac(t, 20.0, 60.0)), liq.map_or_else(dash, |t| format!("{t:.1}°")), "Liquid", if s.is_some() { "coolant" } else { no_driver }.to_string(), liq.map_or(p.sub, |t| temp_color(p, t, 40.0, 50.0))),
+            (st.cpu_c.map(|t| temp_frac(t, 20.0, 100.0)), st.cpu_c.map_or_else(dash, |t| format!("{t:.0}°")), "CPU", if st.cpu_c.is_some() { "package" } else { "no sensor" }.to_string(), st.cpu_c.map_or(p.sub, |t| temp_color(p, t, 75.0, 90.0))),
+            (pump_f, pump_v, "Pump", pump_s, p.accent),
+            (fan_f, fan_v, "Fans", fan_s, p.accent),
+        ];
+        card(ui, p, "Live", |ui| {
+            // four across when there is room, else two rows of two
+            let n = if fit_columns(ui.available_width(), 130.0, 4) >= 4 { 4 } else { 2 };
+            for row in gauges.chunks(n) {
+                ui.columns(n, |cols| {
+                    for (col, (frac, value, label, sub, color)) in cols.iter_mut().zip(row) {
+                        gauge(col, p, *frac, value, label, sub, *color);
                     }
-                }
-            }
-            match st.cpu_c {
-                Some(t) => tile(&mut cols[1], p, "CPU", &format!("{t:.0}°"), "package temperature", temp_color(t, 75.0, 90.0)),
-                None => tile(&mut cols[1], p, "CPU", "–", "no sensor", p.sub),
+                });
             }
         });
         ui.add_space(4.0);
@@ -1362,6 +1539,15 @@ fn rotated(img: &image::RgbaImage, angle: f32) -> egui::ColorImage {
         imageproc::geometric_transformations::Border::Constant(image::Rgba([0, 0, 0, 255])),
     );
     egui::ColorImage::from_rgba_unmultiplied([220, 220], img.as_raw())
+}
+
+/// Status dot color for a device: found, missing, or still looking.
+fn dot<T>(d: &Dev<T>, p: &Palette) -> Color32 {
+    match d {
+        Dev::Ok(_) => p.good,
+        Dev::Missing(_) => p.sub.gamma_multiply(0.5),
+        Dev::Loading => p.warn,
+    }
 }
 
 fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, status: Option<Color32>) -> bool {
@@ -1663,18 +1849,8 @@ impl App {
         };
         header(ui, p, "Headset", &h.name);
 
-        let (value, sub, level) = match h.battery {
-            audio::Battery::Level(n) => (format!("{n}%"), "on battery".to_string(), Some(n)),
-            audio::Battery::Charging(n) => (n.map_or("⚡".into(), |n| format!("{n}%")), "charging".into(), n),
-            audio::Battery::Off => ("off".into(), "turned off or out of range".into(), None),
-            audio::Battery::Unknown => ("unknown".into(), "no level reported".into(), None),
-        };
-        let color = match level {
-            Some(n) if n <= 15 => p.bad,
-            Some(n) if n <= 35 => p.warn,
-            Some(_) => p.good,
-            None => p.sub,
-        };
+        let (value, sub, level) = battery_text(&h.battery);
+        let color = battery_color(p, level);
         card(ui, p, "Battery", |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&value).font(bold(40.0)).color(color));
@@ -1828,7 +2004,7 @@ impl App {
 // -------------------------------------------------------------------- main
 
 /// What `rig-hub` prints for bad flags. Keep in sync with `parse_args` below.
-const USAGE: &str = "usage: rig-hub [--page cooler|mouse|headset|mic|settings] [--screenshot <file>] [--version]";
+const USAGE: &str = "usage: rig-hub [--page overview|cooler|mouse|headset|mic|settings] [--screenshot <file>] [--version]";
 
 /// What the command line asks for: run (with an optional start page and screenshot file),
 /// print the version, or print the usage line.
@@ -1839,16 +2015,17 @@ enum Cli {
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Cli {
-    let (mut page, mut screenshot) = (Page::Cooler, None);
+    let (mut page, mut screenshot) = (Page::Overview, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--page" => {
                 page = match args.next().as_deref() {
+                    Some("cooler") => Page::Cooler,
                     Some("mouse") => Page::Mouse,
                     Some("headset") => Page::Headset,
                     Some("mic") => Page::Mic,
                     Some("settings") => Page::Settings,
-                    _ => Page::Cooler,
+                    _ => Page::Overview,
                 }
             }
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
@@ -2013,24 +2190,26 @@ mod arg_tests {
 
     #[test]
     fn cli_parsing() {
-        // no args: the cooler page, no screenshot
-        assert_eq!(run(&[]), (Page::Cooler, None));
+        // no args: the overview page, no screenshot
+        assert_eq!(run(&[]), (Page::Overview, None));
+        assert_eq!(run(&["--page", "cooler"]).0, Page::Cooler);
+        assert_eq!(run(&["--page", "overview"]).0, Page::Overview);
         assert_eq!(run(&["--page", "mouse"]).0, Page::Mouse);
         assert_eq!(run(&["--page", "headset"]).0, Page::Headset);
         assert_eq!(run(&["--page", "settings"]).0, Page::Settings);
-        // an unknown page or a missing value falls back to the cooler page
-        assert_eq!(run(&["--page", "banana"]).0, Page::Cooler);
-        assert_eq!(run(&["--page"]).0, Page::Cooler);
+        // an unknown page or a missing value falls back to the overview
+        assert_eq!(run(&["--page", "banana"]).0, Page::Overview);
+        assert_eq!(run(&["--page"]).0, Page::Overview);
         // screenshot and page combine in any order
         assert_eq!(run(&["--screenshot", "a.png", "--page", "mic"]), (Page::Mic, Some(PathBuf::from("a.png"))));
         assert_eq!(run(&["--page", "mic", "--screenshot", "a.png"]), (Page::Mic, Some(PathBuf::from("a.png"))));
         // a screenshot without a value is just None
-        assert_eq!(run(&["--screenshot"]), (Page::Cooler, None));
+        assert_eq!(run(&["--screenshot"]), (Page::Overview, None));
         // --version and unknown flags short-circuit the rest
         assert!(matches!(parse_args(["--version".to_string()].into_iter()), Cli::Version));
         assert!(matches!(parse_args(["--bogus".to_string()].into_iter()), Cli::Usage));
         // "--page" eats the next token even when it looks like a flag
-        assert_eq!(run(&["--page", "--version"]), (Page::Cooler, None));
+        assert_eq!(run(&["--page", "--version"]), (Page::Overview, None));
     }
 
     #[test]
@@ -2363,6 +2542,27 @@ mod status_tests {
     }
 
     #[test]
+    fn gauge_arc_spans_270_degrees_and_temps_clamp() {
+        let c = Pos2::ZERO;
+        let full = gauge_arc(c, 10.0, 1.0);
+        // starts bottom-left, ends bottom-right, every point on the circle
+        assert!(full[0].x < 0.0 && full[0].y > 0.0);
+        let end = full[full.len() - 1];
+        assert!(end.x > 0.0 && end.y > 0.0);
+        assert!(full.iter().all(|p| (p.to_vec2().length() - 10.0).abs() < 1e-3));
+        // halfway is straight up (egui's y grows downward)
+        let half = gauge_arc(c, 10.0, 0.5);
+        let top = half[half.len() - 1];
+        assert!(top.x.abs() < 1e-3 && top.y < 0.0);
+        assert!(gauge_arc(c, 10.0, 0.0).len() >= 2);
+        assert_eq!(temp_frac(10.0, 20.0, 60.0), 0.0);
+        assert_eq!(temp_frac(40.0, 20.0, 60.0), 0.5);
+        assert_eq!(temp_frac(99.0, 20.0, 60.0), 1.0);
+        assert_eq!(fit_columns(250.0, 300.0, 2), 1);
+        assert_eq!(fit_columns(2000.0, 300.0, 2), 2);
+    }
+
+    #[test]
     fn battery_bar_stops_at_the_end_of_the_track() {
         assert_eq!(battery_fill_width(200.0, 0), 0.0);
         assert_eq!(battery_fill_width(200.0, 50), 100.0);
@@ -2390,9 +2590,9 @@ mod status_tests {
         let mut img = image::RgbaImage::from_pixel(220, 220, image::Rgba([0, 0, 0, 255]));
         img.put_pixel(10, 20, image::Rgba([255, 0, 0, 255]));
         let plain = rotated(&img, 0.0);
-        assert_eq!(rotated(&img, 360.0).pixels, plain.pixels);
-        assert_eq!(rotated(&img, f32::NAN).pixels, plain.pixels);
-        assert_eq!(rotated(&img, f32::INFINITY).pixels, plain.pixels);
+        assert_eq!(rotated(&img, 360.0).pixels(), plain.pixels());
+        assert_eq!(rotated(&img, f32::NAN).pixels(), plain.pixels());
+        assert_eq!(rotated(&img, f32::INFINITY).pixels(), plain.pixels());
     }
 
     #[cfg(target_os = "linux")]
