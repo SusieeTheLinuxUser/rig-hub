@@ -41,6 +41,10 @@ pub struct Headset {
     pub battery: Battery,
     pub sidetone: bool,
     pub inactive_time: bool,
+    /// HS80 MAX boom mute from Bragi property 0xa6. `Some(true)` is boom up.
+    /// `None` means this poll did not read 0 or 1 (other headsets, a missed
+    /// read, or a reply that is not a mute flag). The card stays quiet then.
+    pub mic_muted: Option<bool>,
 }
 
 pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
@@ -69,6 +73,9 @@ pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
         battery,
         sidetone: caps.contains(&"CAP_SIDETONE"),
         inactive_time: caps.contains(&"CAP_INACTIVE_TIME"),
+        // HeadsetControl reads property 0xa6 and drops it. The worker fills this
+        // from its own GET when the name is an HS80 MAX.
+        mic_muted: None,
     }))
 }
 
@@ -145,14 +152,42 @@ pub fn apply_hs80_charge(battery: Battery, charging: Option<bool>) -> Battery {
     }
 }
 
-/// One GET of Bragi property 0x10 on the HS80 MAX receiver's vendor collection
-/// (usage page 0xFF42, usage 0x0001). None if it isn't plugged in, can't be
-/// opened, or the reply isn't the shape above.
+/// Boom mute from a Bragi property 0xa6 reply, report id included.
 ///
-/// The write is the Linux hidapi form HeadsetControl uses (`00 02 09 02 10`,
-/// 65 bytes). It does not send the software-mode switch (`02 08 01 03 00 02`),
-/// which takes the headset over and pops the audio.
-pub fn read_hs80_charge_reply() -> Option<Vec<u8>> {
+/// Same layout as the other GETs: `[0]=0x01`, `[1]` route, `[2]=0x02` command
+/// echo, `[3]=0x00` status, `[4..5]` uint16 LE. The property id is not echoed,
+/// so this only applies to the buffer read right after the 0xa6 GET. Byte 4
+/// `1` is boom up (muted) and `0` is unmuted, with the high byte zero. Any
+/// other value (a charge flag, a battery percent, a short read) is unknown.
+pub fn parse_hs80_mic_muted(buf: &[u8]) -> Option<bool> {
+    if buf.len() < 6 || buf[0] != 0x01 || buf[2] != 0x02 || buf[3] != 0x00 || buf[5] != 0x00 {
+        return None;
+    }
+    match buf[4] {
+        0x00 => Some(false),
+        0x01 => Some(true),
+        _ => None,
+    }
+}
+
+/// Charge flag and boom mute from one open of the HS80 MAX vendor collection.
+/// `None` means it isn't plugged in or can't be opened. Each field is `None`
+/// when that property's reply is not the shape its parser accepts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hs80Flags {
+    pub charging: Option<bool>,
+    pub mic_muted: Option<bool>,
+}
+
+/// Open the vendor collection once (usage page 0xFF42, usage 0x0001) and GET
+/// property 0x10, then property 0xa6, on that same handle.
+///
+/// Each write is the Linux hidapi form HeadsetControl uses (`00 02 09 02 …`,
+/// 65 bytes), retried once when the reply is not the flag we asked for (the
+/// first answer is sometimes the paired headset id). It does not send the
+/// software-mode switch (`02 08 01 03 00 02`), which takes the headset over
+/// and pops the audio.
+pub fn read_hs80_flags() -> Option<Hs80Flags> {
     let api = hidapi::HidApi::new().ok()?;
     let info = hs80_control_device(&api)?;
     let dev = info.open_device(&api).ok()?;
@@ -163,17 +198,24 @@ pub fn read_hs80_charge_reply() -> Option<Vec<u8>> {
             Ok(_) => {}
         }
     }
+    let charging = hs80_get(&dev, 0x10, parse_hs80_charging).and_then(|buf| parse_hs80_charging(&buf));
+    let mic_muted = hs80_get(&dev, 0xa6, parse_hs80_mic_muted).and_then(|buf| parse_hs80_mic_muted(&buf));
+    Some(Hs80Flags { charging, mic_muted })
+}
+
+/// One Bragi GET (`00 02 09 02 <property>`). A write or read error stops this
+/// property; the caller still owns the handle for the next one. One retry
+/// when `parse` rejects the reply.
+fn hs80_get(dev: &hidapi::HidDevice, property: u8, parse: fn(&[u8]) -> Option<bool>) -> Option<Vec<u8>> {
     let mut req = [0u8; 65];
-    req[..5].copy_from_slice(&[0x00, 0x02, 0x09, 0x02, 0x10]);
-    // The first answer is sometimes the paired headset id, not the property.
-    // HeadsetControl retries the battery read for the same reason; one retry here.
+    req[..5].copy_from_slice(&[0x00, 0x02, 0x09, 0x02, property]);
     for _ in 0..2 {
         if dev.write(&req).is_err() {
             return None;
         }
         let mut buf = [0u8; 64];
         let n = dev.read_timeout(&mut buf, HS80_READ_MS).ok()?;
-        if parse_hs80_charging(&buf[..n]).is_some() {
+        if parse(&buf[..n]).is_some() {
             return Some(buf[..n].to_vec());
         }
     }
@@ -427,6 +469,31 @@ mod tests {
         // asleep / out of range stays that way even if a stale flag says charging
         assert_eq!(apply_hs80_charge(Battery::Off, Some(true)), Battery::Off);
         assert_eq!(apply_hs80_charge(Battery::Off, Some(false)), Battery::Off);
+    }
+
+    #[test]
+    fn hs80_mic_mute_reply_accepts_only_zero_or_one() {
+        // boom up
+        assert_eq!(parse_hs80_mic_muted(&[0x01, 0x01, 0x02, 0x00, 0x01, 0x00]), Some(true));
+        // boom down
+        assert_eq!(parse_hs80_mic_muted(&[0x01, 0x01, 0x02, 0x00, 0x00, 0x00]), Some(false));
+        // the route byte is not the property id; a different route still counts
+        assert_eq!(parse_hs80_mic_muted(&[0x01, 0x09, 0x02, 0x00, 0x01, 0x00]), Some(true));
+        // charge-on-battery (2), a battery percent, a bad status, a non-zero high byte
+        assert_eq!(parse_hs80_mic_muted(&[0x01, 0x01, 0x02, 0x00, 0x02, 0x00]), None);
+        assert_eq!(parse_hs80_mic_muted(&[0x01, 0x01, 0x02, 0x00, 0xc2, 0x01]), None);
+        assert_eq!(parse_hs80_mic_muted(&[0x01, 0x01, 0x02, 0x01, 0x01, 0x00]), None);
+        assert_eq!(parse_hs80_mic_muted(&[0x01, 0x01, 0x02, 0x00, 0x01, 0x01]), None);
+        // short, and empty
+        assert_eq!(parse_hs80_mic_muted(&[0x01, 0x01, 0x02, 0x00, 0x01]), None);
+        assert_eq!(parse_hs80_mic_muted(&[]), None);
+        // a 64-byte report: only the first six bytes decide
+        let mut full = [0u8; 64];
+        full[..6].copy_from_slice(&[0x01, 0x01, 0x02, 0x00, 0x00, 0x00]);
+        assert_eq!(parse_hs80_mic_muted(&full), Some(false));
+        // HeadsetControl's JSON has no mute field, so a fresh parse stays unknown
+        let json = r#"{"devices":[{"product":"CORSAIR HS80 MAX","battery":{"status":"BATTERY_AVAILABLE","level":48}}]}"#;
+        assert_eq!(parse_headset(json).unwrap().unwrap().mic_muted, None);
     }
 
     #[test]
@@ -831,6 +898,21 @@ mod prop_tests {
                 && buf[5] == 0x00
                 && matches!(buf[4], 0x01 | 0x02);
             prop_assert_eq!(parsed.is_some(), flagged);
+        }
+
+        #[test]
+        fn parse_hs80_mic_muted_never_panics(buf in proptest::collection::vec(any::<u8>(), 0..80)) {
+            let parsed = parse_hs80_mic_muted(&buf);
+            let flagged = buf.len() >= 6
+                && buf[0] == 0x01
+                && buf[2] == 0x02
+                && buf[3] == 0x00
+                && buf[5] == 0x00
+                && matches!(buf[4], 0x00 | 0x01);
+            prop_assert_eq!(parsed.is_some(), flagged);
+            if flagged {
+                prop_assert_eq!(parsed, Some(buf[4] == 0x01));
+            }
         }
 
         #[test]
