@@ -1246,7 +1246,17 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
             Tick::Disconnected => return,
             Tick::Poll => {
                 let dev = match audio::headset() {
-                    Ok(Some(h)) => Dev::Ok(h),
+                    Ok(Some(mut h)) => {
+                        // HeadsetControl reports the percent and always says
+                        // "available" for this receiver; the charge flag is a
+                        // separate read. A miss leaves the percent as it was.
+                        if audio::is_hs80_max(&h.name)
+                            && let Some(reply) = audio::read_hs80_charge_reply()
+                        {
+                            h.battery = audio::apply_hs80_charge(h.battery, audio::parse_hs80_charging(&reply));
+                        }
+                        Dev::Ok(h)
+                    }
                     Ok(None) => Dev::Missing("No headset found by headsetcontrol.".into()),
                     Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
                         Dev::Missing("Needs HeadsetControl (github.com/Sapd/HeadsetControl).".into())
