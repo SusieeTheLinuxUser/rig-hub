@@ -142,7 +142,7 @@ charge read.
 | Feature | Linux today | How | Effort | Risk |
 |---|---|---|---|---|
 | HS80 battery percent | Yes, once HeadsetControl is ≥ 4.0.0 | HeadsetControl `-b -o json`, already parsed (`BATTERY_AVAILABLE` / level). The in-tree sample in `src/audio.rs` is an HS80 MAX reply. | Done before this branch | Low. Polling uses `wakeDevice`, not software mode. |
-| HS80 charging | The percent did not say so | Property `0x10` on the vendor collection. This branch reads it after the HeadsetControl poll and flips the existing "charging" label. | Small. Shipped here. | Low if the write stays a single GET and the reply is checked byte for byte. A wrong collection (consumer control on the same dongle) would be a bad write; the code opens FF42/0001 only. Software-mode is not sent. The reply does not echo the property, so a stale packet could theoretically match; only the two captured values are accepted, and a 45% level packet does not match them. |
+| HS80 charging | The percent did not say so | Property `0x10` on the vendor collection. This branch reads it after the HeadsetControl poll and flips the existing "charging" label. | Small. Shipped here. | Low. One GET, retried once if the reply is not a charge flag, so a poll can write twice and wait out two 500 ms reads. Only the two captured values are accepted. The open prefers usage page FF42 usage 0001. If hidapi reports no usage page on this receiver at all, it falls back to USB interface 4 without a usage check (HeadsetControl's Linux choice). A parsed usage that is not FF42/0001 is not written. Software-mode is not sent. |
 | HS80 sidetone | Yes, HeadsetControl, already a slider | HID property write inside `setSidetone`. Confirmed in PR 537 on an HS80 MAX. | Done | Medium. The set path switches software mode and the author heard a pop. Reading sidetone back is not implemented upstream, which is why Rig Hub remembers the last value that stuck. |
 | HS80 auto-off | Yes, already a slider | `setInactiveTime`, 0–90 minutes, property `0x0e` after opening `0x0d`. | Done | Same pop as sidetone, because it shares `initializeDevice`. |
 | HS80 mic mute | Readable, not shown | Property `0xa6` (1 = boom up / muted). HeadsetControl reads it and then drops it on the floor of the JSON. | Small follow-up | Low, same GET pattern as charging. Not this branch: the capture shows the bit, but the card already had a clear missing label (charging) and mute is a second write on every poll. |
@@ -163,14 +163,16 @@ so it waits.
 
 The poll still runs HeadsetControl for the percent, sidetone capability and
 auto-off capability. Only when the product name contains "HS80 MAX" does the
-worker send one extra GET (`00 02 09 02 10`) and, on `01 01 02 00 01 00`,
+worker send one extra GET (`00 02 09 02 10`), retried once if the reply is not a charge flag, and on `01 01 02 00 01 00`,
 mark the existing battery value as charging. No software-mode write.
 
 Hand check (not run here): with HeadsetControl ≥ 4.0.0, open the headset
 page, plug the USB-C cable, confirm the card says charging and a percent,
 unplug, confirm "on battery" and the same kind of percent. Sidetone and
-auto-off should behave as before. If the card never says charging, the
-read returned nothing. A vendor collection that is not usage `FF42/0001`
-is one cause. An open failure, a write failure, a read timeout, or a reply
-that is not the captured charge flag are the others. The percent from
-HeadsetControl stays either way.
+auto-off should behave as before. If the cable is in and the card still
+says on battery, that is not proof the read failed: a valid on-battery
+reply (`01 01 02 00 02 00`) looks the same, because HeadsetControl already
+says on battery. A failed read can be a vendor collection that is not
+usage `FF42/0001`, the interface-4 fallback when no usage page is reported,
+an open failure, a write failure, a read timeout, or a reply that is not a
+charge flag. The percent from HeadsetControl stays either way.
