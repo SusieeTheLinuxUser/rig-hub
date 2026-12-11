@@ -170,5 +170,7 @@ Hand check (not run here): with HeadsetControl ≥ 4.0.0, open the headset
 page, plug the USB-C cable, confirm the card says charging and a percent,
 unplug, confirm "on battery" and the same kind of percent. Sidetone and
 auto-off should behave as before. If the card never says charging, the
-vendor collection was not usage `FF42/0001` and the read was skipped on
-purpose.
+read returned nothing. A vendor collection that is not usage `FF42/0001`
+is one cause. An open failure, a write failure, a read timeout, or a reply
+that is not the captured charge flag are the others. The percent from
+HeadsetControl stays either way.
