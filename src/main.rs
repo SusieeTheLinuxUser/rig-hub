@@ -1131,12 +1131,9 @@ impl App {
             // mouse
             let i = 1 % n;
             #[cfg(target_os = "linux")]
-            let mouse_looking = matches!(st.mouse, Dev::Loading);
-            let (status, mouse) = (dot(&st.mouse, p), st.mouse.ok().map(|m| (m.name.clone(), m.profile_for(st.hid_profile).map(|p| p.index))));
+            let (mouse_looking, status, mouse) = (matches!(st.mouse, Dev::Loading), dot(&st.mouse, p), st.mouse.ok().map(|m| (m.name.clone(), m.profile_for(st.hid_profile).map(|p| p.index))));
             #[cfg(not(target_os = "linux"))]
-            let (status, mouse): (Color32, Option<(String, Option<u32>)>) = (p.sub.gamma_multiply(0.5), None);
-            #[cfg(not(target_os = "linux"))]
-            let mouse_looking = false;
+            let (mouse_looking, status, mouse): (bool, Color32, Option<(String, Option<u32>)>) = (false, p.sub.gamma_multiply(0.5), None);
             if device_card(&mut cols[i], p, "Mouse", status, |ui| match mouse {
                 Some((name, profile)) => {
                     big_number(ui, p, &current_dpi(st).map_or("–".into(), |d| d.to_string()), "DPI", p.accent);
