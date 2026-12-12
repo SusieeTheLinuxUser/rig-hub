@@ -65,10 +65,10 @@ impl Action {
     }
 
     /// Every action a button with these action types can be set to.
-    pub fn choices(types: &[u32]) -> Vec<Action> {
+    pub fn choices(types: &[u32], max_button: u32) -> Vec<Action> {
         let mut v = Vec::new();
         if types.contains(&BUTTON) {
-            v.extend((1..=11).map(Action::Button));
+            v.extend((1..=max_button.max(11)).map(Action::Button));
         }
         if types.contains(&SPECIAL) {
             v.extend((1..SPECIALS.len() as u32).map(|n| Action::Special(SPECIAL_BASE + n)));
@@ -588,15 +588,26 @@ mod tests {
     }
 
     #[test]
+    fn button_choices_cover_every_button_the_mouse_has() {
+        let buttons = Action::choices(&[BUTTON], 20);
+        assert_eq!(buttons.first(), Some(&Action::Button(1)));
+        for n in 12..=20 {
+            assert!(buttons.contains(&Action::Button(n)), "missing button {n}");
+        }
+        assert!(!Action::choices(&[BUTTON], 11).contains(&Action::Button(12)));
+        assert!(Action::choices(&[MACRO], 20).is_empty());
+    }
+
+    #[test]
     fn special_choices_cover_every_entry() {
-        let choices = Action::choices(&[SPECIAL]);
+        let choices = Action::choices(&[SPECIAL], 11);
         // index 0 ("Unknown") stays out, the last entry ("Battery level") is offered
         assert!(!choices.contains(&Action::Special(SPECIAL_BASE)));
         assert!(choices.contains(&Action::Special(SPECIAL_BASE + SPECIALS.len() as u32 - 1)));
-        let mixed = Action::choices(&[NONE, BUTTON, SPECIAL]);
+        let mixed = Action::choices(&[NONE, BUTTON, SPECIAL], 11);
         assert_eq!(mixed.len(), 11 + SPECIALS.len() - 1 + 1);
         // a device without these types offers nothing for them
-        assert_eq!(Action::choices(&[MACRO]), Vec::<Action>::new());
+        assert_eq!(Action::choices(&[MACRO], 11), Vec::<Action>::new());
     }
 
     #[test]
@@ -629,15 +640,15 @@ mod tests {
     #[test]
     fn choices_cover_empty_and_odd_type_lists() {
         // no action types at all: nothing to choose
-        assert_eq!(Action::choices(&[]), Vec::<Action>::new());
+        assert_eq!(Action::choices(&[], 11), Vec::<Action>::new());
         // button choices are 1..=11 and label sensibly
-        let buttons = Action::choices(&[BUTTON]);
+        let buttons = Action::choices(&[BUTTON], 11);
         assert_eq!(buttons.len(), 11);
         assert_eq!(buttons[0], Action::Button(1));
         assert_eq!(buttons[0].label(), "Left click");
         assert_eq!(buttons[10], Action::Button(11));
         // unknown type codes offer nothing
-        assert_eq!(Action::choices(&[42]), Vec::<Action>::new());
+        assert_eq!(Action::choices(&[42], 11), Vec::<Action>::new());
     }
 
     #[test]
