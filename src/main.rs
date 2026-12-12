@@ -1050,20 +1050,18 @@ fn save_settings_if_changed(
         merged.apply_changes(saved, &settings);
     }
     if save(&merged) {
-        // Adopt the merged copy into live state so the next frame sees no drift and
-        // doesn't rewrite the file without the external edits — except the
-        // device-backed headset fields: an imported sidetone/auto-off must not show
-        // as applied before the headset confirms it (conf_sidetone/conf_idle own
-        // those, reapply re-sends them on reconnect), and a still-pending slider
-        // command's rollback only matches the stored value. Worker changes made
-        // while the lock was released for disk I/O are re-applied on top.
+        // External device edits stay on disk. They have not been applied to the hardware.
+        merged.sidetone = settings.sidetone;
+        merged.idle_minutes = settings.idle_minutes;
+        merged.lcd_angle = settings.lcd_angle;
+        merged.lcd_image.clone_from(&settings.lcd_image);
+        *saved = merged;
+
+        // Worker changes during I/O belong only in live state until the next save.
+        let mut live = saved.clone();
         let mut state = lock_state(st);
-        let mut live = merged.clone();
-        live.sidetone = state.settings.sidetone;
-        live.idle_minutes = state.settings.idle_minutes;
         live.apply_changes(&settings, &state.settings);
-        state.settings = live.clone();
-        *saved = live;
+        state.settings = live;
         *save_failed = false;
     } else if !std::mem::replace(save_failed, true) {
         // first failure only: plain one-time notice, no spam while the disk stays broken;
@@ -2413,6 +2411,45 @@ mod tests {
 #[cfg(test)]
 mod save_tests {
     use super::*;
+
+    #[test]
+    fn worker_rollback_during_write_reaches_the_next_save() {
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let mut saved = Settings { sidetone: Some(64), ..Default::default() };
+        let mut failed = false;
+        lock_state(&st).settings.sidetone = Some(100);
+        save_settings_if_changed(&st, &mut saved, &mut failed, &|s| {
+            assert_eq!(s.sidetone, Some(100));
+            lock_state(&st).settings.sidetone = Some(64);
+            true
+        }, &|| None);
+
+        let disk = saved.clone();
+        let written = std::cell::Cell::new(None);
+        save_settings_if_changed(&st, &mut saved, &mut failed, &|s| {
+            written.set(s.sidetone);
+            true
+        }, &|| Some(disk.clone()));
+        assert_eq!(written.get(), Some(64));
+    }
+
+    #[test]
+    fn external_lcd_edits_stay_on_disk_until_applied() {
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let mut saved = Settings::default();
+        let mut failed = false;
+        let disk = Settings { lcd_angle: 90.0, lcd_image: Some("other.png".into()), ..Default::default() };
+        lock_state(&st).settings.theme = "Nord".into();
+        save_settings_if_changed(&st, &mut saved, &mut failed, &|s| {
+            assert_eq!(s.lcd_angle, disk.lcd_angle);
+            assert_eq!(s.lcd_image, disk.lcd_image);
+            true
+        }, &|| Some(disk.clone()));
+        let state = lock_state(&st);
+        assert_eq!(state.settings.lcd_angle, 0.0);
+        assert_eq!(state.settings.lcd_image, None);
+        assert_eq!(state.settings, saved);
+    }
 
     #[test]
     fn settings_changes_are_saved_when_no_frame_runs_and_failure_is_reported_once() {
