@@ -1036,21 +1036,34 @@ fn save_settings_if_changed(
         (s.settings != *saved).then(|| s.settings.clone())
     };
     let Some(settings) = pending else { return };
-    // saved after releasing the State lock: the durable save waits on the disk
+    // saved after releasing the State lock: the durable save waits on the disk.
+    // When the on-disk file changed since our baseline (a hand edit, or a second
+    // instance — the single-instance guard is best-effort), merge instead of
+    // overwriting wholesale: start from the disk copy and let OUR changes win
+    // conflicts, so a locally confirmed value (e.g. an LCD angle the device just
+    // took) is not reverted by a stale disk value.
     let mut merged = settings.clone();
-    if let Some(disk) = load_disk() {
-        merged.apply_changes(saved, &disk);
+    if let Some(disk) = load_disk()
+        && disk != *saved
+    {
+        merged = disk;
+        merged.apply_changes(saved, &settings);
     }
     if save(&merged) {
-        // Keep the next frame from undoing external edits. Preserve worker changes
-        // made while the lock was released for disk I/O.
-        if merged != settings {
-            let mut state = lock_state(st);
-            let mut live = merged.clone();
-            live.apply_changes(&settings, &state.settings);
-            state.settings = live;
-        }
-        *saved = merged;
+        // Adopt the merged copy into live state so the next frame sees no drift and
+        // doesn't rewrite the file without the external edits — except the
+        // device-backed headset fields: an imported sidetone/auto-off must not show
+        // as applied before the headset confirms it (conf_sidetone/conf_idle own
+        // those, reapply re-sends them on reconnect), and a still-pending slider
+        // command's rollback only matches the stored value. Worker changes made
+        // while the lock was released for disk I/O are re-applied on top.
+        let mut state = lock_state(st);
+        let mut live = merged.clone();
+        live.sidetone = state.settings.sidetone;
+        live.idle_minutes = state.settings.idle_minutes;
+        live.apply_changes(&settings, &state.settings);
+        state.settings = live.clone();
+        *saved = live;
         *save_failed = false;
     } else if !std::mem::replace(save_failed, true) {
         // first failure only: plain one-time notice, no spam while the disk stays broken;

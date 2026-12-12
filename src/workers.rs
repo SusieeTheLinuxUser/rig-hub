@@ -1619,6 +1619,54 @@ mod tests {
     }
 
     #[test]
+    fn a_locally_confirmed_value_wins_over_a_conflicting_disk_edit() {
+        // baseline angle 0; disk hand-edited to 90; the worker just stored the
+        // device-confirmed 180 — the save must keep 180, not the stale disk 90
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-conflict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let baseline = Settings::default();
+        assert!(baseline.save_at(&p));
+        let mut disk = Settings::load_from(&p);
+        disk.lcd_angle = 90.0;
+        assert!(disk.save_at(&p));
+        let mut saved = baseline.clone();
+        let pending = Settings { lcd_angle: 180.0, ..Default::default() };
+        let st = Arc::new(Mutex::new(State { settings: pending, ..Default::default() }));
+        crate::save_settings_if_changed(&st, &mut saved, &mut false, &|s| s.save_at(&p), &|| Settings::load_quiet(&p));
+        assert_eq!(Settings::load_from(&p).lcd_angle, 180.0, "the locally confirmed value must win the conflict");
+        assert_eq!(lock_state(&st).settings.lcd_angle, 180.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_external_headset_edit_stays_on_disk_but_is_not_shown_as_applied() {
+        // confirmed sidetone 64; disk hand-edited to 80; a local theme change triggers a
+        // save: the 80 must be preserved on disk, but live settings keep the confirmed 64
+        // (conf_sidetone owns what the headset has; reapply re-sends it on reconnect)
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-devfield-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let base = Settings { sidetone: Some(64), ..Default::default() };
+        assert!(base.save_at(&p));
+        let mut disk = Settings::load_from(&p);
+        disk.sidetone = Some(80);
+        assert!(disk.save_at(&p));
+        let mut saved = base.clone();
+        let st = Arc::new(Mutex::new(State::new(base.clone())));
+        lock_state(&st).settings.theme = "Nord".into(); // the local change that triggers the save
+        crate::save_settings_if_changed(&st, &mut saved, &mut false, &|s| s.save_at(&p), &|| Settings::load_quiet(&p));
+        let on_disk = Settings::load_from(&p);
+        assert_eq!(on_disk.sidetone, Some(80), "the external edit is preserved on disk");
+        assert_eq!(on_disk.theme, "Nord");
+        let s = lock_state(&st);
+        assert_eq!(s.settings.sidetone, Some(64), "live settings keep the confirmed value; the import must not show as applied");
+        assert_eq!(s.conf_sidetone, Some(64));
+        assert_eq!(saved.sidetone, Some(64), "the baseline tracks live state, not the unconfirmed disk value");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unchanged_or_unreadable_disk_keeps_pending_settings() {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-quiet-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
