@@ -10,6 +10,10 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Added
 
+- The HS80 MAX headset card shows "Mic muted" when the boom is up. The mute
+  flag is read in the same poll as charging (property 0xa6, right after the
+  charge read, one open of the receiver). A reply that is not 0 or 1 leaves
+  the indicator off. Unmuted stays quiet too: the label is only for mute.
 - The HS80 MAX headset card shows charging while the USB-C cable is in. HeadsetControl
   reports the percent and always says "on battery" for this receiver; the charge flag
   is a separate read of the receiver's battery-status report. A failed read leaves the

@@ -9,7 +9,7 @@ The machine this is written for (from `lsusb`):
 | Device | USB id | Today |
 |---|---|---|
 | Corsair K70 CORE RGB | `1b1c:1bfd` | types as a normal keyboard; no remap in Rig Hub |
-| Corsair HS80 MAX receiver | `1b1c:0a97` | percent, sidetone, auto-off via HeadsetControl; charging added here |
+| Corsair HS80 MAX receiver | `1b1c:0a97` | percent, sidetone, auto-off via HeadsetControl; charging and boom mute read here |
 | Logitech G502 SE HERO | `046d:c08b` | already in Rig Hub (ratbagd + HID++) |
 | Blue Yeti | `046d:0ab7` | already in Rig Hub (`amixer`) |
 | NZXT Kraken Elite V2 | `1e71:3012` | already in Rig Hub |
@@ -145,7 +145,7 @@ charge read.
 | HS80 charging | The percent did not say so | Property `0x10` on the vendor collection. This branch reads it after the HeadsetControl poll and flips the existing "charging" label. | Small. Shipped here. | Low. One GET, retried once if the reply is not a charge flag, so a poll can write twice and wait out two 500 ms reads. Only the two captured values are accepted. The open prefers usage page FF42 usage 0001. If hidapi reports no usage page on this receiver at all, it falls back to USB interface 4 without a usage check (HeadsetControl's Linux choice). A parsed usage that is not FF42/0001 is not written. Software-mode is not sent. |
 | HS80 sidetone | Yes, HeadsetControl, already a slider | HID property write inside `setSidetone`. Confirmed in PR 537 on an HS80 MAX. | Done | Medium. The set path switches software mode and the author heard a pop. Reading sidetone back is not implemented upstream, which is why Rig Hub remembers the last value that stuck. |
 | HS80 auto-off | Yes, already a slider | `setInactiveTime`, 0–90 minutes, property `0x0e` after opening `0x0d`. | Done | Same pop as sidetone, because it shares `initializeDevice`. |
-| HS80 mic mute | Readable, not shown | Property `0xa6` (1 = boom up / muted). HeadsetControl reads it and then drops it on the floor of the JSON. | Small follow-up | Low, same GET pattern as charging. Not this branch: the capture shows the bit, but the card already had a clear missing label (charging) and mute is a second write on every poll. |
+| HS80 mic mute | Shown on the Overview headset card and the headset page when the boom is up | Property `0xa6` GET immediately after the charge GET, same open. Reply byte 4 `1` = muted, `0` = unmuted (uint16 LE, high byte 0). Anything else is unknown and the card stays quiet. HeadsetControl still reads 0xa6 and drops it, so this is our own GET. | Small. Shipped here. | Low. One extra GET on the poll that already opens the vendor collection, retried once if the reply is not 0 or 1. No software-mode write. |
 | HS80 EQ | No | Wireless v2 class has no equalizer capability. iCUE's EQ is not in ckb-next, OpenRGB, HeadsetControl or the kernel driver. | Needs a capture of iCUE's EQ writes | High until those bytes exist. Do not guess a filter block. |
 | K70 extra keys, as the keyboard sends them | Yes for anything that is a standard HID key | Generic usbhid. OpenRGB's layout names Profile, Light, Lock, mute, play, next. Whether each one already emits a consumer-page event is a hand check (`evtest`), not a protocol question. | None if they already emit | Low. |
 | K70 remap and macros, while a daemon runs | Yes, outside Rig Hub | ckb-next `bind` / `macro`, software, lost when the daemon stops. | Large to reimplement inside Rig Hub (evdev grab + uinput, or talk to ckb-next). Easy to swallow a key if the grabber dies. | High for a grabber. Low to keep telling people to run ckb-next. |
@@ -176,3 +176,11 @@ says on battery. A failed read can be a vendor collection that is not
 usage `FF42/0001`, the interface-4 fallback when no usage page is reported,
 an open failure, a write failure, a read timeout, or a reply that is not a
 charge flag. The percent from HeadsetControl stays either way.
+
+The same open now also GETs property `0xa6` (mic mute) right after the charge
+GET. Byte 4 `1` shows "Mic muted" on the Overview card and the headset page;
+`0` and any other reply show nothing. No software-mode write.
+
+Hand check (not run here): with the headset on, flip the boom up and confirm
+the card says "Mic muted", then flip it down and confirm the label goes away.
+Charging, sidetone, and auto-off should behave as before.
