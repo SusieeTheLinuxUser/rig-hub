@@ -792,7 +792,7 @@ impl App {
             // but only on drift from our last saved copy, because a second instance (no
             // guaranteed exclusive access, Windows has no guard) may have saved meanwhile
             // and an unconditional save would revert its newer settings
-            save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &|s| s.save());
+            save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
             std::process::exit(0);
         }
         id.as_ref() == t.map(|t| t.show.id())
@@ -808,7 +808,7 @@ impl App {
             }
             // no frame runs while the window is in the tray, so persist worker-made settings
             // changes (e.g. a finished LCD upload) here too, not only at the end of a frame
-            save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &|s| s.save());
+            save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
             if let Ok(msg) = self.tray_rx.recv_timeout(Duration::from_secs(1))
                 && self.on_tray(msg)
             {
@@ -1014,7 +1014,7 @@ impl eframe::App for App {
 
         // Saved after the State lock is released: the durable save waits on the disk.
         drop(st);
-        save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &|s| s.save());
+        save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
     }
 }
 
@@ -1024,15 +1024,44 @@ impl eframe::App for App {
 /// runs, so the tray loop calls this too and Quit does a final save before exiting.
 /// `save` does the write (`Settings::save` in the app, a temp path in tests) and says whether
 /// it reached the disk.
-fn save_settings_if_changed(st: &Shared, saved: &mut Settings, save_failed: &mut bool, save: &dyn Fn(&Settings) -> bool) {
+fn save_settings_if_changed(
+    st: &Shared,
+    saved: &mut Settings,
+    save_failed: &mut bool,
+    save: &dyn Fn(&Settings) -> bool,
+    load_disk: &dyn Fn() -> Option<Settings>,
+) {
     let pending = {
         let s = lock_state(st);
         (s.settings != *saved).then(|| s.settings.clone())
     };
     let Some(settings) = pending else { return };
-    // saved after releasing the State lock: the durable save waits on the disk
-    if save(&settings) {
-        *saved = settings;
+    // saved after releasing the State lock: the durable save waits on the disk.
+    // When the on-disk file changed since our baseline (a hand edit, or a second
+    // instance — the single-instance guard is best-effort), merge instead of
+    // overwriting wholesale: start from the disk copy and let OUR changes win
+    // conflicts, so a locally confirmed value (e.g. an LCD angle the device just
+    // took) is not reverted by a stale disk value.
+    let mut merged = settings.clone();
+    if let Some(disk) = load_disk()
+        && disk != *saved
+    {
+        merged = disk;
+        merged.apply_changes(saved, &settings);
+    }
+    if save(&merged) {
+        // External device edits stay on disk. They have not been applied to the hardware.
+        merged.sidetone = settings.sidetone;
+        merged.idle_minutes = settings.idle_minutes;
+        merged.lcd_angle = settings.lcd_angle;
+        merged.lcd_image.clone_from(&settings.lcd_image);
+        *saved = merged;
+
+        // Worker changes during I/O belong only in live state until the next save.
+        let mut live = saved.clone();
+        let mut state = lock_state(st);
+        live.apply_changes(&settings, &state.settings);
+        state.settings = live;
         *save_failed = false;
     } else if !std::mem::replace(save_failed, true) {
         // first failure only: plain one-time notice, no spam while the disk stays broken;
@@ -1323,7 +1352,7 @@ impl App {
                             if ui.button("⟳ 90°").clicked() {
                                 commit = Some(a + 90.0);
                             }
-                            let r = ui.add(Slider::new(&mut a, -180.0..=180.0).step_by(15.0).suffix("°"));
+                            let r = ui.add(Slider::new(&mut a, -180.0..=180.0).step_by(15.0).suffix("°").clamping(egui::SliderClamping::Edits));
                             if r.dragged() {
                                 ui.data_mut(|d| d.insert_temp(id, a));
                             }
@@ -1719,6 +1748,7 @@ impl App {
             }
         });
 
+        let max_button = prof.buttons.iter().map(|b| b.index + 1).max().unwrap_or(11);
         let left_clicks = prof.buttons.iter().filter(|b| b.action == Action::Button(1)).count();
         if let Some(b) = self.selected.and_then(|i| prof.buttons.iter_mut().find(|b| b.index as usize == i)) {
             let mut set = None;
@@ -1735,7 +1765,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Does").color(p.sub));
                     egui::ComboBox::from_id_salt("action").width(240.0).selected_text(b.action.label()).show_ui(ui, |ui| {
-                        for a in Action::choices(&b.types) {
+                        for a in Action::choices(&b.types, max_button) {
                             if ui.selectable_label(a == b.action, a.label()).clicked() {
                                 set = Some(a);
                             }
@@ -2383,6 +2413,45 @@ mod save_tests {
     use super::*;
 
     #[test]
+    fn worker_rollback_during_write_reaches_the_next_save() {
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let mut saved = Settings { sidetone: Some(64), ..Default::default() };
+        let mut failed = false;
+        lock_state(&st).settings.sidetone = Some(100);
+        save_settings_if_changed(&st, &mut saved, &mut failed, &|s| {
+            assert_eq!(s.sidetone, Some(100));
+            lock_state(&st).settings.sidetone = Some(64);
+            true
+        }, &|| None);
+
+        let disk = saved.clone();
+        let written = std::cell::Cell::new(None);
+        save_settings_if_changed(&st, &mut saved, &mut failed, &|s| {
+            written.set(s.sidetone);
+            true
+        }, &|| Some(disk.clone()));
+        assert_eq!(written.get(), Some(64));
+    }
+
+    #[test]
+    fn external_lcd_edits_stay_on_disk_until_applied() {
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let mut saved = Settings::default();
+        let mut failed = false;
+        let disk = Settings { lcd_angle: 90.0, lcd_image: Some("other.png".into()), ..Default::default() };
+        lock_state(&st).settings.theme = "Nord".into();
+        save_settings_if_changed(&st, &mut saved, &mut failed, &|s| {
+            assert_eq!(s.lcd_angle, disk.lcd_angle);
+            assert_eq!(s.lcd_image, disk.lcd_image);
+            true
+        }, &|| Some(disk.clone()));
+        let state = lock_state(&st);
+        assert_eq!(state.settings.lcd_angle, 0.0);
+        assert_eq!(state.settings.lcd_image, None);
+        assert_eq!(state.settings, saved);
+    }
+
+    #[test]
     fn settings_changes_are_saved_when_no_frame_runs_and_failure_is_reported_once() {
         // the tray loop / the Quit path: settings the workers changed (what lcd_done and
         // angle_done do after a finished LCD upload) must reach the disk even though no UI
@@ -2401,14 +2470,14 @@ mod save_tests {
         save_settings_if_changed(&st, &mut saved, &mut save_failed, &|s| {
             calls.set(calls.get() + 1);
             write(s)
-        });
+        }, &|| None);
         assert_eq!(calls.get(), 0);
         // the cooler worker stored a finished upload
         lock_state(&st).settings.lcd_angle = 90.0;
         save_settings_if_changed(&st, &mut saved, &mut save_failed, &|s| {
             calls.set(calls.get() + 1);
             write(s)
-        });
+        }, &|| None);
         assert_eq!(calls.get(), 1);
         assert_eq!(saved.lcd_angle, 90.0, "the saved copy moves with the disk write");
         let on_disk: Settings = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
@@ -2416,14 +2485,14 @@ mod save_tests {
         // a failed save: reported once (toast + flag), and the last good copy stays behind
         let failing = |_s: &Settings| false;
         lock_state(&st).settings.lcd_angle = 180.0;
-        save_settings_if_changed(&st, &mut saved, &mut save_failed, &failing);
+        save_settings_if_changed(&st, &mut saved, &mut save_failed, &failing, &|| None);
         assert!(save_failed);
         let guard = lock_state(&st);
         let t = guard.toast.as_ref().unwrap();
         assert!(t.error && t.text.contains("couldn't be saved"), "{}", t.text);
         let at = t.at;
         drop(guard);
-        save_settings_if_changed(&st, &mut saved, &mut save_failed, &failing);
+        save_settings_if_changed(&st, &mut saved, &mut save_failed, &failing, &|| None);
         let guard = lock_state(&st);
         assert_eq!(guard.toast.as_ref().unwrap().at, at, "only the first failure raises the notice");
         drop(guard);
@@ -2432,7 +2501,7 @@ mod save_tests {
         save_settings_if_changed(&st, &mut saved, &mut save_failed, &|s| {
             calls.set(calls.get() + 1);
             write(s)
-        });
+        }, &|| None);
         assert!(!save_failed);
         assert_eq!(saved.lcd_angle, 180.0);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2708,6 +2777,30 @@ mod status_tests {
         let mut out = ctx.run_ui(raw, |ui| f(ui));
         // headless: no GPU, so just drop the font-atlas delta instead of applying it
         out.textures_delta.clear();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rotation_slider_does_not_phantom_commit_off_grid_angle() {
+        let ctx = egui::Context::default();
+        let mut a = 100.0_f32;
+        let slider = |ui: &mut egui::Ui, a: &mut f32| {
+            ui.add(Slider::new(a, -180.0..=180.0).step_by(15.0).suffix("°").clamping(egui::SliderClamping::Edits))
+        };
+        let mut pos = egui::Pos2::ZERO;
+        run_frame(&ctx, vec![], |ui| {
+            let r = slider(ui, &mut a);
+            assert!(!r.changed());
+            assert_eq!(a, 100.0);
+            pos = r.rect.left_center() + egui::vec2(20.0, 0.0);
+        });
+        let press = egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default(),
+        };
+        run_frame(&ctx, vec![egui::Event::PointerMoved(pos), press], |ui| {
+            assert!(slider(ui, &mut a).changed());
+            assert_eq!(a % 15.0, 0.0);
+        });
     }
 
     /// Runs hover, press and release at `pos` — building the UI via `f` in every frame,

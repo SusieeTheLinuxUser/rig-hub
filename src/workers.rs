@@ -81,9 +81,30 @@ impl Settings {
             keep_bad_copy(path, &bytes);
             return Default::default();
         };
+        let (settings, dropped) = Self::parse_fields(map);
+        if dropped {
+            // the file was readable, but something in it was lost: keep the original so
+            // what was dropped can be recovered by hand (first copy wins, like below)
+            keep_bad_copy(path, &bytes);
+        }
+        settings
+    }
+
+    pub fn load_quiet_path() -> Option<Self> {
+        Self::load_quiet(&settings_path()?)
+    }
+
+    // A save-time read must never sweep temp files or create a recovery copy.
+    fn load_quiet(path: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        let map = serde_json::from_slice(&bytes).ok()?;
+        Some(Self::parse_fields(map).0)
+    }
+
+    fn parse_fields(map: serde_json::Map<String, serde_json::Value>) -> (Self, bool) {
         // the normal case: every field is fine, so serde takes the whole struct
         if let Ok(s) = serde_json::from_value::<Self>(serde_json::Value::Object(map.clone())) {
-            return s.in_range();
+            return (s.in_range(), false);
         }
         let mut s = Self::default();
         let mut dropped = false;
@@ -106,12 +127,26 @@ impl Settings {
         field!(lcd_angle);
         field!(sidetone);
         field!(idle_minutes);
-        if dropped {
-            // the file was readable, but something in it was lost: keep the original so
-            // what was dropped can be recovered by hand (first copy wins, like below)
-            keep_bad_copy(path, &bytes);
+        (s.in_range(), dropped)
+    }
+
+    /// Apply only fields changed since the baseline. The incoming edit wins conflicts.
+    pub fn apply_changes(&mut self, baseline: &Self, incoming: &Self) {
+        macro_rules! field {
+            ($name:ident) => {
+                if incoming.$name != baseline.$name {
+                    self.$name.clone_from(&incoming.$name);
+                }
+            };
         }
-        s.in_range()
+        field!(theme);
+        field!(close_to_tray);
+        field!(notify_dpi);
+        field!(notify_battery);
+        field!(lcd_image);
+        field!(lcd_angle);
+        field!(sidetone);
+        field!(idle_minutes);
     }
 
     /// Values loaded from the file only fill the UI; only a user change is ever sent to
@@ -1551,6 +1586,109 @@ fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_save_preserves_another_instances_changes() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        assert!(Settings::default().save_at(&p));
+        let mut a = Settings::load_from(&p);
+        let mut b = Settings::load_from(&p);
+        let mut saved = b.clone();
+        a.theme = "Nord".into();
+        assert!(a.save_at(&p));
+        b.notify_battery = false;
+        let st = Arc::new(Mutex::new(State { settings: b, ..Default::default() }));
+        crate::save_settings_if_changed(&st, &mut saved, &mut false, &|s| s.save_at(&p), &|| Settings::load_quiet(&p));
+        let actual = Settings::load_from(&p);
+        assert_eq!(actual.theme, "Nord");
+        assert!(!actual.notify_battery);
+        assert_eq!(saved, actual);
+        assert_eq!(lock_state(&st).settings, actual);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_merge_takes_only_changed_fields_even_on_conflict() {
+        let baseline = Settings::default();
+        let mut pending = Settings { theme: "Light".into(), notify_dpi: false, ..baseline.clone() };
+        let disk = Settings { theme: "Nord".into(), ..baseline.clone() };
+        pending.apply_changes(&baseline, &disk);
+        assert_eq!(pending, Settings { notify_dpi: false, ..disk });
+    }
+
+    #[test]
+    fn a_locally_confirmed_value_wins_over_a_conflicting_disk_edit() {
+        // baseline angle 0; disk hand-edited to 90; the worker just stored the
+        // device-confirmed 180 — the save must keep 180, not the stale disk 90
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-conflict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let baseline = Settings::default();
+        assert!(baseline.save_at(&p));
+        let mut disk = Settings::load_from(&p);
+        disk.lcd_angle = 90.0;
+        assert!(disk.save_at(&p));
+        let mut saved = baseline.clone();
+        let pending = Settings { lcd_angle: 180.0, ..Default::default() };
+        let st = Arc::new(Mutex::new(State { settings: pending, ..Default::default() }));
+        crate::save_settings_if_changed(&st, &mut saved, &mut false, &|s| s.save_at(&p), &|| Settings::load_quiet(&p));
+        assert_eq!(Settings::load_from(&p).lcd_angle, 180.0, "the locally confirmed value must win the conflict");
+        assert_eq!(lock_state(&st).settings.lcd_angle, 180.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_external_headset_edit_stays_on_disk_but_is_not_shown_as_applied() {
+        // confirmed sidetone 64; disk hand-edited to 80; a local theme change triggers a
+        // save: the 80 must be preserved on disk, but live settings keep the confirmed 64
+        // (conf_sidetone owns what the headset has; reapply re-sends it on reconnect)
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-devfield-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let base = Settings { sidetone: Some(64), ..Default::default() };
+        assert!(base.save_at(&p));
+        let mut disk = Settings::load_from(&p);
+        disk.sidetone = Some(80);
+        assert!(disk.save_at(&p));
+        let mut saved = base.clone();
+        let st = Arc::new(Mutex::new(State::new(base.clone())));
+        lock_state(&st).settings.theme = "Nord".into(); // the local change that triggers the save
+        crate::save_settings_if_changed(&st, &mut saved, &mut false, &|s| s.save_at(&p), &|| Settings::load_quiet(&p));
+        let on_disk = Settings::load_from(&p);
+        assert_eq!(on_disk.sidetone, Some(80), "the external edit is preserved on disk");
+        assert_eq!(on_disk.theme, "Nord");
+        let s = lock_state(&st);
+        assert_eq!(s.settings.sidetone, Some(64), "live settings keep the confirmed value; the import must not show as applied");
+        assert_eq!(s.conf_sidetone, Some(64));
+        assert_eq!(saved.sidetone, Some(64), "the baseline tracks live state, not the unconfirmed disk value");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_or_unreadable_disk_keeps_pending_settings() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-quiet-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        let mut saved = Settings::default();
+        assert!(saved.save_at(&p));
+        let st = Arc::new(Mutex::new(State::default()));
+        for angle in [90.0, 180.0] {
+            if angle == 180.0 {
+                std::fs::write(&p, b"garbage").unwrap();
+                assert_eq!(Settings::load_quiet(&p), None);
+            }
+            let pending = Settings { lcd_angle: angle, theme: "Nord".into(), ..Default::default() };
+            lock_state(&st).settings = pending.clone();
+            crate::save_settings_if_changed(&st, &mut saved, &mut false, &|s| s.save_at(&p), &|| Settings::load_quiet(&p));
+            assert_eq!(Settings::load_quiet(&p), Some(pending));
+        }
+        std::fs::write(&p, br#"{"theme":"Nord","notify_dpi":42,"sidetone":500}"#).unwrap();
+        assert_eq!(Settings::load_quiet(&p), Some(Settings { theme: "Nord".into(), ..Default::default() }));
+        assert!(!dir.join("settings.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn cooler_crash_keeps_a_queued_upload_pending() {
