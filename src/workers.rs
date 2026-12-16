@@ -385,17 +385,24 @@ pub fn toast_expired(t: &Toast, busy: bool) -> bool {
     !busy && t.shown && t.at.elapsed() > Duration::from_secs(if t.error { 8 } else { 3 })
 }
 
+/// How long a displayed error stays up before a newer message may replace it.
+const ERROR_READ: Duration = Duration::from_secs(3);
+
 /// Set a toast. An error that has not been displayed yet is preserved: the new message is
 /// folded into it and its timer refreshed, so neither the prior error nor the fresh result
 /// is lost, and the error is still shown even if rendering was delayed past its lifetime
 /// (modal picker dialog, hidden window, or the worker finishing before the next frame).
+/// An error that has only just been displayed is kept the same way for ERROR_READ: the next
+/// queued command can succeed a few frames later, and its "done" would wipe the failure.
+/// Added text counts as not displayed until the next paint, so it can't be replaced unseen.
 pub fn set_toast(s: &mut State, text: impl Into<String>, error: bool) {
     let text = text.into();
     match &mut s.toast {
-        Some(t) if t.error && !t.shown => {
+        Some(t) if t.error && (!t.shown || t.at.elapsed() < ERROR_READ) => {
             if !t.text.contains(&text) {
                 t.text.push_str("; ");
                 t.text.push_str(&text);
+                t.shown = false;
             }
             t.at = Instant::now();
         }
@@ -562,6 +569,17 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         },
         mic,
     );
+    #[cfg(target_os = "linux")]
+    let _: Sender<()> = go(
+        "sensors",
+        &st,
+        &ctx,
+        |s| {
+            s.cpu_c = None; // unknown, not the last reading forever
+            s.liquid = None;
+        },
+        sensors,
+    );
     // one shot at startup; silent on any failure (curl missing, offline, odd output)
     {
         let (st, ctx) = (st.clone(), ctx.clone());
@@ -593,6 +611,24 @@ fn check_update(st: Shared, ctx: Context) {
     }
 }
 
+// ---------------------------------------------------------------- sensors
+
+/// Temperatures and fan speeds from the kernel, every 2 s. Not part of the cooler worker: that
+/// one is busy for up to a minute while it converts and uploads a long GIF, and the frozen
+/// numbers would still look live in the window, the tray and the widget. Takes no commands.
+#[cfg(target_os = "linux")]
+fn sensors(st: Shared, ctx: Context, _: &Receiver<()>) {
+    loop {
+        let status = kraken::status().ok();
+        let cpu = crate::cpu_temp();
+        update(&st, &ctx, |s| {
+            s.cpu_c = cpu;
+            s.liquid = status;
+        });
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 // ----------------------------------------------------------------- cooler
 
 fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
@@ -616,15 +652,6 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                 None => Dev::Missing(why),
             };
             update(&st, &ctx, |s| s.cooler = dev);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let status = kraken::status().ok();
-            let cpu = crate::cpu_temp();
-            update(&st, &ctx, |s| {
-                s.cpu_c = cpu;
-                s.liquid = status;
-            });
         }
         let cmd = match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(cmd) => cmd,
@@ -662,8 +689,7 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                     s.busy = Some(LCD_BUSY);
                     s.lcd_running = true;
                 });
-                let gif = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-                let up = if gif { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
+                let up = if kraken::is_gif(&path) { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
                 let wiped = up.wiped;
                 let r = up.r;
                 // one update, so the UI never sees the controls free with the old image/angle
@@ -1347,7 +1373,7 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 }
                 // bounded retry of failed re-sends on later live polls while the headset stays
                 // connected; a later detected reconnect restarts the count via came above
-                if !came && matches!(&dev, Dev::Ok(_)) && !resend.is_empty() {
+                if !came && usable(&dev) && !resend.is_empty() {
                     resend = retry_round(&st, &ctx, std::mem::take(&mut resend), &audio::headset_set);
                 }
                 was_ok = matches!(&dev, Dev::Ok(_));
@@ -1380,12 +1406,16 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
 /// when the polls before and after both saw an Ok headset. (A cycle that starts and ends
 /// entirely inside one HEADSET_POLL gap, with a live battery reading at both samples,
 /// still leaves no trace in headsetcontrol's output; the 5 s poll keeps that window small.)
-/// Startup with a headset counts: was_ok starts false.
+/// Startup with a headset counts: was_ok starts false. Startup with the receiver plugged in
+/// but the headset off does not; it counts once the headset is switched on.
 fn came_back(was_ok: bool, was_off: bool, dev: &Dev<audio::Headset>) -> bool {
-    match dev {
-        Dev::Ok(h) => !was_ok || (was_off && h.battery != audio::Battery::Off),
-        _ => false,
-    }
+    usable(dev) && (!was_ok || was_off)
+}
+
+/// A headset that can take a setting right now. One that is listed but off can't: only its
+/// receiver answers, every write fails, and the few retries would be used up for nothing.
+fn usable(dev: &Dev<audio::Headset>) -> bool {
+    matches!(dev, Dev::Ok(h) if h.battery != audio::Battery::Off)
 }
 
 /// The (flag, value, name) commands to re-send to a headset that just came back: only values
@@ -1747,8 +1777,13 @@ mod tests {
             assert!(t.error && !t.shown);
             assert_eq!(t.text, "first failure; second failure");
         }
-        // once the UI has shown it, a new toast replaces it normally
-        lock_state(&st).toast.as_mut().unwrap().shown = true;
+        // once the UI has shown it long enough to read, a new toast replaces it normally
+        {
+            let mut s = lock_state(&st);
+            let t = s.toast.as_mut().unwrap();
+            t.shown = true;
+            t.at = Instant::now() - Duration::from_secs(4);
+        }
         toast(&st, &ctx, "fresh result", false);
         assert_eq!(lock_state(&st).toast.as_ref().unwrap().text, "fresh result");
         // a stale unseen error (e.g. the dialog stayed open past its lifetime) still folds
@@ -2002,8 +2037,45 @@ mod tests {
         assert!(came_back(true, true, &Dev::Ok(on.clone())), "off-but-listed → on is a reconnect");
         // off and still off: nothing
         assert!(!came_back(true, true, &Dev::Ok(off.clone())));
-        // a battery-less (wired) headset that always reports Off still gets the startup re-apply
-        assert!(came_back(false, false, &Dev::Ok(off)));
+        // the receiver is plugged in but the headset is off at startup: every write would fail,
+        // so wait until it is switched on
+        assert!(!came_back(false, false, &Dev::Ok(off.clone())));
+        assert!(came_back(true, true, &Dev::Ok(on.clone())));
+        // ... and a pending retry must not use up its few tries while the headset is off
+        assert!(usable(&Dev::Ok(on)) && !usable(&Dev::Ok(off)));
+    }
+
+    #[test]
+    fn a_wired_headset_still_gets_the_startup_reapply() {
+        let json = r#"{"devices":[{"product":"Wired","capabilities":["CAP_SIDETONE"]}]}"#;
+        let wired = Dev::Ok(audio::parse_headset(json).unwrap().unwrap());
+        assert!(came_back(false, false, &wired));
+        assert!(!came_back(true, false, &wired));
+        assert!(usable(&wired));
+    }
+
+    #[test]
+    fn a_fresh_error_is_not_wiped_by_the_next_command_s_success() {
+        // an upload fails, and the brightness change queued behind it succeeds a moment later:
+        // the error was painted for a few frames only
+        let mut s = State::default();
+        set_toast(&mut s, "Cooler: upload failed", true);
+        s.toast.as_mut().unwrap().shown = true;
+        set_toast(&mut s, "Brightness set", false);
+        let t = s.toast.as_ref().unwrap();
+        assert!(t.error && t.text.contains("upload failed") && t.text.contains("Brightness set"), "{}", t.text);
+        // the added text has not been painted yet (the picker dialog can block painting): it
+        // must survive a later message too, however late that one comes
+        assert!(!t.shown);
+        s.toast.as_mut().unwrap().at = Instant::now() - Duration::from_secs(4);
+        set_toast(&mut s, "Rotation failed", true);
+        assert_eq!(s.toast.as_ref().unwrap().text, "Cooler: upload failed; Brightness set; Rotation failed");
+        // once there was time to read it, the next message takes its place
+        s.toast.as_mut().unwrap().shown = true;
+        s.toast.as_mut().unwrap().at = Instant::now() - Duration::from_secs(4);
+        set_toast(&mut s, "Brightness set", false);
+        let t = s.toast.as_ref().unwrap();
+        assert!(!t.error && t.text == "Brightness set");
     }
 
     #[test]

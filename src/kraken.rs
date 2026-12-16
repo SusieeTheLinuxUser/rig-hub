@@ -12,6 +12,7 @@ use hidapi::{HidApi, HidDevice};
 use image::{DynamicImage, RgbaImage, imageops::FilterType};
 use nusb::MaybeFuture;
 use nusb::transfer::{Bulk, Out};
+use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::time::Duration;
 
@@ -67,6 +68,8 @@ pub struct Kraken {
     chunk: usize,
     hid: HidDevice,
     pid: u16,
+    /// the device node we opened, see `present_in`
+    path: CString,
     /// firmware major, read at open for the one model that needs it (0x300E);
     /// None = unknown (read failed or truncated reply) — refused by upload_gate there
     fw_major: Option<u8>,
@@ -111,7 +114,7 @@ impl Kraken {
                 MODELS.iter().find(|m| m.0 == info.product_id())
             {
                 let hid = info.open_device(api).with_context(|| format!("found {name} but can't open it"))?;
-                let mut k = Self { name, side, chunk, hid, pid, fw_major: None };
+                let mut k = Self { name, side, chunk, hid, pid, path: info.path().to_owned(), fw_major: None };
                 if pid == 0x300E {
                     // detect firmware 2.x, which liquidctl keeps off the legacy LCD path
                     k.fw_major = k.read_fw_major();
@@ -189,7 +192,7 @@ impl Kraken {
         if let Some(e) = upload_gate(self.pid, self.fw_major, false) {
             return Upload { r: Err(e), wiped: false };
         }
-        match image::open(path).with_context(|| format!("open {}", path.display())) {
+        match open_image(path).with_context(|| format!("open {}", path.display())) {
             Ok(img) => {
                 let frame = self.prepare(img.to_rgba8(), angle);
                 // liquidctl's static format: R, G, B, 0 per pixel
@@ -216,7 +219,7 @@ impl Kraken {
     /// unplugged cooler must not stay "connected" until a command happens to fail.
     pub fn present(&self, api: &mut HidApi) -> bool {
         let _ = api.refresh_devices();
-        present_in(api.device_list().map(|d| (d.vendor_id(), d.product_id())), self.pid)
+        present_in(api.device_list().map(|d| (d.vendor_id(), d.product_id(), d.path())), self.pid, &self.path)
     }
 
     fn prepare(&self, img: RgbaImage, angle: f32) -> RgbaImage {
@@ -331,20 +334,33 @@ fn ensure_taken(r: Result<bool>, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// The centered square of an image: the LCD's aspect ratio. Crop BEFORE resizing:
+/// resize_to_fill scales first and crops after, so a very wide/short frame makes a huge
+/// intermediate — a 4096×1 frame becomes 2,621,440×640 ≈ 6.7 GB RGBA and aborts the process
+/// before any size check can run. Cropping first keeps the largest intermediate at min(w, h)²
+/// and the following uniform resize is the same scale resize_to_fill would have used.
+pub fn center_square(img: &RgbaImage) -> RgbaImage {
+    let (w, h) = (img.width(), img.height());
+    let m = w.min(h);
+    image::imageops::crop_imm(img, (w - m) / 2, (h - m) / 2, m, m).to_image()
+}
+
 /// Resize to the LCD and rotate clockwise by `angle` degrees. A non-finite angle (a corrupt
 /// settings.json can hold one: JSON has no NaN, but an overflow like 1e999 parses to
 /// infinity) counts as no rotation — `rem_euclid` would turn it into NaN and the upload
 /// into a black screen. `prepared` instead of the `prepare` method so tests can run it
 /// without hardware.
 fn prepared(img: RgbaImage, side: u32, angle: f32) -> RgbaImage {
-    // Crop to the LCD's aspect ratio BEFORE resizing: resize_to_fill scales first and crops
-    // after, so a very wide/short frame makes a huge intermediate — a 4096×1 frame becomes
-    // 2,621,440×640 ≈ 6.7 GB RGBA and aborts the process before any size check can run.
-    // Cropping first keeps the largest intermediate at min(w, h)² and the following uniform
-    // resize is the same scale resize_to_fill would have used.
-    let (w, h) = (img.width(), img.height());
-    let m = w.min(h);
-    let img = image::imageops::crop_imm(&img, (w - m) / 2, (h - m) / 2, m, m).to_image();
+    let mut img = center_square(&img);
+    // The LCD ignores alpha and would show the color hidden under transparent pixels (often
+    // white). Put the image on black, like the preview does.
+    for p in img.pixels_mut() {
+        let a = u16::from(p[3]);
+        for c in &mut p.0[..3] {
+            *c = (u16::from(*c) * a / 255) as u8;
+        }
+        p[3] = 255;
+    }
     let img = DynamicImage::ImageRgba8(img)
         .resize_exact(side, side, FilterType::CatmullRom)
         .to_rgba8();
@@ -538,9 +554,26 @@ fn hwmon_value(text: &str) -> Option<f32> {
     text.trim().parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
-/// True when our (VID, pid) is in the device list.
-fn present_in(mut devs: impl Iterator<Item = (u16, u16)>, pid: u16) -> bool {
-    devs.any(|(v, p)| v == VID && p == pid)
+/// True when the device we opened is still in the device list. The path counts too: a cooler
+/// that left and came back between two checks is the same model under a new node, and our
+/// handle to the old one is dead. (Linux can't hand the old hidraw number out again while we
+/// hold it open. Windows keeps the path for a USB port, so there only the ids tell.)
+fn present_in<'a>(mut devs: impl Iterator<Item = (u16, u16, &'a CStr)>, pid: u16, path: &CStr) -> bool {
+    devs.any(|(v, p, at)| v == VID && p == pid && at == path)
+}
+
+/// `image::open` trusts the file extension, so a PNG or WebP saved as .jpg (browsers and chat
+/// apps do that) "can't be opened". Look at the content instead; the extension only decides
+/// when the content says nothing.
+pub fn open_image(path: &Path) -> image::ImageResult<DynamicImage> {
+    image::ImageReader::open(path)?.with_guessed_format()?.decode()
+}
+
+/// Does the file hold a GIF, whatever it is called? Same reason as `open_image`.
+pub fn is_gif(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"GIF8"
 }
 
 #[cfg(test)]
@@ -842,12 +875,50 @@ mod tests {
 
     #[test]
     fn present_in_matches_our_vid_and_pid_only() {
-        let devs = [(0x1E71, 0x3012), (0x046D, 0xC08B), (0x1E71, 0x3008)];
-        assert!(present_in(devs.iter().copied(), 0x3012));
-        assert!(present_in(devs.iter().copied(), 0x3008));
-        assert!(!present_in(devs.iter().copied(), 0x3014), "another NZXT pid is not ours");
-        assert!(!present_in(devs.iter().copied(), 0xC08B), "another vendor is not ours");
-        assert!(!present_in(std::iter::empty(), 0x3012));
+        let (a, b) = (c"/dev/hidraw1", c"/dev/hidraw2");
+        let devs = [(VID, 0x3012u16, a), (0x046D, 0xC08B, b), (VID, 0x3008, b)];
+        assert!(present_in(devs.iter().copied(), 0x3012, a));
+        assert!(present_in(devs.iter().copied(), 0x3008, b));
+        assert!(!present_in(devs.iter().copied(), 0x3014, a), "another NZXT pid is not ours");
+        assert!(!present_in(devs.iter().copied(), 0xC08B, b), "another vendor is not ours");
+        assert!(!present_in(std::iter::empty(), 0x3012, a));
+    }
+
+    #[test]
+    fn a_cooler_that_came_back_as_a_new_device_node_is_not_the_one_we_opened() {
+        // unplugged and replugged (or reset on resume) between two checks: the model is on the
+        // bus, but our handle is dead and the next upload would fail
+        let devs = [(VID, 0x3012u16, c"/dev/hidraw7")];
+        assert!(!present_in(devs.iter().copied(), 0x3012, c"/dev/hidraw3"));
+    }
+
+    #[test]
+    fn images_are_read_by_content_not_by_file_name() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // browsers and chat apps save PNG or WebP data as .jpg all the time
+        let p = dir.join("actually-png.jpg");
+        RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])).save_with_format(&p, image::ImageFormat::Png).unwrap();
+        assert_eq!(open_image(&p).expect("a PNG named .jpg opens").width(), 4);
+        assert!(!is_gif(&p));
+        // an animated GIF under another name must still take the GIF path, and the reverse
+        let gif = dir.join("actually-gif.png");
+        std::fs::write(&gif, encode_gif(&[(2, 2, image::Rgba([0, 255, 0, 255]))])).unwrap();
+        assert!(is_gif(&gif));
+        let png = dir.join("actually-png.gif");
+        std::fs::copy(&p, &png).unwrap();
+        assert!(!is_gif(&png));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transparent_pixels_reach_the_lcd_as_black_not_as_their_hidden_color() {
+        // the LCD has no alpha: a logo on a transparent (but white underneath) background
+        // showed up on a white square, while the preview drew it on black
+        let img = RgbaImage::from_pixel(8, 8, image::Rgba([255, 255, 255, 0]));
+        assert!(prepared(img, 4, 0.0).pixels().all(|p| p.0 == [0, 0, 0, 255]));
+        let half = RgbaImage::from_pixel(8, 8, image::Rgba([200, 100, 0, 128]));
+        assert!(prepared(half, 4, 0.0).pixels().all(|p| p.0 == [100, 50, 0, 255]));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Linux evdev key codes <-> names <-> egui keys, for "button sends key X".
 
-use eframe::egui::Key;
+use eframe::egui::{Event, Key};
 
 /// (evdev code, display name, egui key if egui can capture it)
 const KEYS: &[(u32, &str, Option<Key>)] = &[
@@ -55,6 +55,19 @@ pub fn from_egui(key: Key) -> Option<u32> {
     KEYS.iter().find(|k| k.2 == Some(key)).map(|k| k.0)
 }
 
+/// The evdev code of the first key pressed in `events` that a mouse button can send. evdev
+/// codes name a position on the keyboard, so the physical key decides: the logical one is
+/// wrong on QWERTZ/AZERTY (and Shift+1 is "!", which has no code). Not every platform or
+/// synthetic key reports a physical key; then the logical one has to do.
+pub fn captured(events: &[Event]) -> Option<u32> {
+    events.iter().find_map(|e| match e {
+        Event::Key { key, physical_key, pressed: true, .. } => {
+            physical_key.and_then(from_egui).or_else(|| from_egui(*key))
+        }
+        _ => None,
+    })
+}
+
 /// Keys egui can't capture from a key press (modifiers, media keys).
 pub fn uncapturable() -> impl Iterator<Item = (u32, &'static str)> {
     KEYS.iter().filter(|k| k.2.is_none()).map(|k| (k.0, k.1))
@@ -83,6 +96,21 @@ mod tests {
         for (code, n) in super::uncapturable() {
             assert_eq!(super::name(code), n);
         }
+    }
+
+    #[test]
+    fn a_recorded_key_is_the_one_under_the_finger_on_any_layout() {
+        use eframe::egui::{Event, Key};
+        let press = |key, physical_key| Event::Key { key, physical_key, pressed: true, repeat: false, modifiers: Default::default() };
+        // evdev codes name positions. On a German layout the key that types Z sits where a US
+        // keyboard has Y, so sending KEY_Z would type Y there
+        assert_eq!(super::captured(&[press(Key::Z, Some(Key::Y))]), Some(21));
+        // Shift+1 is "!" to egui, but still the 1 key
+        assert_eq!(super::captured(&[press(Key::Exclamationmark, Some(Key::Num1))]), Some(2));
+        // no physical key reported, or one we have no code for: the logical key
+        assert_eq!(super::captured(&[press(Key::A, None)]), Some(30));
+        assert_eq!(super::captured(&[press(Key::A, Some(Key::F35))]), Some(30));
+        assert_eq!(super::captured(&[]), None);
     }
 
     #[test]
