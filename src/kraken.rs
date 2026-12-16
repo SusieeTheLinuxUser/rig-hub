@@ -334,20 +334,24 @@ fn ensure_taken(r: Result<bool>, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// The centered square of an image: the LCD's aspect ratio. Crop BEFORE resizing:
+/// resize_to_fill scales first and crops after, so a very wide/short frame makes a huge
+/// intermediate — a 4096×1 frame becomes 2,621,440×640 ≈ 6.7 GB RGBA and aborts the process
+/// before any size check can run. Cropping first keeps the largest intermediate at min(w, h)²
+/// and the following uniform resize is the same scale resize_to_fill would have used.
+pub fn center_square(img: &RgbaImage) -> RgbaImage {
+    let (w, h) = (img.width(), img.height());
+    let m = w.min(h);
+    image::imageops::crop_imm(img, (w - m) / 2, (h - m) / 2, m, m).to_image()
+}
+
 /// Resize to the LCD and rotate clockwise by `angle` degrees. A non-finite angle (a corrupt
 /// settings.json can hold one: JSON has no NaN, but an overflow like 1e999 parses to
 /// infinity) counts as no rotation — `rem_euclid` would turn it into NaN and the upload
 /// into a black screen. `prepared` instead of the `prepare` method so tests can run it
 /// without hardware.
 fn prepared(img: RgbaImage, side: u32, angle: f32) -> RgbaImage {
-    // Crop to the LCD's aspect ratio BEFORE resizing: resize_to_fill scales first and crops
-    // after, so a very wide/short frame makes a huge intermediate — a 4096×1 frame becomes
-    // 2,621,440×640 ≈ 6.7 GB RGBA and aborts the process before any size check can run.
-    // Cropping first keeps the largest intermediate at min(w, h)² and the following uniform
-    // resize is the same scale resize_to_fill would have used.
-    let (w, h) = (img.width(), img.height());
-    let m = w.min(h);
-    let mut img = image::imageops::crop_imm(&img, (w - m) / 2, (h - m) / 2, m, m).to_image();
+    let mut img = center_square(&img);
     // The LCD ignores alpha and would show the color hidden under transparent pixels (often
     // white). Put the image on black, like the preview does.
     for p in img.pixels_mut() {

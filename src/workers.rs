@@ -394,6 +394,7 @@ const ERROR_READ: Duration = Duration::from_secs(3);
 /// (modal picker dialog, hidden window, or the worker finishing before the next frame).
 /// An error that has only just been displayed is kept the same way for ERROR_READ: the next
 /// queued command can succeed a few frames later, and its "done" would wipe the failure.
+/// Added text counts as not displayed until the next paint, so it can't be replaced unseen.
 pub fn set_toast(s: &mut State, text: impl Into<String>, error: bool) {
     let text = text.into();
     match &mut s.toast {
@@ -401,6 +402,7 @@ pub fn set_toast(s: &mut State, text: impl Into<String>, error: bool) {
             if !t.text.contains(&text) {
                 t.text.push_str("; ");
                 t.text.push_str(&text);
+                t.shown = false;
             }
             t.at = Instant::now();
         }
@@ -568,10 +570,16 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         mic,
     );
     #[cfg(target_os = "linux")]
-    {
-        let (st, ctx) = (st.clone(), ctx.clone());
-        let _ = std::thread::Builder::new().name("sensors".into()).spawn(move || sensors(st, ctx));
-    }
+    let _: Sender<()> = go(
+        "sensors",
+        &st,
+        &ctx,
+        |s| {
+            s.cpu_c = None; // unknown, not the last reading forever
+            s.liquid = None;
+        },
+        sensors,
+    );
     // one shot at startup; silent on any failure (curl missing, offline, odd output)
     {
         let (st, ctx) = (st.clone(), ctx.clone());
@@ -607,9 +615,9 @@ fn check_update(st: Shared, ctx: Context) {
 
 /// Temperatures and fan speeds from the kernel, every 2 s. Not part of the cooler worker: that
 /// one is busy for up to a minute while it converts and uploads a long GIF, and the frozen
-/// numbers would still look live in the window, the tray and the widget.
+/// numbers would still look live in the window, the tray and the widget. Takes no commands.
 #[cfg(target_os = "linux")]
-fn sensors(st: Shared, ctx: Context) {
+fn sensors(st: Shared, ctx: Context, _: &Receiver<()>) {
     loop {
         let status = kraken::status().ok();
         let cpu = crate::cpu_temp();
@@ -2056,7 +2064,14 @@ mod tests {
         set_toast(&mut s, "Brightness set", false);
         let t = s.toast.as_ref().unwrap();
         assert!(t.error && t.text.contains("upload failed") && t.text.contains("Brightness set"), "{}", t.text);
+        // the added text has not been painted yet (the picker dialog can block painting): it
+        // must survive a later message too, however late that one comes
+        assert!(!t.shown);
+        s.toast.as_mut().unwrap().at = Instant::now() - Duration::from_secs(4);
+        set_toast(&mut s, "Rotation failed", true);
+        assert_eq!(s.toast.as_ref().unwrap().text, "Cooler: upload failed; Brightness set; Rotation failed");
         // once there was time to read it, the next message takes its place
+        s.toast.as_mut().unwrap().shown = true;
         s.toast.as_mut().unwrap().at = Instant::now() - Duration::from_secs(4);
         set_toast(&mut s, "Brightness set", false);
         let t = s.toast.as_ref().unwrap();

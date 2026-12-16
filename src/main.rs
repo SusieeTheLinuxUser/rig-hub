@@ -575,12 +575,17 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
 }
 
 /// The first number in a label or in typed text, e.g. 1600 in "1600 DPI". A comma counts as
-/// the decimal point.
+/// the decimal point. A minus counts only in front of everything else ("-10", not "DPI-800").
 fn first_number(text: &str) -> Option<f64> {
-    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let text = text.trim_start();
+    let mut start = text.find(|c: char| c.is_ascii_digit())?;
+    if text[..start].ends_with(['.', ',']) {
+        start -= 1; // ".5"
+    }
+    let sign = if &text[..start] == "-" { -1.0 } else { 1.0 };
     let rest = &text[start..];
     let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',').unwrap_or(rest.len());
-    rest[..end].trim_end_matches(['.', ',']).replace(',', ".").parse().ok()
+    rest[..end].trim_end_matches(['.', ',']).replace(',', ".").parse::<f64>().ok().map(|n| sign * n)
 }
 
 /// What a text typed into a slider's number box means. The slider's own number is often not
@@ -1613,8 +1618,8 @@ fn battery_fill_width(track: f32, level: u8) -> f32 {
 
 /// Decode + downscale once per file; only the rotation below re-runs when the angle changes.
 fn preview_base(path: &Path) -> Option<image::RgbaImage> {
-    let img = kraken::open_image(path).ok()?;
-    Some(img.resize_to_fill(220, 220, image::imageops::FilterType::Triangle).to_rgba8())
+    let img = kraken::center_square(&kraken::open_image(path).ok()?.into_rgba8());
+    Some(image::imageops::resize(&img, 220, 220, image::imageops::FilterType::Triangle))
 }
 
 fn rotated(img: &image::RgbaImage, angle: f32) -> egui::ColorImage {
@@ -2932,8 +2937,31 @@ mod status_tests {
         assert_eq!(type_into_live_slider("off", 10, 0..=128, sidetone), vec![0]);
         // the Yeti's gain has 22 steps: "50" used to mean step 50, so full gain
         assert_eq!(type_into_live_slider("50", 2, 0..=22, |v| format!("{}%", percent(v, 22))), vec![11]);
+        // below the range is the lowest value, not the number without its sign
+        assert_eq!(type_into_live_slider("-10", 10, 0..=128, sidetone), vec![0]);
         // text that means nothing sends nothing
         assert_eq!(type_into_live_slider("abc", 10, 0..=128, sidetone), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn first_number_keeps_the_sign_and_a_leading_decimal_point() {
+        for (text, n) in [("800 DPI", 800.0), ("-10", -10.0), (" -10%", -10.0), (".5", 0.5), (",5", 0.5), ("-.5", -0.5), ("1,5 h", 1.5), ("DPI-800", 800.0)] {
+            assert_eq!(first_number(text), Some(n), "{text:?}");
+        }
+        assert_eq!(first_number("off"), None);
+        assert_eq!(first_number("-"), None);
+    }
+
+    #[test]
+    fn the_preview_of_a_very_wide_image_stays_small() {
+        // scaling this to 220 px high before cropping would need 7,208,960 x 220 RGBA, about 6 GB
+        let p = std::env::temp_dir().join(format!("rig-hub-test-wide-{}.png", std::process::id()));
+        image::RgbaImage::from_pixel(32768, 1, image::Rgba([9, 8, 7, 255])).save(&p).unwrap();
+        let img = preview_base(&p);
+        let _ = std::fs::remove_file(&p);
+        let img = img.unwrap();
+        assert_eq!((img.width(), img.height()), (220, 220));
+        assert_eq!(img.get_pixel(110, 110).0, [9, 8, 7, 255]);
     }
 
     #[cfg(target_os = "linux")]
