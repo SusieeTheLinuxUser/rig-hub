@@ -321,9 +321,10 @@ fn status_rows(st: &State) -> Vec<(String, String)> {
                 audio::Battery::Charging(None) => "charging ⚡".into(),
                 audio::Battery::Off => "off".into(),
                 audio::Battery::Unknown => "unknown".into(),
+                audio::Battery::Absent => "connected".into(),
             },
             // still looking, or headsetcontrol found nothing: not "off"
-            // ("off" is a headset that answered and has no battery)
+            // ("off" is a receiver that answered for a headset that did not)
             _ => "–".into(),
         },
     )];
@@ -512,7 +513,9 @@ fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, hint: &str) -> b
 /// edited settings.json) fills the slider without counting as a user change
 /// and sending anything to the device. Keyboard steps (a held arrow key fires
 /// one per repeat) are debounced: only the value KEY_SETTLE after the last
-/// step is reported, so a held key sends one value, not dozens.
+/// step is reported, so a held key sends one value, not dozens. A number typed into the box
+/// counts once, when the user presses Enter or leaves it, and means what the label says
+/// (`typed_value`).
 fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclusive<u32>, fmt: impl Fn(u32) -> String) -> Option<u32> {
     const KEY_SETTLE: f64 = 0.4; // seconds
     let id = ui.scope_id().with(id);
@@ -527,10 +530,13 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
         });
     }
     let mut v = stored.filter(|x| range.contains(x)).unwrap_or(current);
+    let before = v;
     let r = ui.add(
-        Slider::new(&mut v, range)
+        Slider::new(&mut v, range.clone())
             .clamping(egui::SliderClamping::Edits)
-            .custom_formatter(|n, _| fmt(n as u32)),
+            .update_while_editing(false)
+            .custom_formatter(|n, _| fmt(n as u32))
+            .custom_parser(|text| typed_value(text, before, range.clone(), &fmt).map(f64::from)),
     );
     let now = ui.input(|i| i.time);
     let due = ui.data(|d| d.get_temp::<f64>(due_id));
@@ -555,12 +561,53 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
     } else if held && due.is_some() {
         // restart the settle from the last frame the key was down
         ui.data_mut(|d| d.insert_temp(due_id, now + KEY_SETTLE));
+    } else if due.is_none() && stored.is_some() {
+        // a drag whose end never reached us (the device vanished under it): forget it, or the
+        // slider would show that position instead of the device's value from now on
+        ui.data_mut(|d| d.remove::<u32>(id));
+        ui.ctx().request_repaint();
     }
     if ui.data(|d| d.get_temp::<f64>(due_id)).is_some() {
         // keep frames coming while a keyboard edit is pending, so it settles without new input
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
     None
+}
+
+/// The first number in a label or in typed text, e.g. 1600 in "1600 DPI". A comma counts as
+/// the decimal point.
+fn first_number(text: &str) -> Option<f64> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let rest = &text[start..];
+    let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',').unwrap_or(rest.len());
+    rest[..end].trim_end_matches(['.', ',']).replace(',', ".").parse().ok()
+}
+
+/// What a text typed into a slider's number box means. The slider's own number is often not
+/// the one on the label (a position in the DPI list, a step out of 128), so egui's parser
+/// would turn "800" into the last DPI in the list. Pick the value whose label is closest to the
+/// typed number instead; a label without a number ("off", "never") counts as 0 and can be
+/// typed as a word. None = not something this slider can show.
+fn typed_value(text: &str, current: u32, range: std::ops::RangeInclusive<u32>, fmt: &impl Fn(u32) -> String) -> Option<u32> {
+    let text = text.trim();
+    let same = |n: u32| fmt(n).eq_ignore_ascii_case(text);
+    if same(current) {
+        return Some(current); // opened and left unchanged
+    }
+    // a device may report a huge maximum; never walk more than about 100,000 labels
+    let step = (range.end().saturating_sub(*range.start()) / 100_000 + 1) as usize;
+    let Some(x) = first_number(text) else { return range.step_by(step).find(|n| same(*n)) };
+    let off = |n: u32| (first_number(&fmt(n)).unwrap_or(0.0) - x).abs();
+    if x > 0.0 && range.contains(&current) && off(current) == 0.0 {
+        return Some(current); // several steps can share a label ("15%"): stay on ours
+    }
+    range.step_by(step).min_by(|a, b| off(*a).total_cmp(&off(*b)))
+}
+
+/// The LCD rotation slider. Every change it reports is uploaded to the cooler, so a typed
+/// angle counts once it is finished, not at every digit.
+fn rotation_slider(ui: &mut Ui, a: &mut f32) -> egui::Response {
+    ui.add(Slider::new(a, -180.0..=180.0).step_by(15.0).suffix("°").clamping(egui::SliderClamping::Edits).update_while_editing(false))
 }
 
 fn pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
@@ -662,6 +709,7 @@ fn battery_text(b: &audio::Battery) -> (String, String, Option<u8>) {
         audio::Battery::Charging(n) => (n.map_or("⚡".into(), |n| format!("{n}%")), "charging".into(), n),
         audio::Battery::Off => ("off".into(), "turned off or out of range".into(), None),
         audio::Battery::Unknown => ("unknown".into(), "no level reported".into(), None),
+        audio::Battery::Absent => ("–".into(), "no battery to report".into(), None),
     }
 }
 
@@ -1164,6 +1212,7 @@ impl App {
                     audio::Battery::Charging(_) => "🎧 charging".into(),
                     audio::Battery::Off => "🎧 off".into(),
                     audio::Battery::Unknown => "🎧 unknown".into(),
+                    audio::Battery::Absent => "🎧 connected".into(),
                 };
                 ui.label(RichText::new(text).small().color(p.sub));
             }
@@ -1363,7 +1412,7 @@ impl App {
                             if ui.button("⟳ 90°").clicked() {
                                 commit = Some(a + 90.0);
                             }
-                            let r = ui.add(Slider::new(&mut a, -180.0..=180.0).step_by(15.0).suffix("°").clamping(egui::SliderClamping::Edits));
+                            let r = rotation_slider(ui, &mut a);
                             if r.dragged() {
                                 ui.data_mut(|d| d.insert_temp(id, a));
                             }
@@ -1564,7 +1613,7 @@ fn battery_fill_width(track: f32, level: u8) -> f32 {
 
 /// Decode + downscale once per file; only the rotation below re-runs when the angle changes.
 fn preview_base(path: &Path) -> Option<image::RgbaImage> {
-    let img = image::open(path).ok()?;
+    let img = kraken::open_image(path).ok()?;
     Some(img.resize_to_fill(220, 220, image::imageops::FilterType::Triangle).to_rgba8())
 }
 
@@ -1791,13 +1840,7 @@ impl App {
                     ui.label(RichText::new("Or types").color(p.sub));
                     if self.capture.is_some() {
                         pill(ui, "Press a key…", p.accent, theme::on(p.accent));
-                        let pressed = ui.input(|i| {
-                            i.events.iter().find_map(|e| match e {
-                                egui::Event::Key { key, pressed: true, .. } => Some(*key),
-                                _ => None,
-                            })
-                        });
-                        if let Some(code) = pressed.and_then(keys::from_egui) {
+                        if let Some(code) = ui.input(|i| keys::captured(&i.events)) {
                             // apply only if the editor still targets where recording started;
                             // a HID++ profile switch meanwhile cancels instead of remapping
                             // the same button index on the other profile
@@ -2798,9 +2841,7 @@ mod status_tests {
     fn rotation_slider_does_not_phantom_commit_off_grid_angle() {
         let ctx = egui::Context::default();
         let mut a = 100.0_f32;
-        let slider = |ui: &mut egui::Ui, a: &mut f32| {
-            ui.add(Slider::new(a, -180.0..=180.0).step_by(15.0).suffix("°").clamping(egui::SliderClamping::Edits))
-        };
+        let slider = rotation_slider;
         let mut pos = egui::Pos2::ZERO;
         run_frame(&ctx, vec![], |ui| {
             let r = slider(ui, &mut a);
@@ -2815,6 +2856,130 @@ mod status_tests {
             assert!(slider(ui, &mut a).changed());
             assert_eq!(a % 15.0, 0.0);
         });
+    }
+
+    /// Clicks the number box right of a slider, types `keys` one per frame and presses Enter,
+    /// then lets a second pass. Returns everything `f` reported, in order.
+    #[cfg(target_os = "linux")]
+    fn type_into_slider<T>(keys: &str, mut f: impl FnMut(&mut egui::Ui) -> (egui::Rect, Option<T>)) -> Vec<T> {
+        let ctx = egui::Context::default();
+        let mut out = Vec::new();
+        let mut time = 0.0;
+        let mut rect = egui::Rect::NOTHING;
+        let mut frame = |events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(raw, |ui| {
+                let (r, v) = f(ui);
+                rect = r;
+                out.extend(v);
+            });
+            full.textures_delta.clear();
+            rect
+        };
+        let rect = frame(vec![], 0.1);
+        let pos = rect.right_center() - egui::vec2(12.0, 0.0);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(pos)], 0.1);
+        frame(vec![button(true)], 0.05);
+        frame(vec![button(false)], 0.05);
+        frame(vec![], 0.1);
+        for c in keys.chars() {
+            // slower than the keyboard settle time: a person thinking about the next digit
+            frame(vec![egui::Event::Text(c.to_string())], 0.5);
+            frame(vec![], 0.5);
+        }
+        frame(vec![key(egui::Key::Enter, true)], 0.1);
+        frame(vec![key(egui::Key::Enter, false)], 0.1);
+        for _ in 0..5 {
+            frame(vec![], 0.3);
+        }
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    fn type_into_live_slider(keys: &str, current: u32, range: std::ops::RangeInclusive<u32>, fmt: impl Fn(u32) -> String) -> Vec<u32> {
+        type_into_slider(keys, |ui| {
+            let r = ui.scope(|ui| live_slider(ui, "x", current, range.clone(), &fmt));
+            (r.response.rect, r.inner)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn typing_a_dpi_sets_that_dpi_not_the_list_position() {
+        let steps: Vec<u32> = (1..=256).map(|n| n * 100).collect();
+        let fmt = |n: u32| format!("{} DPI", steps[n as usize]);
+        // 800 used to be taken as position 800 in the list, clamped to the last one: 25600 DPI
+        // (or, typed slowly, as position 8 after the first digit)
+        assert_eq!(type_into_live_slider("800", 15, 0..=255, fmt), vec![7]);
+        // between two steps: the closest
+        assert_eq!(type_into_live_slider("1630", 3, 0..=255, fmt), vec![15]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn typing_a_percent_sets_that_percent() {
+        let sidetone = |v: u32| if v == 0 { "off".to_string() } else { format!("{}%", v * 100 / 128) };
+        assert_eq!(type_into_live_slider("50", 10, 0..=128, sidetone), vec![64]);
+        assert_eq!(type_into_live_slider("0", 10, 0..=128, sidetone), vec![0]);
+        assert_eq!(type_into_live_slider("off", 10, 0..=128, sidetone), vec![0]);
+        // the Yeti's gain has 22 steps: "50" used to mean step 50, so full gain
+        assert_eq!(type_into_live_slider("50", 2, 0..=22, |v| format!("{}%", percent(v, 22))), vec![11]);
+        // text that means nothing sends nothing
+        assert_eq!(type_into_live_slider("abc", 10, 0..=128, sidetone), Vec::<u32>::new());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn typing_a_rotation_uploads_once_not_once_per_digit() {
+        let mut a = 0.0_f32;
+        let sent = type_into_slider("90", |ui| {
+            let r = rotation_slider(ui, &mut a);
+            let v = (r.changed() && !r.dragged()).then_some(a);
+            (r.rect, v)
+        });
+        assert_eq!(sent, vec![90.0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_drag_cut_off_by_a_lost_device_does_not_leave_a_stale_value() {
+        let ctx = egui::Context::default();
+        let shown = std::cell::Cell::new(0);
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let show = |ui: &mut egui::Ui| {
+            let r = ui.scope(|ui| {
+                live_slider(ui, "x", 10, 0..=100, |v| {
+                    shown.set(v);
+                    v.to_string()
+                })
+            });
+            rect.set(r.response.rect);
+            assert_eq!(r.inner, None, "nothing was let go of on the slider");
+        };
+        run_frame(&ctx, vec![], show);
+        let from = rect.get().left_center() + egui::vec2(20.0, 0.0);
+        let to = from + egui::vec2(40.0, 0.0);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        run_frame(&ctx, vec![egui::Event::PointerMoved(from)], show);
+        run_frame(&ctx, vec![button(from, true)], show);
+        run_frame(&ctx, vec![egui::Event::PointerMoved(to)], show);
+        assert!(shown.get() > 30, "the drag moved the knob: {}", shown.get());
+        // the device is unplugged mid-drag, so the page has no slider while the button goes up
+        run_frame(&ctx, vec![], |_| {});
+        run_frame(&ctx, vec![button(to, false)], |_| {});
+        run_frame(&ctx, vec![], |_| {});
+        // back again: what the device has, not the knob position from back then
+        run_frame(&ctx, vec![], show);
+        run_frame(&ctx, vec![], show);
+        assert_eq!(shown.get(), 10);
     }
 
     /// Runs hover, press and release at `pos` — building the UI via `f` in every frame,

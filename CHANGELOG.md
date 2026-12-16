@@ -29,6 +29,29 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Fixed
 
+- A sidetone or auto-off the headset rejected is no longer reported as "Sidetone set".
+  HeadsetControl exits 0 either way; the app now reads what it printed, so the toast shows
+  the reason, the slider goes back and the retry after a reconnect works. With no headset
+  plugged in the error toast is no longer empty.
+- Typing a number into a slider's box now means what the label says. "800" in a DPI stage was
+  taken as position 800 in the list and set the highest DPI; "50" for the mic gain meant step
+  50. A typed value or rotation is sent once, on Enter, not at every digit.
+- Starting with the receiver plugged in and the headset off no longer fails every re-send of
+  sidetone and auto-off; they are sent when the headset is switched on.
+- A headset without a battery is no longer shown as "off".
+- An HS80 MAX that is charging no longer shows "Mic muted" after a stray report.
+- A headset whose receiver has no USB product name shows its model instead of a blank name.
+- The cooler LCD and its preview open images whose file extension is wrong (a PNG or WebP
+  saved as .jpg, a GIF saved as .png), and transparent images are put on black instead of
+  showing the color hidden under the transparency.
+- A cooler that was unplugged and plugged back in (or reset on resume) within 2 seconds is
+  reopened by itself; the first upload afterwards used to fail.
+- Temperatures and fan speeds keep updating while a long GIF is converted and uploaded.
+- An error message is no longer wiped right away by the next command's success.
+- Recording a key for a mouse button uses the key's position, so it types the right letter on
+  QWERTZ and AZERTY keyboards.
+- A slider whose device vanished in the middle of a drag no longer keeps showing the old
+  position after the device is back.
 - Opening the Headset page no longer sends anything to the headset. An out-of-range
   sidetone or auto-off in settings.json used to be clamped to the maximum and sent; it now
   loads as "never set", and sliders only send a value the user changed.

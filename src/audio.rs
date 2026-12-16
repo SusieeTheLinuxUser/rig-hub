@@ -2,9 +2,10 @@
 
 use anyhow::{Context, Result, bail};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// Rig Hub has no console on Windows, so a console child would flash a black window
-/// (headsetcontrol is polled every 30 s).
+/// (headsetcontrol is polled every 5 s).
 pub(crate) fn command(cmd: &str) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(cmd);
@@ -33,6 +34,8 @@ pub enum Battery {
     Off,
     /// available but no usable level (headsetcontrol's -1, missing, or out of range)
     Unknown,
+    /// the headset has no battery to report (wired, or no battery support in headsetcontrol)
+    Absent,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,7 +56,13 @@ pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
         return Ok(None);
     };
     let level = d["battery"]["level"].as_i64().and_then(|l| u8::try_from(l).ok());
+    let caps: Vec<&str> = d["capabilities"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|c| c.as_str()).collect())
+        .unwrap_or_default();
     let battery = match d["battery"]["status"].as_str() {
+        // no battery object and no battery capability: a wired headset, not one that is off
+        None if d["battery"].is_null() && !caps.contains(&"CAP_BATTERY_STATUS") => Battery::Absent,
         // headsetcontrol uses -1 for "unknown" (and a missing or huge level isn't a
         // percent). Mapping those to 0% fires the low-battery warning for a headset
         // that never reported a charge, and to Off mislabels it as powered off.
@@ -64,12 +73,14 @@ pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
         Some("BATTERY_CHARGING") => Battery::Charging(level),
         _ => Battery::Off,
     };
-    let caps: Vec<&str> = d["capabilities"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|c| c.as_str()).collect())
-        .unwrap_or_default();
     Ok(Some(Headset {
-        name: d["product"].as_str().or(d["device"].as_str()).unwrap_or("Headset").to_string(),
+        // "product" is an empty string when the receiver has no USB product name
+        name: [&d["product"], &d["device"]]
+            .into_iter()
+            .filter_map(|v| v.as_str())
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or("Headset")
+            .to_string(),
         battery,
         sidetone: caps.contains(&"CAP_SIDETONE"),
         inactive_time: caps.contains(&"CAP_INACTIVE_TIME"),
@@ -98,17 +109,33 @@ fn parse_headset_output(success: bool, stdout: &str, stderr: &str) -> Result<Opt
 
 /// `flag` is "-s" (sidetone 0-128) or "-i" (auto-off minutes 0-90).
 pub fn headset_set(flag: &str, value: u32) -> Result<()> {
-    let out = command("headsetcontrol").args([flag, &value.to_string()]).output()?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    let out = command("headsetcontrol").args([flag, &value.to_string()]).output().context("headsetcontrol not found")?;
+    parse_set_output(out.status.success(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
+}
+
+/// headsetcontrol exits 0 even when the headset rejected the setting (4.0 to 4.4; only "no
+/// device" is exit 1), and it prints every reason on stdout. The one sign of success is its
+/// "Successfully set …" line. Not `-o json`: before 4.4 that also reads every other property
+/// back, which takes seconds on some headsets.
+fn parse_set_output(success: bool, stdout: &str, stderr: &str) -> Result<()> {
+    let lines = |s: &str| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>();
+    let out = lines(stdout);
+    if success && out.iter().any(|l| l.starts_with("Success")) {
+        return Ok(());
     }
-    Ok(())
+    // the reason is the last thing it prints: on stdout for a rejected setting, on stderr for
+    // an exit status of its own (then stdout only if stderr is silent, "no device" for one)
+    let (first, second) = if success { (out, lines(stderr)) } else { (lines(stderr), out) };
+    match first.last().or(second.last()) {
+        Some(why) => bail!("{why}"),
+        None => bail!("headsetcontrol gave no reason"),
+    }
 }
 
 const HS80_VID: u16 = 0x1b1c;
 const HS80_PID: u16 = 0x0a97;
-/// One timed read. A stalled receiver must not sit on the headset poll.
-const HS80_READ_MS: i32 = 500;
+/// How long to wait for one answer. A stalled receiver must not sit on the headset poll.
+const HS80_READ_MS: u64 = 500;
 
 /// HeadsetControl 4.0 names this receiver "CORSAIR HS80 MAX …". The older HS80
 /// (0x0a6b and similar) is a different protocol, so the name has to say MAX.
@@ -149,6 +176,7 @@ pub fn apply_hs80_charge(battery: Battery, charging: Option<bool>) -> Battery {
             if charging { Battery::Charging(None) } else { Battery::Unknown }
         }
         Battery::Off => Battery::Off,
+        Battery::Absent => Battery::Absent,
     }
 }
 
@@ -183,40 +211,73 @@ pub struct Hs80Flags {
 /// property 0x10, then property 0xa6, on that same handle.
 ///
 /// Each write is the Linux hidapi form HeadsetControl uses (`00 02 09 02 …`,
-/// 65 bytes), retried once when the reply is not the flag we asked for (the
-/// first answer is sometimes the paired headset id). It does not send the
+/// 65 bytes). It does not send the
 /// software-mode switch (`02 08 01 03 00 02`), which takes the headset over
 /// and pops the audio.
 pub fn read_hs80_flags() -> Option<Hs80Flags> {
     let api = hidapi::HidApi::new().ok()?;
     let info = hs80_control_device(&api)?;
     let dev = info.open_device(&api).ok()?;
-    let mut junk = [0u8; 64];
+    Some(hs80_flags(&dev))
+}
+
+/// The two operations the Bragi reads need, so tests can run them against a fake receiver.
+trait BragiPort {
+    fn send(&self, req: &[u8]) -> Option<()>;
+    /// One input report, or an empty one when `ms` passed without any. None = read error.
+    fn recv(&self, ms: i32) -> Option<Vec<u8>>;
+}
+
+impl BragiPort for hidapi::HidDevice {
+    fn send(&self, req: &[u8]) -> Option<()> {
+        self.write(req).ok().map(|_| ())
+    }
+
+    fn recv(&self, ms: i32) -> Option<Vec<u8>> {
+        let mut buf = [0u8; 64];
+        let n = self.read_timeout(&mut buf, ms).ok()?;
+        Some(buf[..n].to_vec())
+    }
+}
+
+/// Drop reports that were queued before we asked for anything.
+fn hs80_drain(dev: &impl BragiPort) {
     for _ in 0..8 {
-        match dev.read_timeout(&mut junk, 0) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        if dev.recv(0).is_none_or(|r| r.is_empty()) {
+            break;
         }
     }
-    let charging = hs80_get(&dev, 0x10, parse_hs80_charging).and_then(|buf| parse_hs80_charging(&buf));
-    let mic_muted = hs80_get(&dev, 0xa6, parse_hs80_mic_muted).and_then(|buf| parse_hs80_mic_muted(&buf));
-    Some(Hs80Flags { charging, mic_muted })
+}
+
+fn hs80_flags(dev: &impl BragiPort) -> Hs80Flags {
+    let charging = hs80_get(dev, 0x10, parse_hs80_charging);
+    let mic_muted = hs80_get(dev, 0xa6, parse_hs80_mic_muted);
+    Hs80Flags { charging, mic_muted }
 }
 
 /// One Bragi GET (`00 02 09 02 <property>`). A write or read error stops this
-/// property; the caller still owns the handle for the next one. One retry
-/// when `parse` rejects the reply.
-fn hs80_get(dev: &hidapi::HidDevice, property: u8, parse: fn(&[u8]) -> Option<bool>) -> Option<Vec<u8>> {
+/// property; the caller still owns the handle for the next one.
+///
+/// A report that `parse` rejects (the first one is sometimes the paired headset id) is
+/// skipped and the read goes on, and the GET is sent a second time only when no answer came
+/// in time. Asking again right after a stray report left a second answer in the queue, and
+/// replies don't name their property: "charging" (01 00) then read as "mic muted".
+fn hs80_get(dev: &impl BragiPort, property: u8, parse: fn(&[u8]) -> Option<bool>) -> Option<bool> {
     let mut req = [0u8; 65];
     req[..5].copy_from_slice(&[0x00, 0x02, 0x09, 0x02, property]);
+    hs80_drain(dev);
     for _ in 0..2 {
-        if dev.write(&req).is_err() {
-            return None;
-        }
-        let mut buf = [0u8; 64];
-        let n = dev.read_timeout(&mut buf, HS80_READ_MS).ok()?;
-        if parse(&buf[..n]).is_some() {
-            return Some(buf[..n].to_vec());
+        dev.send(&req)?;
+        let deadline = Instant::now() + Duration::from_millis(HS80_READ_MS);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let report = dev.recv(left.as_millis() as i32)?;
+            if let Some(flag) = parse(&report) {
+                return Some(flag);
+            }
+            if report.is_empty() || left.is_zero() {
+                break;
+            }
         }
     }
     None
@@ -398,6 +459,79 @@ mod tests {
         );
         assert_eq!(parse_amixer(SPEAKER), (Some(Level { value: 22, max: 54, on: true }), None));
         assert_eq!(parse_amixer(""), (None, None));
+    }
+
+    #[test]
+    fn a_rejected_headset_setting_is_an_error_even_though_headsetcontrol_exits_0() {
+        // the real 4.x text output: the exit status is 0 whatever happened to the setting
+        let found = "Found 1 supported device(s):\n CORSAIR HS80 MAX [0x1b1c:0x0a97]\n";
+        assert!(parse_set_output(true, &format!("{found}\nSuccessfully set sidetone!\n"), "").is_ok());
+        let e = parse_set_output(true, &format!("{found}\nFailed to write to device\n"), "").unwrap_err();
+        assert_eq!(e.to_string(), "Failed to write to device");
+        let e = parse_set_output(true, &format!("{found}\nMultiple devices, specify with -d\n"), "").unwrap_err();
+        assert!(e.to_string().contains("Multiple devices"), "{e}");
+    }
+
+    #[test]
+    fn a_failed_headset_setting_never_gives_an_empty_message() {
+        // nothing plugged in: exit 1, and the reason is on stdout, not stderr
+        let e = parse_set_output(false, "No supported device found\n", "").unwrap_err();
+        assert_eq!(e.to_string(), "No supported device found");
+        assert_eq!(parse_set_output(false, "", "boom\n").unwrap_err().to_string(), "boom");
+        assert!(!parse_set_output(false, "", "").unwrap_err().to_string().is_empty());
+        assert!(!parse_set_output(true, "", "").unwrap_err().to_string().is_empty());
+    }
+
+    #[test]
+    fn a_headset_without_a_battery_is_not_off() {
+        // headsetcontrol leaves the battery object out when the headset has no CAP_BATTERY_STATUS
+        let wired = r#"{"devices":[{"device":"Wired","product":"Wired","capabilities":["CAP_SIDETONE"]}]}"#;
+        assert_eq!(parse_headset(wired).unwrap().unwrap().battery, Battery::Absent);
+        // it can report one but did not this time (the device could not be opened): still off
+        let failed = r#"{"devices":[{"device":"X","capabilities":["CAP_SIDETONE","CAP_BATTERY_STATUS"]}]}"#;
+        assert_eq!(parse_headset(failed).unwrap().unwrap().battery, Battery::Off);
+    }
+
+    #[test]
+    fn an_empty_product_name_falls_back_to_the_device_name() {
+        // headsetcontrol writes "" when the receiver has no USB product string
+        let h = parse_headset(r#"{"devices":[{"device":"SteelSeries Arctis 7","product":""}]}"#).unwrap().unwrap();
+        assert_eq!(h.name, "SteelSeries Arctis 7");
+    }
+
+    /// A receiver that answers every GET, with `extra` reports arriving ahead of the first answer.
+    struct FakeReceiver {
+        queue: std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>,
+        extra: std::cell::RefCell<Vec<Vec<u8>>>,
+        charge: u8,
+        muted: u8,
+    }
+
+    impl BragiPort for FakeReceiver {
+        fn send(&self, req: &[u8]) -> Option<()> {
+            let mut q = self.queue.borrow_mut();
+            q.extend(self.extra.borrow_mut().drain(..));
+            let v = if req[4] == 0x10 { self.charge } else { self.muted };
+            q.push_back(vec![0x01, 0x01, 0x02, 0x00, v, 0x00]);
+            Some(())
+        }
+
+        fn recv(&self, _: i32) -> Option<Vec<u8>> {
+            Some(self.queue.borrow_mut().pop_front().unwrap_or_default())
+        }
+    }
+
+    #[test]
+    fn a_stray_report_while_charging_does_not_read_as_a_muted_mic() {
+        // the stray report made us ask for the charge flag twice; its second answer (01 00)
+        // was then taken as the answer to the mute question
+        let dev = FakeReceiver {
+            queue: Default::default(),
+            extra: vec![vec![0x01, 0x01, 0x01, 0x00, 0x36, 0x00]].into(),
+            charge: 1,
+            muted: 0,
+        };
+        assert_eq!(hs80_flags(&dev), Hs80Flags { charging: Some(true), mic_muted: Some(false) });
     }
 
     #[test]
@@ -604,7 +738,7 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
     fn headset_json_without_battery_or_devices() {
         // a headset whose reply has no battery object at all
         let h = parse_headset(r#"{"devices":[{"product":"X"}]}"#).unwrap().unwrap();
-        assert_eq!(h.battery, Battery::Off);
+        assert_eq!(h.battery, Battery::Absent);
         assert_eq!(parse_headset("{}").unwrap(), None); // no devices key
         assert!(parse_headset("not json").is_err()); // unparseable output
     }
@@ -631,7 +765,7 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         // a null entry yields the defaults, never a panic
         let h = parse_headset(r#"{"devices":[null]}"#).unwrap().unwrap();
         assert_eq!(h.name, "Headset");
-        assert_eq!(h.battery, Battery::Off);
+        assert_eq!(h.battery, Battery::Absent);
         // a level over 100 fits a byte and is shown as the device reported it
         let h = parse_headset(r#"{"devices":[{"battery":{"status":"BATTERY_AVAILABLE","level":101}}]}"#).unwrap().unwrap();
         assert_eq!(h.battery, Battery::Level(101));
