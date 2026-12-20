@@ -352,25 +352,74 @@ fn private_dir() -> Option<PathBuf> {
 /// dirs. `runtime` is the value of XDG_RUNTIME_DIR as `dirs` reports it (None when unset or
 /// relative, Some otherwise — even when it doesn't name a directory).
 fn private_dir_in(runtime: Option<PathBuf>, cache: Option<PathBuf>) -> Option<PathBuf> {
-    // the system makes a real XDG_RUNTIME_DIR owner-only; one that isn't even a directory
-    // (a stale or wrong env value) can't be written, so fall back instead of failing every
-    // status write forever
+    // A real XDG_RUNTIME_DIR is owner-only, but don't rely on it: this dir holds the KWin
+    // raise script (which KWin executes) and the widget's status file, so a runtime dir
+    // that anyone else can write would let another local user replace them. One that isn't
+    // even a directory (a stale or wrong env value) can't be written either, so fall back
+    // instead of failing every status write forever. metadata() follows a symlinked
+    // XDG_RUNTIME_DIR, like the widget's `find -H` does, so both pick the target's mode.
     if let Some(dir) = runtime.filter(|d| d.is_dir()) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::metadata(&dir).is_ok_and(|m| m.permissions().mode() & 0o077 == 0) {
+                return Some(dir);
+            }
+        }
+        #[cfg(not(unix))]
         return Some(dir);
     }
-    // ~/.cache can be group-writable under a loose umask, so use our own owner-only folder in it
-    let dir = cache?.join("rig-hub");
-    std::fs::create_dir_all(&dir).ok()?;
+    // Fallback: our own folder in the cache dir. That folder's directory entry lives in the
+    // cache dir, so on unix the cache dir must not let anyone else replace `rig-hub` inside
+    // it (the KWin raise script there is executed by KWin): it must be a real directory —
+    // symlink_metadata, not followed — owned by us, and not group/other-writable unless it
+    // is sticky (like /tmp), where owners can't replace each other's entries. `rig-hub`
+    // itself must likewise be a real directory owned by us, never a symlink to write through.
+    let cache = cache?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        std::fs::create_dir_all(&cache).ok()?;
+        let cm = std::fs::symlink_metadata(&cache).ok()?;
+        if !cm.is_dir() || cm.uid() != current_uid() {
+            return None;
+        }
+        let mode = cm.permissions().mode();
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return None; // group/other-writable and not sticky: our rig-hub could be swapped
+        }
+        let dir = cache.join("rig-hub");
+        std::fs::create_dir_all(&dir).ok()?;
+        let dm = std::fs::symlink_metadata(&dir).ok()?;
+        if !dm.is_dir() || dm.uid() != current_uid() {
+            return None;
+        }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+        Some(dir)
     }
-    Some(dir)
+    #[cfg(not(unix))]
+    {
+        let dir = cache.join("rig-hub");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    }
+}
+
+/// The process's uid, for the ownership checks on the private dir. Declared here rather
+/// than pulling in libc: the symbol is always linked on unix.
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // SAFETY: getuid() takes no arguments and returns a plain integer; it is always
+    // available on unix.
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
 }
 
 /// For the KDE widget (`plasmoid/`), which polls this file while Rig Hub runs. The widget looks in
-/// the same place: XDG_RUNTIME_DIR when it is a directory, else `${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub`.
+/// the same place: XDG_RUNTIME_DIR when it is a directory only the user can write,
+/// else `${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub`.
 fn status_path() -> Option<PathBuf> {
     Some(private_dir()?.join("rig-hub-status.json"))
 }
@@ -613,6 +662,22 @@ fn typed_value(text: &str, current: u32, range: std::ops::RangeInclusive<u32>, f
 /// angle counts once it is finished, not at every digit.
 fn rotation_slider(ui: &mut Ui, a: &mut f32) -> egui::Response {
     ui.add(Slider::new(a, -180.0..=180.0).step_by(15.0).suffix("°").clamping(egui::SliderClamping::Edits).update_while_editing(false))
+}
+
+/// The rotation slider's drag-temp id, and the cleanup that runs when the controls are
+/// disabled. The slider lives in the `add_enabled_ui` child scope, whose id egui derives as
+/// `parent.with("child")` — so this must be called INSIDE that closure: the outer ui's
+/// `scope_id().with("angle")` is a different key that the slider never writes. While
+/// disabled (no image, or an upload running) a drag cut short would leave its temp behind
+/// and the slider would keep showing an angle the LCD never took; drop the temp and the
+/// preview draft instead, so the slider falls back to the angle the LCD actually has.
+fn angle_temp_id(ui: &mut Ui, enabled: bool, draft: &mut Option<f32>) -> egui::Id {
+    let id = ui.scope_id().with("angle");
+    if !enabled {
+        ui.data_mut(|d| d.remove::<f32>(id));
+        *draft = None;
+    }
+    id
 }
 
 fn pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
@@ -1406,8 +1471,9 @@ impl App {
                     ui.add_space(8.0);
 
                     ui.label(RichText::new("Rotation").color(p.sub));
-                    ui.add_enabled_ui(settings.lcd_image.is_some() && !uploading, |ui| {
-                        let id = ui.scope_id().with("angle");
+                    let rotation_enabled = settings.lcd_image.is_some() && !uploading;
+                    ui.add_enabled_ui(rotation_enabled, |ui| {
+                        let id = angle_temp_id(ui, rotation_enabled, &mut self.draft_angle);
                         let mut a = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(settings.lcd_angle);
                         let mut commit = None;
                         ui.horizontal(|ui| {
@@ -3134,12 +3200,68 @@ mod status_tests {
 }
 
 #[cfg(test)]
+mod angle_temp_tests {
+    use super::*;
+
+    /// One frame of the cooler page's rotation row: the cleanup runs inside the
+    /// `add_enabled_ui` closure, and a drag stores its angle under the id it returned.
+    fn rotation_frame(
+        ctx: &egui::Context,
+        outer: &mut Option<egui::Id>,
+        inner: &mut Option<egui::Id>,
+        draft: &mut Option<f32>,
+        enabled: bool,
+    ) {
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                *outer = Some(ui.scope_id().with("angle"));
+                ui.add_enabled_ui(enabled, |ui| {
+                    let id = angle_temp_id(ui, enabled, &mut *draft);
+                    *inner = Some(id);
+                    if enabled {
+                        ui.data_mut(|d| d.insert_temp(id, 90.0f32));
+                    }
+                });
+            });
+        });
+        out.drop_without_applying_deltas();
+    }
+
+    /// A mid-drag temp stored under the rotation slider's child-scope id must be removed
+    /// once the controls render disabled — and it must be the child id that is removed:
+    /// egui derives the `add_enabled_ui` child scope as `parent.with("child")`, so the
+    /// outer ui's `scope_id().with("angle")` is a different key the slider never writes.
+    #[test]
+    fn disabled_rotation_controls_drop_the_pending_angle_temp() {
+        let ctx = egui::Context::default();
+        let mut draft = Some(45.0f32);
+        let mut outer = None;
+        let mut inner = None;
+        rotation_frame(&ctx, &mut outer, &mut inner, &mut draft, true); // the drag starts: the temp is stored
+        assert_eq!(ctx.data(|d| d.get_temp::<f32>(inner.unwrap())), Some(90.0), "the temp persists across frames while enabled");
+        rotation_frame(&ctx, &mut outer, &mut inner, &mut draft, true); // still enabled: the cleanup must not run
+        assert_eq!(ctx.data(|d| d.get_temp::<f32>(inner.unwrap())), Some(90.0));
+        rotation_frame(&ctx, &mut outer, &mut inner, &mut draft, false); // an upload starts mid-drag: disabled
+        assert_ne!(outer, inner, "the child scope id must differ from the outer ui's");
+        assert_eq!(ctx.data(|d| d.get_temp::<f32>(inner.unwrap())), None, "the pending angle temp must be gone");
+        assert_eq!(draft, None, "the preview draft must be cleared too");
+    }
+}
+
+#[cfg(test)]
 mod dir_tests {
     use super::*;
 
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rig-hub-test-dir-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
+        // deterministic mode whatever the runner's umask is (a umask of 002 would make the
+        // scratch dir group-writable, which the private-dir checks rightly refuse)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         d
     }
 
@@ -3147,6 +3269,12 @@ mod dir_tests {
     fn private_dir_uses_a_real_runtime_dir_untouched() {
         let run = scratch("run");
         let cache = scratch("cache");
+        // a real XDG_RUNTIME_DIR is owner-only (0700); a scratch dir is created 0755, so set it
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         assert_eq!(private_dir_in(Some(run.clone()), Some(cache.clone())), Some(run.clone()));
         // nothing was created in the cache dir
         assert!(!cache.join("rig-hub").exists());
@@ -3183,6 +3311,75 @@ mod dir_tests {
         // no cache dir either: nowhere private to write
         assert_eq!(private_dir_in(None, None), None);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_rejects_a_runtime_dir_others_can_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let cache = scratch("cache4");
+        // owner-only runtime dir: used as is (the normal /run/user/1000 case)
+        let run = scratch("run700");
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(private_dir_in(Some(run.clone()), Some(cache.clone())), Some(run.clone()));
+        // group- or world-writable runtime dir: NOT used — this dir holds the KWin raise
+        // script (which KWin executes) and the widget's status file, so another local user
+        // must not be able to replace them; fall back to the owner-only cache folder
+        for mode in [0o755, 0o770, 0o777, 0o702] {
+            let loose = scratch(&format!("run{mode:o}"));
+            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                private_dir_in(Some(loose), Some(cache.clone())),
+                Some(cache.join("rig-hub")),
+                "mode {mode:o} must fall back to the cache dir"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_rejects_a_cache_dir_others_can_replace_entries_in() {
+        use std::os::unix::fs::PermissionsExt;
+        // the rig-hub folder's directory entry is only protected by its parent's mode:
+        // a non-sticky group/other-writable cache dir would let another user swap the
+        // folder (the KWin raise script in it is executed by KWin), so refuse it
+        for mode in [0o775, 0o770, 0o777, 0o757] {
+            let cache = scratch(&format!("cache{mode:o}"));
+            std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(private_dir_in(None, Some(cache.clone())), None, "non-sticky mode {mode:o} must be refused");
+            let _ = std::fs::remove_dir_all(&cache);
+        }
+        // sticky like /tmp: owners can't replace each other's entries, so it is safe
+        let cache = scratch("cache1777");
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(private_dir_in(None, Some(cache.clone())), Some(cache.join("rig-hub")));
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_rejects_a_symlinked_cache_dir_or_rig_hub_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        // a symlinked cache dir is not followed (symlink_metadata): the widget would read
+        // through the link while we must not write through it
+        let real = scratch("real-cache");
+        let link = std::env::temp_dir().join(format!("rig-hub-test-cache-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(private_dir_in(None, Some(link.clone())), None);
+        let _ = std::fs::remove_file(&link);
+        // a rig-hub that is a symlink must not be written or chmodded through
+        let cache = scratch("cache-symlink-child");
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let target = scratch("symlink-target");
+        std::os::unix::fs::symlink(&target, cache.join("rig-hub")).unwrap();
+        assert_eq!(private_dir_in(None, Some(cache.clone())), None);
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_ne!(mode, 0o700, "the symlink target must not have been chmodded");
+        let _ = std::fs::remove_dir_all(&cache);
+        let _ = std::fs::remove_dir_all(&real);
+        let _ = std::fs::remove_dir_all(&target);
     }
 
     #[cfg(target_os = "linux")]

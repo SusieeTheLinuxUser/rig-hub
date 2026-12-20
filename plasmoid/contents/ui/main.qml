@@ -10,8 +10,10 @@ PlasmoidItem {
     // { panel: "85%", rows: [[label, value], …] } written by Rig Hub; null while it isn't running
     property var status: null
     // pgrep first: the file outlives Rig Hub, and stale numbers would look live
-    // same dir as Rig Hub's private_dir(): XDG_RUNTIME_DIR only when it's an absolute path to a directory
-    readonly property string poll: `d="\${XDG_RUNTIME_DIR:-}"; [ "\${d#/}" != "$d" ] && [ -d "$d" ] || d="\${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub"; pgrep -x rig-hub >/dev/null && cat "$d/rig-hub-status.json"`
+    // same dir as Rig Hub's private_dir(): XDG_RUNTIME_DIR only when it's an absolute path to an
+    // owner-only directory (the raise script in it is executed by KWin), else the 0700 cache folder.
+    // find -H follows a symlinked runtime dir like Rust's fs::metadata does; a failed find rejects it too
+    readonly property string poll: `d="\${XDG_RUNTIME_DIR:-}"; { [ "\${d#/}" != "$d" ] && [ -d "$d" ] && s="$(find -H \"$d\" -maxdepth 0 -perm /077 -print 2>/dev/null)" && [ -z "$s" ]; } || d="\${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub"; pgrep -x rig-hub >/dev/null && cat "$d/rig-hub-status.json"`
     // a second launch just brings the running one to the front
     readonly property string open: `PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH" setsid -f rig-hub`
 
