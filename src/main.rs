@@ -352,10 +352,20 @@ fn private_dir() -> Option<PathBuf> {
 /// dirs. `runtime` is the value of XDG_RUNTIME_DIR as `dirs` reports it (None when unset or
 /// relative, Some otherwise — even when it doesn't name a directory).
 fn private_dir_in(runtime: Option<PathBuf>, cache: Option<PathBuf>) -> Option<PathBuf> {
-    // the system makes a real XDG_RUNTIME_DIR owner-only; one that isn't even a directory
-    // (a stale or wrong env value) can't be written, so fall back instead of failing every
-    // status write forever
+    // A real XDG_RUNTIME_DIR is owner-only, but don't rely on it: this dir holds the KWin
+    // raise script (which KWin executes) and the widget's status file, so a runtime dir
+    // that anyone else can write would let another local user replace them. One that isn't
+    // even a directory (a stale or wrong env value) can't be written either, so fall back
+    // instead of failing every status write forever.
     if let Some(dir) = runtime.filter(|d| d.is_dir()) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::metadata(&dir).is_ok_and(|m| m.permissions().mode() & 0o077 == 0) {
+                return Some(dir);
+            }
+        }
+        #[cfg(not(unix))]
         return Some(dir);
     }
     // ~/.cache can be group-writable under a loose umask, so use our own owner-only folder in it
@@ -370,7 +380,8 @@ fn private_dir_in(runtime: Option<PathBuf>, cache: Option<PathBuf>) -> Option<Pa
 }
 
 /// For the KDE widget (`plasmoid/`), which polls this file while Rig Hub runs. The widget looks in
-/// the same place: XDG_RUNTIME_DIR when it is a directory, else `${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub`.
+/// the same place: XDG_RUNTIME_DIR when it is a directory only the user can write,
+/// else `${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub`.
 fn status_path() -> Option<PathBuf> {
     Some(private_dir()?.join("rig-hub-status.json"))
 }
@@ -1406,7 +1417,16 @@ impl App {
                     ui.add_space(8.0);
 
                     ui.label(RichText::new("Rotation").color(p.sub));
-                    ui.add_enabled_ui(settings.lcd_image.is_some() && !uploading, |ui| {
+                    let rotation_enabled = settings.lcd_image.is_some() && !uploading;
+                    if !rotation_enabled {
+                        // the slider isn't built while disabled, so a drag cut short by an
+                        // upload (or a cleared image) would leave its temp behind: the slider
+                        // would then show an angle the LCD never took. Drop it and the draft.
+                        let angle_id = ui.scope_id().with("angle");
+                        ui.data_mut(|d| d.remove::<f32>(angle_id));
+                        self.draft_angle = None;
+                    }
+                    ui.add_enabled_ui(rotation_enabled, |ui| {
                         let id = ui.scope_id().with("angle");
                         let mut a = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(settings.lcd_angle);
                         let mut commit = None;
@@ -3147,6 +3167,12 @@ mod dir_tests {
     fn private_dir_uses_a_real_runtime_dir_untouched() {
         let run = scratch("run");
         let cache = scratch("cache");
+        // a real XDG_RUNTIME_DIR is owner-only (0700); a scratch dir is created 0755, so set it
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         assert_eq!(private_dir_in(Some(run.clone()), Some(cache.clone())), Some(run.clone()));
         // nothing was created in the cache dir
         assert!(!cache.join("rig-hub").exists());
@@ -3182,6 +3208,30 @@ mod dir_tests {
         assert_eq!(private_dir_in(None, Some(cache.clone())), Some(cache.join("rig-hub")));
         // no cache dir either: nowhere private to write
         assert_eq!(private_dir_in(None, None), None);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_rejects_a_runtime_dir_others_can_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let cache = scratch("cache4");
+        // owner-only runtime dir: used as is (the normal /run/user/1000 case)
+        let run = scratch("run700");
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(private_dir_in(Some(run.clone()), Some(cache.clone())), Some(run.clone()));
+        // group- or world-writable runtime dir: NOT used — this dir holds the KWin raise
+        // script (which KWin executes) and the widget's status file, so another local user
+        // must not be able to replace them; fall back to the owner-only cache folder
+        for mode in [0o755, 0o770, 0o777, 0o702] {
+            let loose = scratch(&format!("run{mode:o}"));
+            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                private_dir_in(Some(loose), Some(cache.clone())),
+                Some(cache.join("rig-hub")),
+                "mode {mode:o} must fall back to the cache dir"
+            );
+        }
         let _ = std::fs::remove_dir_all(&cache);
     }
 

@@ -29,6 +29,13 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Fixed
 
+- The private folder (XDG_RUNTIME_DIR) is only used when it is owner-only now; a group- or
+  world-writable runtime dir falls back to the owner-only `~/.cache/rig-hub`. That folder
+  holds the KWin raise script, which KWin executes, so another local user must not be able to
+  replace it. The KDE widget looks in the same place.
+- The cooler page's rotation slider no longer keeps showing a mid-drag angle after the
+  rotation controls were disabled while dragging (an upload started, or the stored image was
+  cleared): the slider shows the angle the LCD actually has again.
 - A sidetone or auto-off the headset rejected is no longer reported as "Sidetone set".
   HeadsetControl exits 0 either way; the app now reads what it printed, so the toast shows
   the reason, the slider goes back and the retry after a reconnect works. With no headset
