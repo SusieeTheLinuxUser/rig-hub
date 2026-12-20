@@ -3212,7 +3212,7 @@ mod angle_temp_tests {
         draft: &mut Option<f32>,
         enabled: bool,
     ) {
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 *outer = Some(ui.scope_id().with("angle"));
                 ui.add_enabled_ui(enabled, |ui| {
@@ -3224,6 +3224,7 @@ mod angle_temp_tests {
                 });
             });
         });
+        out.drop_without_applying_deltas();
     }
 
     /// A mid-drag temp stored under the rotation slider's child-scope id must be removed
@@ -3254,6 +3255,13 @@ mod dir_tests {
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rig-hub-test-dir-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
+        // deterministic mode whatever the runner's umask is (a umask of 002 would make the
+        // scratch dir group-writable, which the private-dir checks rightly refuse)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         d
     }
 
