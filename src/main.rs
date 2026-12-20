@@ -3212,7 +3212,7 @@ mod angle_temp_tests {
         draft: &mut Option<f32>,
         enabled: bool,
     ) {
-        ctx.run(egui::RawInput::default(), |ctx| {
+        ctx.run_pass(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 *outer = Some(ui.scope_id().with("angle"));
                 ui.add_enabled_ui(enabled, |ui| {
