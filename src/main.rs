@@ -3212,8 +3212,8 @@ mod angle_temp_tests {
         draft: &mut Option<f32>,
         enabled: bool,
     ) {
-        ctx.run_pass(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 *outer = Some(ui.scope_id().with("angle"));
                 ui.add_enabled_ui(enabled, |ui| {
                     let id = angle_temp_id(ui, enabled, &mut *draft);
