@@ -899,7 +899,9 @@ impl App {
     }
 
     fn closes_to_tray(&self) -> bool {
-        lock_state(&self.st).settings.close_to_tray && self.tray.is_some()
+        // read the setting first: the host check below must not run under the State lock
+        let wanted = lock_state(&self.st).settings.close_to_tray;
+        hide_in_tray(wanted, self.tray.is_some(), tray_host_running)
     }
 
     /// Handles a tray message; true means "show the window".
@@ -941,6 +943,32 @@ impl App {
             }
         }
     }
+}
+
+/// Close to the tray only when the user wants it, our icon exists and something shows it right
+/// now. `host` is asked last, so the D-Bus round trip only happens when it decides.
+fn hide_in_tray(wanted: bool, tray: bool, host: impl FnOnce() -> bool) -> bool {
+    wanted && tray && host()
+}
+
+/// Is a tray host (StatusNotifierWatcher) on the session bus? tray-icon's ksni backend builds
+/// the icon even when nothing will show it — stock GNOME has no tray — so `tray.is_some()` alone
+/// would hide the window into nothing: the app keeps running and holding the devices, with no
+/// icon to reopen or quit it. No session bus means no tray either.
+#[cfg(target_os = "linux")]
+fn tray_host_running() -> bool {
+    zbus::block_on(async {
+        let c = zbus::Connection::session().await.ok()?;
+        let dbus = zbus::fdo::DBusProxy::new(&c).await.ok()?;
+        dbus.name_has_owner("org.kde.StatusNotifierWatcher".try_into().ok()?).await.ok()
+    })
+    .unwrap_or(false)
+}
+
+/// Windows and macOS always have a tray (notification area, menu bar).
+#[cfg(not(target_os = "linux"))]
+fn tray_host_running() -> bool {
+    true
 }
 
 /// Wayland ignores an app focusing its own window (winit's `focus_window` is a no-op there), so ask
@@ -2257,6 +2285,21 @@ fn main() -> eframe::Result {
                 _ => return Ok(()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::hide_in_tray;
+
+    #[test]
+    fn no_tray_host_means_quit() {
+        assert!(hide_in_tray(true, true, || true));
+        // the icon was built but nothing shows it (stock GNOME): quit, don't vanish
+        assert!(!hide_in_tray(true, true, || false));
+        // no icon or the user turned it off: quit without asking D-Bus
+        assert!(!hide_in_tray(true, false, || panic!("host checked without a tray")));
+        assert!(!hide_in_tray(false, true, || panic!("host checked with close_to_tray off")));
     }
 }
 
