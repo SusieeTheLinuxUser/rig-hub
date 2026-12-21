@@ -954,15 +954,20 @@ fn hide_in_tray(wanted: bool, tray: bool, host: impl FnOnce() -> bool) -> bool {
 /// Is a tray host (StatusNotifierWatcher) on the session bus? tray-icon's ksni backend builds
 /// the icon even when nothing will show it — stock GNOME has no tray — so `tray.is_some()` alone
 /// would hide the window into nothing: the app keeps running and holding the devices, with no
-/// icon to reopen or quit it. No session bus means no tray either.
+/// icon to reopen or quit it. No session bus means no tray either. zbus has no call timeout, so
+/// the check runs on its own thread and a bus that doesn't answer within 2 s counts as no tray.
 #[cfg(target_os = "linux")]
 fn tray_host_running() -> bool {
-    zbus::block_on(async {
-        let c = zbus::Connection::session().await.ok()?;
-        let dbus = zbus::fdo::DBusProxy::new(&c).await.ok()?;
-        dbus.name_has_owner("org.kde.StatusNotifierWatcher".try_into().ok()?).await.ok()
-    })
-    .unwrap_or(false)
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let found = zbus::block_on(async {
+            let c = zbus::Connection::session().await.ok()?;
+            let dbus = zbus::fdo::DBusProxy::new(&c).await.ok()?;
+            dbus.name_has_owner("org.kde.StatusNotifierWatcher".try_into().ok()?).await.ok()
+        });
+        let _ = tx.send(found.unwrap_or(false));
+    });
+    rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
 }
 
 /// Windows and macOS always have a tray (notification area, menu bar).
