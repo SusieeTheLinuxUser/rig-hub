@@ -29,6 +29,9 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Fixed
 
+- Closing the window on a Linux desktop with no tray (stock GNOME without the AppIndicator
+  extension) quits the app now. Before, it hid into a tray icon nothing showed: the app kept
+  running and holding the devices, with no way to reopen or quit it except a relaunch.
 - The private folder (XDG_RUNTIME_DIR) is only used when it is owner-only now; a group- or
   world-writable runtime dir falls back to `~/.cache/rig-hub`. That folder holds the KWin
   raise script, which KWin executes, so another local user must not be able to replace it.
