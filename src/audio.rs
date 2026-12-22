@@ -1135,6 +1135,27 @@ mod prop_tests {
         }
 
         #[test]
+        fn parse_set_output_never_panics_and_only_a_success_line_accepts(
+            success in any::<bool>(),
+            out in any::<String>(),
+            err in any::<String>(),
+        ) {
+            let r = parse_set_output(success, &out, &err);
+            let has_success_line = out
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .any(|l| l.starts_with("Success"));
+            if success && has_success_line {
+                prop_assert!(r.is_ok(), "a Success line with exit 0 must accept");
+            } else {
+                // a refusal must carry its reason, never an empty message
+                prop_assert!(r.is_err());
+                prop_assert!(!r.unwrap_err().to_string().is_empty());
+            }
+        }
+
+        #[test]
         fn parse_cards_never_panics_and_returns_the_trimmed_bracket_id(text in any::<String>(), name in any::<String>()) {
             // the card id is the trimmed text between the first [ and the next ] on the
             // first line containing the name ("  2 [Yeti   ]: ..." -> "Yeti"); a missing

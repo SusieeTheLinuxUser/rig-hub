@@ -29,6 +29,16 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Fixed
 
+- Typing a number past every label into a slider's box (a long paste, or one so big it
+  parses to infinity) no longer selects the slider's minimum and sends it to the device
+  (lowest DPI, or brightness 0 = a black LCD). The typed number is clamped into the
+  label range first, so it picks the nearest extreme label.
+- Rerunning `install.ps1` while Rig Hub is running no longer fails mid-install: a running
+  `rig-hub.exe` cannot be overwritten (sharing violation), so the new build is extracted
+  to a fresh staging folder in the install dir first and the old exe is renamed aside
+  under a unique name only when the replacement is in hand (and restored if swapping
+  fails). If the old version is still running afterwards, the installer says to quit it
+  from the tray; leftover `rig-hub.exe.old-*` copies are cleaned up on each run.
 - Closing the window on a Linux desktop with no tray (stock GNOME without the AppIndicator
   extension) quits the app now. Before, it hid into a tray icon nothing showed: the app kept
   running and holding the devices, with no way to reopen or quit it except a relaunch.
