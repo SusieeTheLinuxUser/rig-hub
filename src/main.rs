@@ -651,6 +651,16 @@ fn typed_value(text: &str, current: u32, range: std::ops::RangeInclusive<u32>, f
     // a device may report a huge maximum; never walk more than about 100,000 labels
     let step = (range.end().saturating_sub(*range.start()) / 100_000 + 1) as usize;
     let Some(x) = first_number(text) else { return range.step_by(step).find(|n| same(*n)) };
+    // an exact match on the current label wins, checked on the RAW typed number (several
+    // steps can share a label, "15%"): the clamp below could move a valid typed number
+    // off the label the current value still has (the walked labels can stop one step
+    // short of a huge max)
+    if x > 0.0
+        && range.contains(&current)
+        && (first_number(&fmt(current)).unwrap_or(0.0) - x).abs() == 0.0
+    {
+        return Some(current); // stay on ours
+    }
     // Clamp the typed number into the label range first. A number past every label
     // (a long paste, or one so big it parses to inf) must pick the nearest extreme
     // label; without the clamp every |label - x| saturates to the same huge value,
@@ -665,9 +675,6 @@ fn typed_value(text: &str, current: u32, range: std::ops::RangeInclusive<u32>, f
     }
     let x = x.clamp(lo, hi);
     let off = |n: u32| (first_number(&fmt(n)).unwrap_or(0.0) - x).abs();
-    if x > 0.0 && range.contains(&current) && off(current) == 0.0 {
-        return Some(current); // several steps can share a label ("15%"): stay on ours
-    }
     range.step_by(step).min_by(|a, b| off(*a).total_cmp(&off(*b)))
 }
 
@@ -3089,6 +3096,20 @@ mod status_tests {
         let pct = |v: u32| format!("{v}%");
         let got = type_into_live_slider(&"9".repeat(400), 50, 0..=100, pct);
         assert_eq!(got, vec![100]);
+    }
+
+    #[test]
+    fn a_typed_number_matching_the_current_label_stays_on_the_current_value() {
+        // a mixer max of 100001: the label walk (step 2) stops at 100000 ("99%"), so the
+        // walked label max is 99 while the current value 100001 still labels "100%".
+        // Typing "100" must stay on 100001, not be clamped to 99 and moved to 100000.
+        let max = 100_001u32;
+        let fmt = |v: u32| format!("{}%", percent(v, max));
+        assert_eq!(typed_value("100", max, 0..=max, &fmt), Some(max));
+        // and a huge paste still picks the high end of the labels, not the minimum
+        let got = typed_value(&"9".repeat(400), 50, 0..=max, &fmt);
+        let high = got.is_some_and(|v| v > 90_000);
+        assert!(high, "huge paste picks the high end, got {got:?}");
     }
 
     #[test]
