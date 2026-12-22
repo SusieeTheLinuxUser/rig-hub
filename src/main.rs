@@ -651,6 +651,19 @@ fn typed_value(text: &str, current: u32, range: std::ops::RangeInclusive<u32>, f
     // a device may report a huge maximum; never walk more than about 100,000 labels
     let step = (range.end().saturating_sub(*range.start()) / 100_000 + 1) as usize;
     let Some(x) = first_number(text) else { return range.step_by(step).find(|n| same(*n)) };
+    // Clamp the typed number into the label range first. A number past every label
+    // (a long paste, or one so big it parses to inf) must pick the nearest extreme
+    // label; without the clamp every |label - x| saturates to the same huge value,
+    // the offsets all tie, and min_by returns the FIRST step — the minimum, which
+    // is then sent to the device (lowest DPI, or brightness 0 = a black LCD).
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for n in range.clone().step_by(step) {
+        let l = first_number(&fmt(n)).unwrap_or(0.0);
+        lo = lo.min(l);
+        hi = hi.max(l);
+    }
+    let x = x.clamp(lo, hi);
     let off = |n: u32| (first_number(&fmt(n)).unwrap_or(0.0) - x).abs();
     if x > 0.0 && range.contains(&current) && off(current) == 0.0 {
         return Some(current); // several steps can share a label ("15%"): stay on ours
@@ -3057,6 +3070,27 @@ mod status_tests {
         assert_eq!(type_into_live_slider("abc", 10, 0..=128, sidetone), Vec::<u32>::new());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_typed_number_past_every_label_picks_the_nearest_extreme_not_the_minimum() {
+        let fmt = |v: u32| format!("{} DPI", (v + 1) * 800);
+        let typed = |keys: &str, range: std::ops::RangeInclusive<u32>| {
+            type_into_live_slider(keys, 3, range, fmt)
+        };
+        // exact label still works
+        assert_eq!(typed("25600", 0..=5), vec![5]);
+        // a number beyond every label used to tie every |label - x| at the same huge
+        // f64 (a 400-digit paste even parses to inf), so min_by returned the FIRST
+        // step — the minimum — and that was sent to the device
+        assert_eq!(typed(&"9".repeat(30), 0..=5), vec![5]);
+        assert_eq!(typed(&"9".repeat(400), 0..=5), vec![5]);
+        assert_eq!(typed(&format!("-{}", "9".repeat(400)), 0..=5), vec![0]);
+        // the brightness slider (labels 0%..=100%) must not go dark on a huge paste
+        let pct = |v: u32| format!("{v}%");
+        let got = type_into_live_slider(&"9".repeat(400), 50, 0..=100, pct);
+        assert_eq!(got, vec![100]);
+    }
+
     #[test]
     fn first_number_keeps_the_sign_and_a_leading_decimal_point() {
         for (text, n) in [("800 DPI", 800.0), ("-10", -10.0), (" -10%", -10.0), (".5", 0.5), (",5", 0.5), ("-.5", -0.5), ("1,5 h", 1.5), ("DPI-800", 800.0)] {
@@ -3453,6 +3487,14 @@ mod prop_tests {
         #[test]
         fn ver_never_panics(s in any::<String>()) {
             let _ = ver(&s);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn parse_temp_milli_never_panics_and_is_finite_or_none(s in any::<String>()) {
+            // hwmon text is kernel-provided: any parse result must be a finite reading
+            let v = parse_temp_milli(&s);
+            prop_assert!(v.is_none_or(|x| x.is_finite()), "{:?} gave {:?}", s, v);
         }
 
         #[test]
