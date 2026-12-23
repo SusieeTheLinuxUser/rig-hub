@@ -38,20 +38,25 @@ struct Node<'a> {
     uniq: &'a str,
     /// has Esc, the numbers and Q to D: what udev calls a keyboard, too
     full: bool,
+    /// has mouse, joystick or gamepad buttons
+    pointer: bool,
+    leds: bool,
 }
 
 impl<'a> Node<'a> {
     fn parse(block: &'a str) -> Option<Self> {
         let line = |start: &str| block.lines().find_map(|l| l.trim().strip_prefix(start));
-        // the bitmap's last word holds the lowest key codes
-        let keys = line("B: KEY=").and_then(|k| u64::from_str_radix(k.split_whitespace().last()?, 16).ok());
+        // 64 key codes per word, the last word holds the lowest ones
+        let keys = |word| line("B: KEY=").and_then(|k| u64::from_str_radix(k.split_whitespace().rev().nth(word)?, 16).ok()).unwrap_or(0);
         Some(Self {
             bus: u32::from_str_radix(line("I: Bus=")?.split_whitespace().next()?, 16).ok()?,
             name: line("N: Name=")?.trim_matches('"').trim(),
             phys: line("P: Phys=").unwrap_or_default(),
             path: line("S: Sysfs=").unwrap_or_default(),
             uniq: line("U: Uniq=").unwrap_or_default().trim(),
-            full: keys.is_some_and(|k| k & 0xFFFF_FFFE == 0xFFFF_FFFE),
+            full: keys(0) & 0xFFFF_FFFE == 0xFFFF_FFFE,
+            pointer: keys(4) & 0x7FFF_FFFF_00FF_0000 != 0,
+            leds: line("B: LED=").is_some(),
         })
     }
 
@@ -68,10 +73,15 @@ impl<'a> Node<'a> {
         (format!("{port}:{paired}"), interface.parse().unwrap_or(0))
     }
 
+    /// one of the things paired to a Logitech receiver (a Bluetooth address has colons, too)
+    fn paired(&self) -> bool {
+        self.bus == 3 && self.phys.rsplit('/').next().is_some_and(|l| l.contains(':'))
+    }
+
     fn link(&self) -> &'static str {
-        let paired = self.phys.rsplit('/').next().is_some_and(|l| l.contains(':'));
+        let name = self.name.to_lowercase();
         match self.bus {
-            3 if paired || self.name.to_lowercase().contains("receiver") => "Wireless receiver",
+            3 if self.paired() || ["receiver", "transceiver", "dongle", "2.4g"].iter().any(|w| name.contains(w)) => "Wireless receiver",
             3 => "USB",
             5 => "Bluetooth",
             0x11 => "Built-in or PS/2",
@@ -80,9 +90,32 @@ impl<'a> Node<'a> {
     }
 }
 
-/// The real keyboards in the text of `/proc/bus/input/devices`. Gaming mice and joysticks have a
-/// full "keyboard" too (for macros), but as an extra after their own node, so a device only
-/// counts when its first node is one. Software keyboards (remappers, screen recorders) don't count.
+/// The node that makes a device a keyboard, None if it isn't one. Mice, joysticks, touchpads and
+/// software (remappers, screen recorders) have a full "keyboard" too, and nothing in the list says
+/// what a device is. These rules were tried on about 1100 lists that people posted online.
+fn keyboard_node<'a, 'b>(device: &[&'a Node<'b>]) -> Option<&'a Node<'b>> {
+    let first = device.iter().position(|n| n.full)?;
+    let n = device[first];
+    let name = n.name.to_lowercase();
+    let product = name.strip_suffix(" keyboard").unwrap_or(&name); // the kernel adds that, to mice too
+    let named = |words: &[&str]| words.iter().any(|w| product.contains(w));
+    let pointer = |nodes: &[&Node]| nodes.iter().any(|m| m.pointer);
+    let keyboard = if named(&["keyboard"]) && n.leds {
+        true
+    } else if named(&["mouse", "mice", "yubikey"]) {
+        false
+    } else if n.pointer && n.paired() {
+        // mice and keyboards with a touchpad look the same there: K400, ERGO K860, MX Keys, Craft
+        named(&[" k", "craft"])
+    } else {
+        // A mouse lists its buttons first. Over Bluetooth its keys can come first, but without a
+        // Caps Lock light.
+        !pointer(&device[..first]) && (n.leds || !pointer(device))
+    };
+    (keyboard && !n.path.starts_with("/devices/virtual/input/")).then_some(n)
+}
+
+/// The real keyboards in the text of `/proc/bus/input/devices`.
 fn parse(text: &str) -> Vec<Keyboard> {
     let nodes: Vec<Node> = text.split("\n\n").filter_map(Node::parse).collect();
     let mut seen = Vec::new();
@@ -92,9 +125,10 @@ fn parse(text: &str) -> Vec<Keyboard> {
         if seen.contains(&id) {
             continue;
         }
-        let first = nodes.iter().filter(|m| m.device().0 == id).min_by_key(|m| m.device().1).unwrap_or(n);
-        if first.full && !first.path.starts_with("/devices/virtual/input/") {
-            out.push(Keyboard { name: tidy(first.name), link: first.link(), connected: true, uniq: first.uniq.into() });
+        let mut device: Vec<&Node> = nodes.iter().filter(|m| m.device().0 == id).collect();
+        device.sort_by_key(|m| m.device().1);
+        if let Some(k) = keyboard_node(&device) {
+            out.push(Keyboard { name: tidy(k.name), link: k.link(), connected: true, uniq: k.uniq.into() });
         }
         seen.push(id);
     }
@@ -129,7 +163,8 @@ pub struct Key {
     /// (XKB option, what the key does then). Letters, digits, Enter, Space, Shift and right Alt
     /// (ą, ñ, €…) are never part of one, so every choice leaves a keyboard that types.
     pub choices: &'static [(&'static str, &'static str)],
-    /// how the names of all XKB options that change this key start, the choices included
+    /// Bits of the names of all XKB options that touch this key, the choices included. Two options
+    /// on one key can break it, so a new choice needs a look at what else is on that key.
     changed_by: &'static [&'static str],
 }
 
@@ -142,12 +177,11 @@ pub static KEYS: [Key; 3] = [
             ("caps:escape", "Escape"),
             ("caps:escape_shifted_capslock", "Escape (with Shift: Caps Lock)"),
             ("ctrl:nocaps", "Ctrl"),
-            ("caps:backspace", "Backspace"),
+            ("caps:backspace", "Backspace (holding it may not repeat)"),
             ("caps:super", "Windows key (Meta)"),
             ("compose:caps", "Compose (é, ñ, €…)"),
             ("caps:none", "Nothing"),
             ("caps:swapescape", "Swapped with Escape"),
-            ("ctrl:swapcaps", "Swapped with left Ctrl"),
         ],
         changed_by: &[
             "caps:", "compose:caps", "ctrl:nocaps", "ctrl:swapcaps", "ctrl:hyper_caps", "ctrl:grouptoggle_caps",
@@ -158,9 +192,9 @@ pub static KEYS: [Key; 3] = [
         name: "Left Alt and left Windows key",
         choices: &[("altwin:swap_lalt_lwin", "Swapped")],
         changed_by: &[
-            "altwin:swap_l", "altwin:swap_alt_win", "altwin:alt_", "altwin:ctrl_win", "altwin:ctrl_alt_win", "altwin:hyper_", "altwin:left_",
-            "altwin:meta_", "ctrl:swap_l", "compose:lwin", "grp:lalt_toggle", "grp:lswitch", "grp:lwin_", "grp:win_switch", "lv3:alt_", "lv3:lalt_",
-            "lv3:lwin_", "lv3:win_", "lv5:lwin_",
+            "lalt", "lwin", "altwin:alt_", "altwin:ctrl_alt", "altwin:ctrl_win", "altwin:hyper_", "altwin:left_", "altwin:meta_",
+            "altwin:swap_alt_", "ctrl:lctrl_meta", "grp:alt_altgr_", "grp:alt_shift_", "grp:alts_", "grp:ctrl_alt_", "grp:lswitch",
+            "grp:win_menu_", "grp:win_switch", "lv3:alt_", "lv3:win_",
         ],
     },
     Key {
@@ -170,13 +204,16 @@ pub static KEYS: [Key; 3] = [
             ("altwin:menu_win", "Windows key (Meta)"),
             ("compose:menu", "Compose (é, ñ, €…)"),
         ],
-        changed_by: &["altwin:menu_win", "compose:menu", "ctrl:menu_", "grp:menu_", "grp:win_menu_", "lv3:menu_", "lv5:menu_"],
+        changed_by: &[
+            "altwin:menu_win", "altwin:alt_super_win", "compose:menu", "ctrl:menu_", "grp:menu_", "win_menu_", "rctrl_menu", "lv3:menu_",
+            "lv5:menu_",
+        ],
     },
 ];
 
 impl Key {
     fn changed_by(&self, option: &str) -> bool {
-        self.changed_by.iter().any(|start| option.starts_with(start))
+        self.changed_by.iter().any(|bit| option.contains(bit))
     }
 
     fn offers(&self, option: &str) -> bool {
@@ -319,8 +356,13 @@ mod tests {
         format!("I: Bus={bus} Vendor=1234 Product=5678 Version=0111\nN: Name=\"{name}\"\nP: Phys={phys}\nS: Sysfs={path}\nU: Uniq={uniq}\nH: Handlers=sysrq kbd leds event4 \nB: PROP=0\nB: EV=120013\nB: KEY={keys}\nB: MSC=10\n")
     }
 
-    const FULL: &str = "e080ffdf01cfffff fffffffffffffffe";
+    // Key bits of real devices. Keyboards have lights; a mouse's extra "keyboard" often doesn't.
+    const FULL: &str = "e080ffdf01cfffff fffffffffffffffe\nB: LED=7";
+    const NO_LIGHTS: &str = "e080ffdf01cfffff fffffffffffffffe";
     const MOUSE: &str = "ffff0000 0 0 0 0";
+    const BOTH: &str = "ffff0000 0 0 e080ffdf01cfffff fffffffffffffffe\nB: LED=1f";
+    const JOYSTICK: &str = "fff00000000 0 0 0 0";
+    const HOTKEYS: &str = "ff000000000 1000000000000 0";
 
     fn found(nodes: &[String]) -> Vec<(String, &'static str)> {
         parse(&nodes.join("\n")).into_iter().map(|k| (k.name, k.link)).collect()
@@ -336,10 +378,9 @@ mod tests {
         let nodes = [
             node("0019", "Power Button", "PNP0C0C/button/input0", "/devices/platform/x/input/input0", "", "10000000000000 0"),
             node("0003", "Logitech G502 HERO Gaming Mouse", "usb-0000:77:00.4-2/input0", usb, "A1", MOUSE),
-            node("0003", "Logitech G502 HERO Gaming Mouse Keyboard", "usb-0000:77:00.4-2/input1", usb, "A1", FULL),
-            node("0003", "PXN-2113 Pro", "usb-0000:77:00.4-1.3/input0", usb, "", "ffff 0 0 0 0 0"),
+            node("0003", "Logitech G502 HERO Gaming Mouse Keyboard", "usb-0000:77:00.4-2/input1", usb, "A1", NO_LIGHTS),
+            node("0003", "PXN-2113 Pro", "usb-0000:77:00.4-1.3/input0", usb, "", JOYSTICK),
             node("0003", "PXN-2113 Pro Keyboard", "usb-0000:77:00.4-1.3/input1", usb, "", FULL),
-            // its later nodes don't matter: here the keyboard is the first one
             node("0003", "Corsair CORSAIR K70 CORE RGB", "usb-0000:78:00.0-1.2/input0", usb, "B2", FULL),
             node("0003", "Corsair CORSAIR K70 CORE RGB Mouse", "usb-0000:78:00.0-1.2/input3", usb, "B2", MOUSE),
             node("0003", "screen recorder virtual keyboard", "", "/devices/virtual/input/input31", "", FULL),
@@ -347,15 +388,40 @@ mod tests {
         assert_eq!(found(&nodes), [("CORSAIR K70 CORE RGB".to_string(), "USB")]);
     }
 
+    /// Devices from lists people posted online, each with the nodes in the kernel's order.
+    #[test]
+    fn tells_keyboards_from_mice_that_look_like_one() {
+        let is_keyboard = |bus: &str, nodes: &[(&str, &str)]| {
+            let block = |(i, (name, keys)): (usize, &(&str, &str))| {
+                let phys = if bus == "0003" { format!("usb-0000:00:14.0-3/input{i}") } else { "a0:b1:c2:d3:e4:f5".into() };
+                node(bus, name, &phys, "/devices/x", "", keys)
+            };
+            !found(&nodes.iter().enumerate().map(block).collect::<Vec<_>>()).is_empty()
+        };
+        let (usb, bluetooth, i2c) = ("0003", "0005", "0018");
+        assert!(is_keyboard(usb, &[("Asus Keyboard", HOTKEYS), ("Asus Keyboard", FULL), ("Asus Keyboard Touchpad", MOUSE)]));
+        assert!(is_keyboard(usb, &[("Apple Internal Keyboard / Trackpad", MOUSE), ("Apple Internal Keyboard / Trackpad", FULL)]));
+        assert!(is_keyboard(bluetooth, &[("Flow84@Lofree", BOTH)]));
+        assert!(is_keyboard(bluetooth, &[("Keychron K5 Max Keyboard", FULL), ("Keychron K5 Max Mouse", MOUSE)]));
+        assert!(is_keyboard(bluetooth, &[("Some Keyboard", NO_LIGHTS)]));
+
+        assert!(!is_keyboard(usb, &[("2.4G Mouse", FULL), ("2.4G Mouse", MOUSE)]));
+        assert!(!is_keyboard(usb, &[("Yubico YubiKey OTP+FIDO+CCID", FULL)]));
+        assert!(!is_keyboard(bluetooth, &[("MX Master Keyboard", NO_LIGHTS), ("MX Master Mouse", MOUSE)]));
+        assert!(!is_keyboard(i2c, &[("ASUE1409:00 Mouse", MOUSE), ("ASUE1409:00 Touchpad", MOUSE), ("ASUE1409:00 Keyboard", FULL)]));
+    }
+
     #[test]
     fn says_how_each_keyboard_is_connected() {
         let hid = "/devices/virtual/misc/uhid/0005:05AC:024F.0004/input/input25";
         let nodes = [
             node("0011", "AT Translated Set 2 keyboard", "isa0060/serio0/input0", "/devices/platform/i8042/serio0/input/input2", "", FULL),
-            // two devices paired to one receiver: the mouse must not hide the keyboard
+            // four devices paired to one receiver: a mouse must not hide a keyboard
             node("0003", "Logitech M325", "usb-0000:00:14.0-1/input2:1", "/devices/a", "400a-1", MOUSE),
             node("0003", "Logitech K270", "usb-0000:00:14.0-1/input2:2", "/devices/b", "4003-2", FULL),
-            node("0003", "Telink Wireless Receiver", "usb-0000:00:14.0-3/input0", "/devices/c", "", FULL),
+            node("0003", "Logitech MX Master 3", "usb-0000:00:14.0-1/input2:3", "/devices/c", "4082-3", BOTH),
+            node("0003", "Logitech MX Keys", "usb-0000:00:14.0-1/input2:4", "/devices/d", "408a-4", BOTH),
+            node("0003", "Telink Wireless Receiver", "usb-0000:00:14.0-3/input0", "/devices/e", "", FULL),
             // both carry the adapter's address in Phys, only Uniq tells them apart
             node("0005", "MX Master 3", "a0:b1:c2:d3:e4:f5", hid, "11:22:33:44:55:66", MOUSE),
             node("0005", "Keychron K2", "a0:b1:c2:d3:e4:f5", hid, "aa:bb:cc:dd:ee:ff", FULL),
@@ -365,6 +431,7 @@ mod tests {
             [
                 ("AT Translated Set 2 keyboard".to_string(), "Built-in or PS/2"),
                 ("Logitech K270".to_string(), "Wireless receiver"),
+                ("Logitech MX Keys".to_string(), "Wireless receiver"),
                 ("Telink Wireless Receiver".to_string(), "Wireless receiver"),
                 ("Keychron K2".to_string(), "Bluetooth"),
             ]
@@ -415,6 +482,18 @@ mod tests {
         assert_eq!(replaced(&both, ours, None), ["grp:caps_toggle"]); // reset
         assert_eq!(caps.outside(&list_of(&["caps:escape", "grp:menu_toggle"])), None); // another key's
         assert_eq!(caps.label(None), "Normal");
+    }
+
+    #[test]
+    fn an_option_on_the_same_key_locks_it() {
+        let locked = |o: &str| KEYS.iter().filter(|k| k.outside(&list_of(&[o])).is_some()).map(|k| k.name).collect::<Vec<_>>();
+        let (caps, alt_win, menu) = (KEYS[0].name, KEYS[1].name, KEYS[2].name);
+        assert_eq!(locked("ctrl:swapcaps"), [caps]);
+        assert_eq!(locked("grp:alt_shift_toggle"), [alt_win]); // Alt+Shift would stop switching layouts
+        assert_eq!(locked("altwin:alt_super_win"), [alt_win, menu]);
+        for harmless in ["terminate:ctrl_alt_bksp", "grp:win_space_toggle", "grp:alt_space_toggle", "shift:both_capslock", "grp_led:caps", "compose:ralt", "lv3:ralt_switch"] {
+            assert!(locked(harmless).is_empty(), "{harmless}");
+        }
     }
 
     #[test]
