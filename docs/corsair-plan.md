@@ -8,7 +8,7 @@ The machine this is written for (from `lsusb`):
 
 | Device | USB id | Today |
 |---|---|---|
-| Corsair K70 CORE RGB | `1b1c:1bfd` | types as a normal keyboard; no remap in Rig Hub |
+| Corsair K70 CORE RGB | `1b1c:1bfd` | status, and a few key remaps through KDE; nothing is sent to it |
 | Corsair HS80 MAX receiver | `1b1c:0a97` | percent, sidetone, auto-off via HeadsetControl; charging and boom mute read here |
 | Logitech G502 SE HERO | `046d:c08b` | already in Rig Hub (ratbagd + HID++) |
 | Blue Yeti | `046d:0ab7` | already in Rig Hub (`amixer`) |
@@ -148,7 +148,7 @@ charge read.
 | HS80 mic mute | Shown on the Overview headset card and the headset page when the boom is up | Property `0xa6` GET immediately after the charge GET, same open. Reply byte 4 `1` = muted, `0` = unmuted (uint16 LE, high byte 0). Anything else is unknown and the card stays quiet. HeadsetControl still reads 0xa6 and drops it, so this is our own GET. | Small. Shipped here. | Low. One extra GET on the poll that already opens the vendor collection, retried once if the reply is not 0 or 1. No software-mode write. |
 | HS80 EQ | No | Wireless v2 class has no equalizer capability. iCUE's EQ is not in ckb-next, OpenRGB, HeadsetControl or the kernel driver. | Needs a capture of iCUE's EQ writes | High until those bytes exist. Do not guess a filter block. |
 | K70 extra keys, as the keyboard sends them | Yes for anything that is a standard HID key | Generic usbhid. OpenRGB's layout names Profile, Light, Lock, mute, play, next. Whether each one already emits a consumer-page event is a hand check (`evtest`), not a protocol question. | None if they already emit | Low. |
-| K70 remap and macros, while a daemon runs | Yes, outside Rig Hub | ckb-next `bind` / `macro`, software, lost when the daemon stops. | Large to reimplement inside Rig Hub (evdev grab + uinput, or talk to ckb-next). Easy to swallow a key if the grabber dies. | High for a grabber. Low to keep telling people to run ckb-next. |
+| K70 macros, and remaps beyond the few Rig Hub does through KDE (PR #75), while a daemon runs | Yes, outside Rig Hub | ckb-next `bind` / `macro`, software, lost when the daemon stops. | Large to reimplement inside Rig Hub (evdev grab + uinput, or talk to ckb-next). Easy to swallow a key if the grabber dies. | High for a grabber. Low to keep telling people to run ckb-next. |
 | K70 remap stored on the keyboard | Not documented | iCUE device-memory mode. No open-source write path found (ckb-next's `hwsave` is RGB). | Blocked on a capture | High. A bad write to the Bragi handle can overwrite the lighting map; ckb-next's own comments treat a bad lighting overlap as corrupting other slots. |
 | K70 per-key lighting | Yes, outside Rig Hub | OpenRGB or ckb-next. | Out of scope | Stays out. OpenRGB already has the 1bfd matrix. |
 | G502 (G HUB) DPI, profiles, buttons | Already in Rig Hub | ratbagd, plus HID++ for the live profile and DPI stage. | Done | Unchanged. G HUB lighting stays out. Onboard macros beyond what ratbagd exposes were not re-researched; the mouse path is the one that already ships. |
@@ -157,9 +157,9 @@ charge read.
 
 Charging on the HS80 MAX card. It is the smallest gap that the user can
 see: the percent was already there, the word "charging" was not, and the
-bytes are captured. Keyboard remap is the feature people miss most from
-iCUE and it is the one open source does not actually persist on the device,
-so it waits.
+bytes are captured. Remaps stored on the keyboard are the feature people miss
+most from iCUE, and open source does not have them, so they wait. (A few
+remaps through KDE came later, in PR #75.)
 
 The poll still runs HeadsetControl for the percent, sidetone capability and
 auto-off capability. Only when the product name contains "HS80 MAX" does the
