@@ -27,6 +27,11 @@ impl Keyboard {
         // Bluetooth addresses are lower case in the kernel and upper case in UPower
         all.iter().find(|b| self.connected && !self.uniq.is_empty() && b.serial.eq_ignore_ascii_case(&self.uniq))
     }
+
+    /// For a bug report, which is public: many Bluetooth keyboards are named after their owner.
+    pub fn public_name(&self) -> String {
+        if self.link == "Bluetooth" { self.link.into() } else { format!("{} ({})", self.name, self.link) }
+    }
 }
 
 /// One block of `/proc/bus/input/devices`: one input node. A device can have several.
@@ -150,8 +155,14 @@ pub fn list(before: &[Keyboard]) -> Result<Vec<Keyboard>> {
 }
 
 fn with_gone(mut now: Vec<Keyboard>, before: &[Keyboard]) -> Vec<Keyboard> {
-    let gone: Vec<Keyboard> = before.iter().filter(|b| !now.iter().any(|k| k.name == b.name)).cloned().collect();
-    now.extend(gone.into_iter().map(|k| Keyboard { connected: false, ..k }));
+    // each one plugged in stands for one from before: there can be two of the same model
+    let mut here: Vec<String> = now.iter().map(|k| k.name.clone()).collect();
+    for b in before {
+        match here.iter().position(|name| *name == b.name) {
+            Some(i) => _ = here.swap_remove(i),
+            None => now.push(Keyboard { connected: false, ..b.clone() }),
+        }
+    }
     now
 }
 
@@ -186,6 +197,7 @@ pub static KEYS: [Key; 3] = [
         changed_by: &[
             "caps:", "compose:caps", "ctrl:nocaps", "ctrl:swapcaps", "ctrl:hyper_caps", "ctrl:grouptoggle_caps",
             "grp:caps_", "grp:alt_caps_", "grp:shift_caps_", "lv3:caps_", "lv5:caps_",
+            "grp_led:caps", // not the key, but the light that `caps_lock_on` reads
         ],
     },
     Key {
@@ -448,6 +460,20 @@ mod tests {
         assert_eq!(one, [kb("B", true), kb("A", false)]);
         assert_eq!(with_gone(vec![kb("B", true)], &one), one); // still gone on the next look
         assert_eq!(with_gone(vec![kb("A", true), kb("B", true)], &one), both);
+
+        // two of the same model: one is gone, not both and not none
+        let two = [kb("A", true), kb("A", true)];
+        let one = with_gone(vec![kb("A", true)], &two);
+        assert_eq!(one, [kb("A", true), kb("A", false)]);
+        assert_eq!(with_gone(vec![kb("A", true)], &one), one);
+        assert_eq!(with_gone(two.to_vec(), &one), two);
+    }
+
+    #[test]
+    fn a_bug_report_leaves_out_a_bluetooth_name() {
+        let kb = |name: &str, link| Keyboard { name: name.into(), link, connected: true, uniq: "11:22:33:44:55:66".into() }.public_name();
+        assert_eq!(kb("Jane Doe’s Keyboard", "Bluetooth"), "Bluetooth");
+        assert_eq!(kb("CORSAIR K70", "USB"), "CORSAIR K70 (USB)");
     }
 
     #[test]
@@ -491,9 +517,10 @@ mod tests {
         let locked = |o: &str| KEYS.iter().filter(|k| k.outside(&list_of(&[o])).is_some()).map(|k| k.name).collect::<Vec<_>>();
         let (caps, alt_win, menu) = (KEYS[0].name, KEYS[1].name, KEYS[2].name);
         assert_eq!(locked("ctrl:swapcaps"), [caps]);
+        assert_eq!(locked("grp_led:caps"), [caps]); // the Caps Lock light shows the layout then
         assert_eq!(locked("grp:alt_shift_toggle"), [alt_win]); // Alt+Shift would stop switching layouts
         assert_eq!(locked("altwin:alt_super_win"), [alt_win, menu]);
-        for harmless in ["terminate:ctrl_alt_bksp", "grp:win_space_toggle", "grp:alt_space_toggle", "shift:both_capslock", "grp_led:caps", "compose:ralt", "lv3:ralt_switch"] {
+        for harmless in ["terminate:ctrl_alt_bksp", "grp:win_space_toggle", "grp:alt_space_toggle", "shift:both_capslock", "compose:ralt", "lv3:ralt_switch"] {
             assert!(locked(harmless).is_empty(), "{harmless}");
         }
     }
@@ -512,7 +539,7 @@ mod tests {
     #[test]
     fn writes_and_undoes_with_kdes_own_tools() {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-keyboard-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap(); // fails if there is one: it could hold links to other files
         if options(&dir).is_err() {
             eprintln!("skipped: kreadconfig6 is not installed");
             let _ = std::fs::remove_dir_all(&dir);

@@ -219,7 +219,7 @@ fn bug_report_url(st: &State) -> String {
     #[cfg(not(target_os = "linux"))]
     let mouse = "n/a".to_string();
     #[cfg(target_os = "linux")]
-    let keyboard = line(&st.keyboards, |all| all.iter().map(|k| format!("{} ({})", k.name, k.link)).collect::<Vec<_>>().join(", "));
+    let keyboard = line(&st.keyboards, |all| all.iter().map(|k| k.public_name()).collect::<Vec<_>>().join(", "));
     #[cfg(not(target_os = "linux"))]
     let keyboard = "n/a".to_string();
     let body = format!(
