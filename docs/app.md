@@ -26,7 +26,7 @@ Code: `src/main.rs`, `src/theme.rs`, `plasmoid/`, and `State` / `Settings` in `s
 
 - `<config dir>/rig-hub/settings.json`, written by `write_atomic` (temp file, fsync, rename). `settings_target` follows a symlink first, so a dotfiles link keeps its target instead of being replaced.
 - Save after releasing the `State` lock. `save_settings_if_changed` saves when settings differ from the last saved copy: at the end of each UI frame, in the tray loop (`wait_in_tray`, which draws no frames), and on Quit from the tray. If the file changed on disk meanwhile, it merges.
-- An unreadable file, or one with a broken field, is kept once as `settings.json.bad`.
+- If the file isn't valid, or a field in it is broken, a copy is kept as `settings.json.bad` (the first one only, best effort). A file that can't be read at all gives defaults and no copy.
 - `clean_tmp` deletes another process's temp file only when it is over a minute old, because a second instance may be saving. It sweeps two names: `settings.tmp.<pid>`, and `settings.json.tmp.<pid>` from writing the `.bad` copy.
 
 ## Window and tray
@@ -38,7 +38,7 @@ Code: `src/main.rs`, `src/theme.rs`, `plasmoid/`, and `State` / `Settings` in `s
 ## One instance
 
 - Unix only: an flock on `rig-hub.lock` next to the socket `rig-hub.sock`, in the private folder (see below), or the system temp folder if there is none. The lock picks one winner even when two start at once.
-- A second launch connects to the socket, so the first shows its window (also from the tray), and exits. That includes the path where the lock is taken.
+- A second launch (except with `--screenshot`, which skips all this and starts its own workers) connects to the socket, so the first shows its window (also from the tray), and exits. That includes the path where the lock is taken.
 - A lock file that can't be opened at all (e.g. a read-only folder) is not a running instance: the app starts without the lock.
 - `--page` only counts on a fresh start; a second launch shows the running window as it is.
 
@@ -46,7 +46,7 @@ Code: `src/main.rs`, `src/theme.rs`, `plasmoid/`, and `State` / `Settings` in `s
 
 - The widget's status file (`rig-hub-status.json`) and the KWin raise script go only in `$XDG_RUNTIME_DIR` (if nobody else can access it) or an owner-only `~/.cache/rig-hub`, never in shared `/tmp`. KWin runs that script, so nobody else may be able to write it.
 - The widget looks for the status file in the same places. Change both sides together (`private_dir_in` and `main.qml`).
-- The widget is built into the binary with `include_str!` and copied to `~/.local/share/plasma/plasmoids/com.susiee.righub` at startup when its files changed (KDE only). Plasma shows the new one after re-adding the widget or restarting Plasma.
+- The widget is built into the binary with `include_str!` and copied to `plasma/plasmoids/com.susiee.righub` in the data folder (`$XDG_DATA_HOME`, normally `~/.local/share`) at startup when its files changed (KDE only). Plasma shows the new one after re-adding the widget or restarting Plasma.
 
 ## Update notice
 
