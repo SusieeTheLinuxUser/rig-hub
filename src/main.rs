@@ -2146,6 +2146,10 @@ impl App {
             if ui.add_enabled(changed, egui::Button::new("↺  Put every key back to normal")).clicked() {
                 let _ = self.w.keyboard.send(KeyboardCmd::Reset);
             }
+            // without a Caps Lock light (1 in 20 people) Rig Hub can't see that it was on
+            if KEYS[0].current(options).is_some_and(keyboard::ours) {
+                ui.label(RichText::new("Stuck in capitals? Put every key back to normal, then press Caps Lock.").small().color(p.sub));
+            }
             ui.label(RichText::new("Letters, numbers, Enter and Space always stay as they are. Many games read the keys directly and ignore changes.\nKDE keeps these settings, so they work without Rig Hub too: System Settings › Keyboard › Key Bindings.").small().color(p.sub));
         });
     }

@@ -1591,7 +1591,10 @@ fn keyboard(st: Shared, ctx: Context, rx: &Receiver<KeyboardCmd>) {
             Some(d) => keyboard::options(d).map_or_else(|e| Dev::Missing(format!("{e:#}")), Dev::Ok),
             None => Dev::Missing("Changing keys needs KDE Plasma 6 on Wayland.".into()),
         });
-        read_at = Some(changed_at);
+        // a failed read is tried again: installing a missing tool does not change the file
+        if !matches!(options, Some(Dev::Missing(_))) {
+            read_at = Some(changed_at);
+        }
         update(&st, &ctx, |s| {
             s.keyboards = boards;
             if let Some(o) = options {
@@ -1614,9 +1617,9 @@ fn keyboard(st: Shared, ctx: Context, rx: &Receiver<KeyboardCmd>) {
                 };
                 (r, format!("{}: {}", key.name, key.label(to)))
             }
-            KeyboardCmd::Reset => (keyboard::reset(dir), "Rig Hub's key changes are undone.".into()),
+            KeyboardCmd::Reset => (keyboard::reset(dir), "The key changes are undone.".into()),
         };
-        report(&st, &ctx, r, &done);
+        report(&st, &ctx, r.and_then(|()| keyboard::tell_kwin()), &done);
         read_at = None; // show what KDE has now, also after a failure
     }
 }

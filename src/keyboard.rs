@@ -330,19 +330,20 @@ fn write(dir: &Path, options: &[String]) -> Result<()> {
     }
     run(list.args(["--notify", "--", &options.join(",")]))?;
     run(kde("kwriteconfig6", dir, "ResetOldOptions").args(["--notify", "true"]))?;
-    // `--notify` makes KWin reload since Plasma 6.5; before that it waits for this signal
-    let _ = kde_signal().output();
     // the tool can say "done" without writing anything, e.g. in a read-only folder
     ensure!(self::options(dir)? == options, "KDE didn't keep the change. Is ~/.config/kxkbrc read-only?");
     Ok(())
 }
 
-fn kde_signal() -> Command {
-    let mut c = command("dbus-send");
-    c.args(["--session", "--type=signal", "/Layouts", "org.kde.keyboard.reloadConfig"]);
-    #[cfg(test)]
-    c.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
-    c
+/// Make a written change work now. `--notify` does that since Plasma 6.5; before that KWin waits
+/// for this signal, the one KDE's own settings page sends.
+pub fn tell_kwin() -> Result<()> {
+    zbus::block_on(async {
+        let bus = zbus::Connection::session().await?;
+        bus.emit_signal(None::<&str>, "/Layouts", "org.kde.keyboard", "reloadConfig", &()).await
+    })
+    .ok()
+    .context("Saved, but KDE didn't get the message. It starts to work at your next login.")
 }
 
 /// KDE's tool drops comments people wrote into the file, so keep it as it was before Rig Hub's
@@ -540,8 +541,8 @@ mod tests {
     fn writes_and_undoes_with_kdes_own_tools() {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-keyboard-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap(); // fails if there is one: it could hold links to other files
-        if options(&dir).is_err() {
-            eprintln!("skipped: kreadconfig6 is not installed");
+        if options(&dir).is_err() || std::env::var_os("XKB_DEFAULT_OPTIONS").is_some() {
+            eprintln!("skipped: kreadconfig6 is not installed, or XKB_DEFAULT_OPTIONS is set");
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
@@ -594,6 +595,9 @@ mod prop_tests {
     use super::{tests::node, *};
     use proptest::prelude::*;
 
+    /// a real option: one of ours, or one from outside
+    const REAL: &str = "caps:none|caps:escape|ctrl:menu_rctrl|altwin:swap_lalt_lwin|grp:caps_toggle|compose:ralt";
+
     proptest! {
         #[test]
         fn parse_never_panics(text in any::<String>()) {
@@ -608,12 +612,13 @@ mod prop_tests {
 
         /// Whatever else the user has switched on survives a remap and its undo, in order.
         #[test]
-        fn other_options_always_survive(user in proptest::collection::vec("[a-z]{1,6}:[a-z_]{1,8}", 0..6), key in 0..KEYS.len(), choice in 0..3usize) {
+        fn other_options_always_survive(user in proptest::collection::vec(prop_oneof!["[a-z]{1,6}:[a-z_]{1,8}", REAL], 0..6), key in 0..KEYS.len(), choice in 0..3usize) {
             let key = &KEYS[key];
             let to = key.choices[choice % key.choices.len()].0;
             let on = replaced(&user, |o| key.offers(o), Some(to));
             prop_assert_eq!(key.current(&on), key.outside(&user).or(Some(to)));
-            prop_assert_eq!(replaced(&on, |o| key.offers(o), None), user);
+            let others: Vec<String> = user.into_iter().filter(|o| !key.offers(o)).collect();
+            prop_assert_eq!(replaced(&on, |o| key.offers(o), None), others);
         }
     }
 }
