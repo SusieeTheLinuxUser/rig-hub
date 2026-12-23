@@ -44,11 +44,11 @@ if [ "$(uname -s)" = Linux ]; then
 [Desktop Entry]
 Type=Application
 Name=Rig Hub
-Comment=Mouse, cooler LCD, headset and mic in one app
+Comment=Mouse, keyboard, cooler LCD, headset and mic in one app
 Exec="$BIN/rig-hub"
 Icon=rig-hub
 Categories=Settings;HardwareSettings;
-Keywords=mouse;dpi;cooler;lcd;nzxt;logitech;corsair;headset;
+Keywords=mouse;keyboard;dpi;cooler;lcd;nzxt;logitech;corsair;headset;
 StartupWMClass=rig-hub
 DESKTOP
 

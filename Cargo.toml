@@ -3,7 +3,7 @@ name = "rig-hub"
 version = "0.1.0-alpha.7"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "One app for your mouse, cooler LCD, headset and mic on Linux"
+description = "One app for your mouse, keyboard, cooler LCD, headset and mic on Linux"
 repository = "https://github.com/SusieeTheLinuxUser/rig-hub"
 
 [dependencies]

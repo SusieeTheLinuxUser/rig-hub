@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/rig-hub.svg" width="96" alt=""></p>
 <h1 align="center">Rig Hub</h1>
-<p align="center"><b>One app for your mouse, cooler LCD, headset and mic, on Linux.</b><br>
+<p align="center"><b>One app for your mouse, keyboard, cooler LCD, headset and mic, on Linux.</b><br>
 No more G Hub + iCUE + NZXT CAM. Native, written in Rust, ~15 MB.</p>
 
 <p align="center"><img src="assets/screenshots/mouse.png" width="720" alt="Mouse page with button diagram"></p>
@@ -26,6 +26,7 @@ irm https://raw.githubusercontent.com/SusieeTheLinuxUser/rig-hub/main/install.ps
 | | |
 |---|---|
 | 🖱 **Mouse** | Picture of *your* mouse: click a button to remap it (other buttons, DPI/profile actions, any key). Edit DPI stages, switch profiles. Pop-up when you change DPI with the mouse's own buttons. |
+| ⌨ **Keyboard** | Which keyboards are connected, how (USB, receiver, Bluetooth), and their battery where Linux reports one. Give Caps Lock, left Alt/Windows or the Menu key another job, e.g. Caps Lock → Escape, and undo it all with one click. |
 | ❄ **Cooler** | Liquid, CPU, pump and fan readouts. Put any image or GIF on the LCD, rotate it to any angle (handy for upside-down mounts), set brightness. |
 | 🎧 **Headset** | Battery level, sidetone, auto power-off. Low-battery warning. |
 | 🎤 **Mic** | Mute (in sync with the hardware button), gain, monitoring, headphone volume. |
@@ -38,13 +39,12 @@ irm https://raw.githubusercontent.com/SusieeTheLinuxUser/rig-hub/main/install.ps
 Rig Hub stands on the shoulders of existing open-source drivers, so it supports what they support:
 
 - **Mice**: anything [libratbag](https://github.com/libratbag/libratbag) supports (most Logitech G, Steelseries, Roccat, …). Live DPI pop-ups: Logitech HID++ mice. Needs `ratbagd` running. The mouse picture comes from [Piper](https://github.com/libratbag/piper) if installed.
+- **Keyboards**: any, for the status. Changing keys needs KDE Plasma 6 on Wayland with KDE Frameworks 6.11 or newer: Rig Hub switches on key options KDE already has, so there is no root, driver or background service, and your keys keep working without Rig Hub. Many games read the keys directly and ignore changes. RGB lighting stays out of scope; [OpenRGB](https://openrgb.org) does that well.
 - **Coolers**: NZXT Kraken Z, Kraken Elite 2024, Kraken Plus 2024. LCD protocol ported from [liquidctl](https://github.com/liquidctl/liquidctl).
 - **Headsets**: anything [HeadsetControl](https://github.com/Sapd/HeadsetControl) supports (Corsair, Logitech, SteelSeries, HyperX, …).
 - **Mics**: Blue Yeti (USB mixer controls via ALSA).
 
 Tested on: Logitech G502 HERO, NZXT Kraken Elite 2024, Corsair HS80 MAX, Blue Yeti.
-
-Keyboards: key remapping and status are planned (not built yet). RGB lighting stays out of scope; [OpenRGB](https://openrgb.org) does that well.
 
 ### Platform status
 
@@ -53,6 +53,7 @@ Keyboards: key remapping and status are planned (not built yet). RGB lighting st
 | Cooler LCD | ✅ | 🧪 untested (may need WinUSB driver) | 🧪 untested |
 | Cooler temps | ✅ | – | – |
 | Mouse | ✅ | – | – |
+| Keyboard | ✅ (changing keys: KDE) | – | – |
 | Headset | ✅ | 🧪 with HeadsetControl | 🧪 with HeadsetControl |
 | Mic | ✅ | – | – |
 

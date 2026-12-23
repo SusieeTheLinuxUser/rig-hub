@@ -10,6 +10,11 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Added
 
+- Keyboard page (Linux): which keyboards are connected, how, and their battery where Linux
+  reports one. On KDE Plasma 6 (Wayland) it can also give Caps Lock, left Alt and Windows,
+  and the Menu key another job. One button puts every key back to normal. The change is a
+  setting of KDE itself: Rig Hub never sits between you and your keyboard, so nothing can
+  break when it crashes or is closed.
 - The HS80 MAX headset card shows "Mic muted" when the boom is up. The mute
   flag is read in the same poll as charging (property 0xa6, right after the
   charge read, one open of the receiver). A reply that is not 0 or 1 leaves

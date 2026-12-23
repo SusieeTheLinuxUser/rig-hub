@@ -1,4 +1,4 @@
-//! Rig Hub: one app for your mouse, cooler LCD, headset and mic.
+//! Rig Hub: one app for your mouse, keyboard, cooler LCD, headset and mic.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -6,6 +6,8 @@ mod audio;
 mod diagram;
 mod keys;
 mod kraken;
+#[cfg(target_os = "linux")]
+mod keyboard;
 #[cfg(target_os = "linux")]
 mod mouse;
 mod theme;
@@ -216,11 +218,15 @@ fn bug_report_url(st: &State) -> String {
     let mouse = line(&st.mouse, |m| format!("{} ({})", m.name, m.model));
     #[cfg(not(target_os = "linux"))]
     let mouse = "n/a".to_string();
+    #[cfg(target_os = "linux")]
+    let keyboard = line(&st.keyboards, |all| all.iter().map(|k| k.public_name()).collect::<Vec<_>>().join(", "));
+    #[cfg(not(target_os = "linux"))]
+    let keyboard = "n/a".to_string();
     let body = format!(
         "**What happened?**\n\n\n**What did you expect?**\n\n\n**Steps to reproduce**\n1. \n\n\
          ---\n<details><summary>System (filled in by Rig Hub)</summary>\n\n\
          - Rig Hub {VERSION}\n- OS: {} {}\n- Kernel: {}\n- Desktop: {desktop} ({session})\n\
-         - Cooler: {}\n- Mouse: {mouse}\n- Headset: {}\n- Mic: {}\n\n</details>\n",
+         - Cooler: {}\n- Mouse: {mouse}\n- Keyboard: {keyboard}\n- Headset: {}\n- Mic: {}\n\n</details>\n",
         std::env::consts::OS,
         std::env::consts::ARCH,
         kernel.trim(),
@@ -720,7 +726,7 @@ fn device_card(ui: &mut Ui, p: &Palette, title: &str, status: Color32, add: impl
             });
         });
         ui.add_space(6.0);
-        add(ui);
+        ui.vertical(add); // the columns around it would stretch a wrapped name to the full width
     });
     open
 }
@@ -819,6 +825,7 @@ enum Page {
     Overview,
     Cooler,
     Mouse,
+    Keyboard,
     Headset,
     Mic,
     Settings,
@@ -1182,6 +1189,10 @@ impl eframe::App for App {
                     Page::Mouse => self.mouse(ui, &p, &mut st),
                     #[cfg(not(target_os = "linux"))]
                     Page::Mouse => missing(ui, &p, "Linux only for now", "Mouse support uses libratbag, which is Linux-only.", &[]),
+                    #[cfg(target_os = "linux")]
+                    Page::Keyboard => self.keyboard(ui, &p, &mut st),
+                    #[cfg(not(target_os = "linux"))]
+                    Page::Keyboard => missing(ui, &p, "Linux only for now", "Reading and remapping keyboards is only built for Linux.", &[]),
                     Page::Headset => self.headset(ui, &p, &mut st),
                     Page::Mic => self.mic(ui, &p, &mut st),
                     Page::Settings => self.settings(ui, &p, &mut st),
@@ -1305,10 +1316,15 @@ impl App {
         let mouse_dot = dot(&st.mouse, p);
         #[cfg(not(target_os = "linux"))]
         let mouse_dot = p.sub.gamma_multiply(0.5);
+        #[cfg(target_os = "linux")]
+        let keyboard_dot = keyboard_dot(st, p);
+        #[cfg(not(target_os = "linux"))]
+        let keyboard_dot = mouse_dot;
         let items = [
             (Page::Overview, "🏠", "Overview", None),
             (Page::Cooler, "❄", "Cooler", Some(dot(&st.cooler, p))),
             (Page::Mouse, "🖱", "Mouse", Some(mouse_dot)),
+            (Page::Keyboard, "⌨", "Keyboard", Some(keyboard_dot)),
             (Page::Headset, "🎧", "Headset", Some(dot(&st.headset, p))),
             (Page::Mic, "🎤", "Microphone", Some(dot(&st.mic, p))),
             (Page::Settings, "⚙", "Settings", None),
@@ -1394,8 +1410,27 @@ impl App {
                 go = Some(Page::Mouse);
             }
 
+            // keyboard
+            #[cfg(target_os = "linux")]
+            if device_card(&mut cols[2 % n], p, "Keyboard", keyboard_dot(st, p), |ui| match &st.keyboards {
+                Dev::Ok(all) if all.iter().any(|k| k.connected) => {
+                    let on = || all.iter().filter(|k| k.connected);
+                    match on().find_map(|k| k.battery(&st.batteries)) {
+                        Some(b) => big_number(ui, p, &b.level, "battery", battery_color(p, b.level.trim_end_matches('%').parse().ok())),
+                        None => _ = ui.label(RichText::new("Connected").font(bold(20.0)).color(p.good)),
+                    }
+                    for k in on() {
+                        ui.label(RichText::new(format!("{}  ·  {}", k.name, k.link)).color(p.sub));
+                    }
+                }
+                Dev::Loading => not_found(ui, true, ""),
+                _ => not_found(ui, false, "No keyboard is plugged in"),
+            }) {
+                go = Some(Page::Keyboard);
+            }
+
             // headset
-            let i = 2 % n;
+            let i = 3 % n;
             if device_card(&mut cols[i], p, "Headset", dot(&st.headset, p), |ui| match st.headset.ok() {
                 Some(h) => {
                     let (value, sub, level) = battery_text(&h.battery);
@@ -1412,7 +1447,7 @@ impl App {
             }
 
             // mic
-            let i = 3 % n;
+            let i = 4 % n;
             if device_card(&mut cols[i], p, "Microphone", dot(&st.mic, p), |ui| match &st.mic {
                 Dev::Ok(m) => match &m.gain {
                     Some(g) => {
@@ -2040,6 +2075,86 @@ impl App {
     }
 }
 
+// ------------------------------------------------------------- keyboard
+
+/// Grey, not green, while every keyboard seen so far is unplugged.
+#[cfg(target_os = "linux")]
+fn keyboard_dot(st: &State, p: &Palette) -> Color32 {
+    match &st.keyboards {
+        Dev::Ok(all) if !all.iter().any(|k| k.connected) => p.sub.gamma_multiply(0.5),
+        d => dot(d, p),
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl App {
+    fn keyboard(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
+        use keyboard::KEYS;
+        use workers::KeyboardCmd;
+
+        header(ui, p, "Keyboard", "");
+        card(ui, p, "Keyboards", |ui| match &st.keyboards {
+            Dev::Loading => loading(ui, p),
+            Dev::Missing(why) => {
+                ui.label(RichText::new(why).color(p.sub));
+            }
+            Dev::Ok(all) => {
+                for k in all {
+                    ui.horizontal_wrapped(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.5, if k.connected { p.good } else { p.sub.gamma_multiply(0.5) });
+                        ui.label(RichText::new(&k.name).font(bold(15.0)));
+                        ui.label(RichText::new(if k.connected { k.link } else { "Not connected" }).color(p.sub));
+                        if let Some(b) = k.battery(&st.batteries) {
+                            ui.label(format!("🔋 {}{}", b.level, if b.charging { " ⚡" } else { "" }));
+                        }
+                    });
+                }
+            }
+        });
+
+        // shown without a keyboard too: undoing a change must never depend on us recognizing one
+        card(ui, p, "Change keys", |ui| {
+            let options = match &st.xkb {
+                Dev::Loading => return loading(ui, p),
+                Dev::Missing(why) => {
+                    ui.label(RichText::new(why).color(p.sub));
+                    return;
+                }
+                Dev::Ok(o) => o,
+            };
+            ui.label(RichText::new("Give a key another job. It works at once, on every keyboard, and stays after a restart.").color(p.sub));
+            ui.add_space(6.0);
+            egui::Grid::new("remaps").num_columns(2).spacing([24.0, 10.0]).show(ui, |ui| {
+                for key in &KEYS {
+                    let now = key.current(options);
+                    ui.label(key.name);
+                    ui.add_enabled_ui(key.outside(options).is_none(), |ui| {
+                        egui::ComboBox::from_id_salt(key.name).width(250.0).height(480.0).truncate().selected_text(key.label(now)).show_ui(ui, |ui| {
+                            for to in std::iter::once(None).chain(key.choices.iter().map(|c| Some(c.0))) {
+                                if ui.selectable_label(now == to, key.label(to)).clicked() && now != to {
+                                    let _ = self.w.keyboard.send(KeyboardCmd::Set(key, to));
+                                }
+                            }
+                        });
+                    });
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
+            let changed = options.iter().any(|o| keyboard::ours(o));
+            if ui.add_enabled(changed, egui::Button::new("↺  Put every key back to normal")).clicked() {
+                let _ = self.w.keyboard.send(KeyboardCmd::Reset);
+            }
+            // without a Caps Lock light (1 in 20 people) Rig Hub can't see that it was on
+            if KEYS[0].current(options).is_some_and(keyboard::ours) {
+                ui.label(RichText::new("Stuck in capitals? Put every key back to normal, then press Caps Lock.").small().color(p.sub));
+            }
+            ui.label(RichText::new("Letters, numbers, Enter and Space always stay as they are. Many games read the keys directly and ignore changes.\nKDE keeps these settings, so they work without Rig Hub too: System Settings › Keyboard › Key Bindings.").small().color(p.sub));
+        });
+    }
+}
+
 // -------------------------------------------------------------- headset
 
 impl App {
@@ -2213,7 +2328,7 @@ impl App {
 // -------------------------------------------------------------------- main
 
 /// What `rig-hub` prints for bad flags. Keep in sync with `parse_args` below.
-const USAGE: &str = "usage: rig-hub [--page overview|cooler|mouse|headset|mic|settings] [--screenshot <file>] [--version]";
+const USAGE: &str = "usage: rig-hub [--page overview|cooler|mouse|keyboard|headset|mic|settings] [--screenshot <file>] [--version]";
 
 /// What the command line asks for: run (with an optional start page and screenshot file),
 /// print the version, or print the usage line.
@@ -2231,6 +2346,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Cli {
                 page = match args.next().as_deref() {
                     Some("cooler") => Page::Cooler,
                     Some("mouse") => Page::Mouse,
+                    Some("keyboard") => Page::Keyboard,
                     Some("headset") => Page::Headset,
                     Some("mic") => Page::Mic,
                     Some("settings") => Page::Settings,
@@ -2419,6 +2535,7 @@ mod arg_tests {
         assert_eq!(run(&["--page", "cooler"]).0, Page::Cooler);
         assert_eq!(run(&["--page", "overview"]).0, Page::Overview);
         assert_eq!(run(&["--page", "mouse"]).0, Page::Mouse);
+        assert_eq!(run(&["--page", "keyboard"]).0, Page::Keyboard);
         assert_eq!(run(&["--page", "headset"]).0, Page::Headset);
         assert_eq!(run(&["--page", "settings"]).0, Page::Settings);
         // an unknown page or a missing value falls back to the overview
@@ -2719,6 +2836,7 @@ mod status_tests {
                 name: "G305".into(),
                 level: "57%".into(),
                 charging: true,
+                serial: String::new(),
             }],
             liquid: Some(kraken::Status {
                 liquid_c: Some(31.25),
