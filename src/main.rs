@@ -726,7 +726,7 @@ fn device_card(ui: &mut Ui, p: &Palette, title: &str, status: Color32, add: impl
             });
         });
         ui.add_space(6.0);
-        add(ui);
+        ui.vertical(add); // the columns around it would stretch a wrapped name to the full width
     });
     open
 }
@@ -2130,7 +2130,7 @@ impl App {
                     let now = key.current(options);
                     ui.label(key.name);
                     ui.add_enabled_ui(key.outside(options).is_none(), |ui| {
-                        egui::ComboBox::from_id_salt(key.name).width(280.0).height(480.0).selected_text(key.label(now)).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(key.name).width(250.0).height(480.0).truncate().selected_text(key.label(now)).show_ui(ui, |ui| {
                             for to in std::iter::once(None).chain(key.choices.iter().map(|c| Some(c.0))) {
                                 if ui.selectable_label(now == to, key.label(to)).clicked() && now != to {
                                     let _ = self.w.keyboard.send(KeyboardCmd::Set(key, to));

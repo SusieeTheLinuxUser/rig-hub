@@ -1,6 +1,6 @@
 # Contributing to Rig Hub
 
-Rig Hub is one native Rust app for your mouse, cooler LCD, headset and mic on Linux.
+Rig Hub is one native Rust app for your mouse, keyboard, cooler LCD, headset and mic on Linux.
 
 ## Build and test
 

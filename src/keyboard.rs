@@ -177,7 +177,7 @@ pub static KEYS: [Key; 3] = [
             ("caps:escape", "Escape"),
             ("caps:escape_shifted_capslock", "Escape (with Shift: Caps Lock)"),
             ("ctrl:nocaps", "Ctrl"),
-            ("caps:backspace", "Backspace (holding it may not repeat)"),
+            ("caps:backspace", "Backspace (may not repeat)"),
             ("caps:super", "Windows key (Meta)"),
             ("compose:caps", "Compose (é, ñ, €…)"),
             ("caps:none", "Nothing"),
@@ -352,7 +352,7 @@ mod tests {
     use super::*;
 
     /// One block as the kernel prints it.
-    fn node(bus: &str, name: &str, phys: &str, path: &str, uniq: &str, keys: &str) -> String {
+    pub(super) fn node(bus: &str, name: &str, phys: &str, path: &str, uniq: &str, keys: &str) -> String {
         format!("I: Bus={bus} Vendor=1234 Product=5678 Version=0111\nN: Name=\"{name}\"\nP: Phys={phys}\nS: Sysfs={path}\nU: Uniq={uniq}\nH: Handlers=sysrq kbd leds event4 \nB: PROP=0\nB: EV=120013\nB: KEY={keys}\nB: MSC=10\n")
     }
 
@@ -551,7 +551,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&rc).unwrap(), "[Layout]\nResetOldOptions=true\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
 
+#[cfg(test)]
+mod prop_tests {
+    use super::{tests::node, *};
     use proptest::prelude::*;
 
     proptest! {
