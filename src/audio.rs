@@ -314,6 +314,8 @@ pub struct PowerDevice {
     /// "57%", or a coarse level like "low" for devices that only report one
     pub level: String,
     pub charging: bool,
+    /// the device's serial number or Bluetooth address, "" when it has none
+    pub serial: String,
 }
 
 /// Battery-powered devices UPower knows about (UPS, wireless mice, controllers…) from `upower --dump`.
@@ -351,6 +353,7 @@ pub fn parse_upower(text: &str) -> Vec<PowerDevice> {
                 name: name.to_string(),
                 level,
                 charging: field("state:") == Some("charging"),
+                serial: field("serial:").unwrap_or_default().to_string(),
             })
         })
         .collect()
@@ -668,9 +671,9 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         assert_eq!(
             parse_upower(dump),
             [
-                PowerDevice { name: "Back-UPS ES 650G2".into(), level: "100%".into(), charging: false },
-                PowerDevice { name: "G305".into(), level: "57%".into(), charging: true },
-                PowerDevice { name: "gaming_input_0".into(), level: "low".into(), charging: false },
+                PowerDevice { name: "Back-UPS ES 650G2".into(), level: "100%".into(), charging: false, serial: String::new() },
+                PowerDevice { name: "G305".into(), level: "57%".into(), charging: true, serial: String::new() },
+                PowerDevice { name: "gaming_input_0".into(), level: "low".into(), charging: false, serial: String::new() },
             ]
         );
     }
@@ -728,8 +731,8 @@ Device: /org/freedesktop/UPower/devices/DisplayDevice
         assert_eq!(
             parse_upower(crlf),
             [
-                PowerDevice { name: "ups_a".into(), level: "40%".into(), charging: false },
-                PowerDevice { name: "mouse_b".into(), level: "60%".into(), charging: true },
+                PowerDevice { name: "ups_a".into(), level: "40%".into(), charging: false, serial: String::new() },
+                PowerDevice { name: "mouse_b".into(), level: "60%".into(), charging: true, serial: String::new() },
             ]
         );
     }

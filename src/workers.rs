@@ -307,6 +307,12 @@ pub struct State {
     /// IsActive doesn't follow the mouse's own profile button, so the DPI readouts pick the
     /// profile by this index and fall back to IsActive when it's None
     pub hid_profile: Option<u32>,
+    /// plugged in now, then the ones seen since startup that are gone
+    #[cfg(target_os = "linux")]
+    pub keyboards: Dev<Vec<crate::keyboard::Keyboard>>,
+    /// the XKB options KDE has switched on, remaps among them; Missing = can't change keys here
+    #[cfg(target_os = "linux")]
+    pub xkb: Dev<Vec<String>>,
     pub headset: Dev<audio::Headset>,
     /// per-field counters of the newest stored slider edit: the UI bumps one on every save
     /// and the headset command carries it, so a rejected write reverts the stored value only
@@ -446,6 +452,14 @@ pub enum MouseCmd {
     Activate(zbus::OwnedObjectPath, &'static str),
 }
 
+#[cfg(target_os = "linux")]
+pub enum KeyboardCmd {
+    /// (key, the XKB option with its new job; None = its normal one)
+    Set(&'static crate::keyboard::Key, Option<&'static str>),
+    /// every key back to normal
+    Reset,
+}
+
 /// The new value. If the headset rejects it, the worker puts the last value the headset
 /// confirmed back into settings.
 pub enum HeadsetCmd {
@@ -466,6 +480,8 @@ pub struct Workers {
     pub cooler: Sender<CoolerCmd>,
     #[cfg(target_os = "linux")]
     pub mouse: Sender<MouseCmd>,
+    #[cfg(target_os = "linux")]
+    pub keyboard: Sender<KeyboardCmd>,
     pub headset: Sender<HeadsetCmd>,
     pub mic: Sender<MicCmd>,
 }
@@ -551,6 +567,16 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         },
         mouse,
     );
+    #[cfg(target_os = "linux")]
+    let keyboard = go(
+        "keyboard",
+        &st,
+        &ctx,
+        |s| {
+            s.keyboards = Dev::Missing("The keyboard worker crashed; restarting it.".into());
+        },
+        keyboard,
+    );
     let headset = go(
         "headset",
         &st,
@@ -589,6 +615,8 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         cooler,
         #[cfg(target_os = "linux")]
         mouse,
+        #[cfg(target_os = "linux")]
+        keyboard,
         headset,
         mic,
     }
@@ -1540,6 +1568,56 @@ fn revert_if_latest(s: &mut State, f: HField, seq: u64, v: u32, confirmed: Optio
 fn revert_to_confirmed(f: &mut Option<u32>, v: u32, confirmed: Option<u32>) {
     if *f == Some(v) {
         *f = confirmed;
+    }
+}
+
+// --------------------------------------------------------------- keyboard
+
+#[cfg(target_os = "linux")]
+fn keyboard(st: Shared, ctx: Context, rx: &Receiver<KeyboardCmd>) {
+    use crate::keyboard;
+    let dir = dirs::config_dir().filter(|_| keyboard::can_remap());
+    let mut read_at = None;
+    loop {
+        let before = lock_state(&st).keyboards.ok().cloned().unwrap_or_default();
+        let boards = match keyboard::list(&before) {
+            Ok(k) if k.is_empty() => Dev::Missing("No keyboard is plugged in.".into()),
+            Ok(k) => Dev::Ok(k),
+            Err(e) => Dev::Missing(format!("{e:#}")),
+        };
+        // KDE's own settings page edits the same list, so read it again whenever the file changed
+        let changed_at = dir.as_ref().and_then(|d| d.join("kxkbrc").metadata().ok()?.modified().ok());
+        let options = (read_at != Some(changed_at)).then(|| match &dir {
+            Some(d) => keyboard::options(d).map_or_else(|e| Dev::Missing(format!("{e:#}")), Dev::Ok),
+            None => Dev::Missing("Changing keys needs KDE Plasma 6 on Wayland.".into()),
+        });
+        read_at = Some(changed_at);
+        update(&st, &ctx, |s| {
+            s.keyboards = boards;
+            if let Some(o) = options {
+                s.xkb = o;
+            }
+        });
+
+        let cmd = match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(cmd) => cmd,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let Some(dir) = &dir else { continue };
+        let (r, done) = match cmd {
+            KeyboardCmd::Set(key, to) => {
+                let r = if to.is_some() && key.name == "Caps Lock" && keyboard::caps_lock_on() {
+                    Err(anyhow::anyhow!("Caps Lock is on. Switch it off first, or you'd be stuck in capitals."))
+                } else {
+                    key.set(dir, to)
+                };
+                (r, format!("{}: {}", key.name, key.label(to)))
+            }
+            KeyboardCmd::Reset => (keyboard::reset(dir), "Rig Hub's key changes are undone.".into()),
+        };
+        report(&st, &ctx, r, &done);
+        read_at = None; // show what KDE has now, also after a failure
     }
 }
 
