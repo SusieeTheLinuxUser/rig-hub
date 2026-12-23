@@ -8,7 +8,7 @@ The machine this is written for (from `lsusb`):
 
 | Device | USB id | Today |
 |---|---|---|
-| Corsair K70 CORE RGB | `1b1c:1bfd` | types as a normal keyboard; no remap in Rig Hub |
+| Corsair K70 CORE RGB | `1b1c:1bfd` | status, and a few key remaps through KDE; nothing is sent to it |
 | Corsair HS80 MAX receiver | `1b1c:0a97` | percent, sidetone, auto-off via HeadsetControl; charging and boom mute read here |
 | Logitech G502 SE HERO | `046d:c08b` | already in Rig Hub (ratbagd + HID++) |
 | Blue Yeti | `046d:0ab7` | already in Rig Hub (`amixer`) |

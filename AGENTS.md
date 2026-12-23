@@ -1,39 +1,22 @@
 # AGENTS.md
 
-Handoff notes for coding agents and fresh sessions. Keep this current after meaningful work.
+Rig Hub is one native Rust/egui app for a mouse (via ratbagd), keyboards, an NZXT Kraken cooler (temperatures + LCD), a headset (via HeadsetControl) and a Blue Yeti mic, with a tray icon and a KDE Plasma 6 widget. Linux first; Windows and macOS only get the cooler LCD and the headset. Alpha.
 
-## Branches (since 2026-11-28)
+Keep this file short: only what the next agent would get wrong without it. Delete what's outdated. No progress logs; git and PRs have those.
 
-- `dev` is the default branch. Branch from `origin/dev` and open PRs into `dev` (`gh pr create --base dev`).
-- `main` is prod: `v*` tags on it trigger the release build. A release is a PR from `dev` into `main`, merged with a merge commit.
-- Both branches are protected by the ruleset "Protect dev and prod": no deletion, no force push, changes only through a PR, and CI `test (ubuntu-22.04)`, `test (windows-latest)`, `test (macos-15)` must pass.
-- Nothing else lives on GitHub: delete a feature branch once its PR is merged (`gh pr merge --delete-branch`). Never pass `--delete-branch` on a release PR (`dev` into prod): its head branch is `dev`.
+- License: GPL-3.0-or-later. It must stay GPL: the Kraken LCD code is ported from liquidctl.
+- Scope: keyboards get status and a few safe remaps. RGB lighting stays out; OpenRGB does that.
 
-## What it is
+## Working on X? Read this first
 
-Rig Hub: one native Rust/egui app for a mouse (via ratbagd), keyboards (status from `/proc`, remaps through KDE's own key options), NZXT Kraken cooler (temps + LCD), headset (via HeadsetControl) and Blue Yeti mic (via ALSA `amixer`). Tray icon, KDE Plasma 6 widget, six themes. Linux first; Windows/macOS only get the cooler LCD and headset (see the platform table in `README.md`). Alpha. License GPL-3.0-or-later (Kraken LCD code is ported from liquidctl).
-
-Scope: keyboards get status and a few safe remaps; RGB lighting stays out (OpenRGB does that).
-
-## Layout
-
-| Path | What |
+| Working on | Read |
 |---|---|
-| `CHANGELOG.md` | Keep-a-Changelog release notes (new in 0.1.0-alpha.7) |
-| `src/main.rs` | UI, tray (Overview start page plus one page per device; see "UI structure"), single-instance socket, update-version parsing, KDE widget install, KWin window raise, status file for the widget |
-| `src/workers.rs` | Shared `State`, `Settings` (load/save), one background thread per device (cooler, mouse, keyboard, headset, mic), a `sensors` thread (temps, fans) and a one-shot update check. The UI only reads `State` and sends commands |
-| `src/mouse.rs` | ratbagd over D-Bus (zbus) + live DPI stage from Logitech HID++ (hidapi). Linux only |
-| `src/kraken.rs` | Kraken status (hwmon, Linux) and LCD protocol over USB (nusb/hidapi), ported from liquidctl `kraken3` |
-| `src/audio.rs` | `headsetcontrol`, `amixer`, `upower --dump` parsing |
-| `src/diagram.rs` | Clickable mouse picture, using Piper's artwork from the user's own install |
-| `src/keyboard.rs` | Keyboard list from `/proc/bus/input/devices`; remaps as XKB options in KDE's `kxkbrc`, through `kreadconfig6`/`kwriteconfig6`. Linux only |
-| `src/keys.rs` | evdev key codes ↔ names ↔ egui keys; `captured` records the physical key (evdev codes are positions) |
-| `src/theme.rs` | Color themes |
-| `plasmoid/` | KDE widget (`metadata.json`, `contents/ui/main.qml`). Embedded in the binary with `include_str!` |
-| `assets/` | `rig-hub.svg` (app icon, embedded and shipped in release tarballs), `screenshots/` for the README |
-| `install.sh` | Linux/macOS installer: downloads from `releases/latest`, puts the binary in `~/.local/bin`; on Linux also the icon, a `.desktop` file, and (asks first, with sudo) a udev rule for NZXT USB access |
-| `install.ps1` | Windows installer, same idea (`releases/latest`, x86_64 zip) |
-| `.coderabbit.yaml` | Turns off CodeRabbit's clippy (its sandbox has no libudev, so hidapi won't build) |
+| Kraken temperatures, LCD uploads, the image picker | [docs/cooler.md](docs/cooler.md) |
+| Mouse, ratbagd, HID++, DPI and profiles, the mouse picture | [docs/mouse.md](docs/mouse.md) |
+| Keyboard list, key remaps | [docs/keyboard.md](docs/keyboard.md) |
+| Headset, battery, sidetone, HS80 MAX, mic | [docs/headset.md](docs/headset.md) |
+| UI, sliders, toasts, settings file, tray, single instance, KDE widget, update notice | [docs/app.md](docs/app.md) |
+| New Corsair features (protocol research, sources) | [docs/corsair-plan.md](docs/corsair-plan.md) |
 
 ## Build, test, lint
 
@@ -44,69 +27,75 @@ nice -n 19 env CARGO_BUILD_JOBS=4 cargo test
 nice -n 19 env CARGO_BUILD_JOBS=4 cargo clippy --all-targets -- -D warnings
 ```
 
-Windows (PowerShell has no `nice` or `env`): run the same three as plain `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`.
+- Run all three before a PR. On Windows leave out the `nice … env …` part.
+- CI (`ci.yml`) builds and tests every PR on `ubuntu-22.04`, `windows-latest` and `macos-15`. Clippy runs only on Linux, and any warning fails it.
+- Parsers of outside data (USB replies, command output, `/proc`, settings.json, …) also have `proptest` tests, which try random input, in `mod prop_tests`. The rule: never panic, and odd input reads as "unknown", not as a wrong value. Commit the failing seeds it saves in `proptest-regressions/`; CI replays them.
+- CodeRabbit's clippy is off on purpose (`.coderabbit.yaml`): its sandbox can't build hidapi.
 
-Tests are unit tests for command output parsing, version handling, single-instance behavior, key codes, Kraken math, settings persistence and recovery, and device-setting rollback. The parsers of outside data (HID++ reports, Kraken bucket packets/hwmon, headsetcontrol/amixer/upower output, `/proc/bus/input/devices`, settings.json, the update-tag header, the Piper ini/SVG) also have `proptest` property tests in `mod prop_tests` in each file — the rule is never panic, and odd input reads as "unknown", not a wrong value. `proptest` is a dev-dependency with `default-features = false, features = ["std"]` (no fork/tempfile); failing seeds are saved in `proptest-regressions/` and checked in so CI replays them. Run all three commands before a PR. CI fails on any clippy warning, but clippy runs only on the Linux (ubuntu) job, so only Linux clippy warnings fail CI — see the CI section below.
+Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--version`, and `--screenshot <file>` (saves the window after about 4 s and exits; no tray, no lock).
 
-## CI and releases
+**Starting the app touches the real devices, with `--screenshot` too.** All workers start, saved sidetone and auto-off are sent to the headset if it is on, and on KDE the widget files are updated.
 
-- `.github/workflows/ci.yml`: on push to `main` and every PR. Build + test on `ubuntu-22.04`, `windows-latest`, `macos-15`; clippy on Linux only. (`macos-14` is rejected by GitHub now.)
-- **Dependabot** (`.github/dependabot.yml`): cargo and github-actions run weekly; minor+patch updates are grouped into one PR per ecosystem, majors still get individual PRs.
-- `.github/workflows/release.yml`: on a `v*` tag. Builds 5 archives: `rig-hub-{x86_64,aarch64}-linux.tar.gz`, `rig-hub-{aarch64,x86_64}-macos.tar.gz` (Intel is cross-built on Apple Silicon), `rig-hub-x86_64-windows.zip`.
-- **Version guard:** the first release step fails unless the tag minus `v` equals `version` in `Cargo.toml`. So: bump `Cargo.toml` (and `Cargo.lock`) in a PR, merge, then tag, e.g. `v0.1.0-alpha.5`.
-- Releases are published with `make_latest: true` and **not** marked pre-release, because the installers and the update check use `releases/latest`, which skips pre-releases.
+## Branches
 
-## Update notice
+- `dev` is the default branch. Branch from `origin/dev` and open PRs into `dev` (`gh pr create --base dev`).
+- `main` is prod. A release is a PR from `dev` into `main`, merged with a merge commit.
+- The ruleset "Protect dev and prod" covers both: no deletion, no force push, PRs only, and the three CI `test (…)` jobs must pass.
+- Delete a feature branch once its PR is merged (`gh pr merge --delete-branch`). Never pass `--delete-branch` on a release PR: its head branch is `dev`.
 
-At startup a worker thread runs `curl -sSI --max-time 10 <repo>/releases/latest` and reads the tag from the `location:` redirect header (no GitHub API: it allows only 60 requests/hour). If that tag is newer than `CARGO_PKG_VERSION`, a "⬆ Rig Hub X is out" button shows and opens the release page. Nothing is downloaded. Silent on any failure. Version compare understands `X.Y.Z` plus `-alpha.N` / `-beta.N` / `-rc.N`, anything else counts as "no update". That's why the tag must match `Cargo.toml`: a stale version makes the app say its own release "is out".
+## Releases
 
-## UI structure
+1. Bump the version in `Cargo.toml` and `Cargo.lock`, and add notes to `CHANGELOG.md`, in a PR.
+2. Release PR from `dev` into `main`.
+3. Tag `main`, e.g. `v0.1.0-alpha.5`. `release.yml` then builds the 5 archives (Linux and macOS for x86_64 and aarch64, Windows x86_64).
 
-- Left nav (`nav`, `nav_item`) picks a `Page`: Overview (start page), Cooler, Mouse, Keyboard, Headset, Microphone, Settings. Status dots come from `dot(&Dev, p)`.
-- Overview (`App::overview`) is read-only: one `device_card(ui, p, title, status, |ui| …)` per device, laid out in `fit_columns` columns (2 when wide, 1 when narrow). `device_card` returns true when its "Open" link is clicked. To add a device, add one more `device_card` call there and a page. Every setting stays on the device pages.
-- Shared widgets in `main.rs`: `card` (titled section), `gauge` (270° ring, `frac` 0..=1 or None = unknown), `big_number`, `pill`, `toggle`, `live_slider`, `battery_text`/`battery_color`, `temp_color`/`temp_frac`. Colors come only from the `Palette` (`theme.rs`); `theme::apply` sets corner radius, spacing and hover/selected fills for all six themes.
-- The cooler page shows four gauges (liquid, CPU, pump %, fans %) four across, or 2×2 when narrow.
+- The tag without `v` must equal the version in `Cargo.toml`, or the build stops. With an old version the app would say its own release "is out".
+- Releases are published as "latest" and **not** marked pre-release. The installers and the update notice use `releases/latest`, which skips pre-releases.
+- The update notice only understands `X.Y.Z` plus `-alpha.N`, `-beta.N` or `-rc.N`.
 
-## Gotchas (learned the hard way)
+## Code map
 
-- **headsetcontrol exits 1** with an empty device list when no headset is reachable (e.g. dongle in, headset off). That's normal, not an error: `audio::headset()` skips the exit-status check and parses stdout. 
-- **headsetcontrol exits 0 for a rejected setting** (checked in its 4.0.0 and 4.4.0 source) and prints the reason on stdout; "No supported device found" is on stdout too. So `audio::parse_set_output` counts a setting as taken only when stdout has the "Successfully set …" line. Don't switch setting commands to `-o json`: before 4.4 that also reads every other property back (seconds on some headsets). With two supported headsets plugged in it refuses settings ("Multiple devices, specify with -d").
-- **Headset battery states:** `Off` = the receiver answers but the headset doesn't (`BATTERY_UNAVAILABLE`), `Absent` = no battery object and no `CAP_BATTERY_STATUS` (wired). `usable()` is false only for `Off`: no re-apply and no retries until it is switched on. `Absent` is usable.
-- **Keyboard remaps are KDE settings, never ours to hold:** a remap only switches on an XKB option that xkeyboard-config ships, in `[Layout] Options` of `~/.config/kxkbrc`, written by `kwriteconfig6 --notify` (needs KDE Frameworks 6.11; older ones refuse and write nothing). KWin reloads it live: on `--notify` since Plasma 6.5, before that only on the D-Bus signal that `tell_kwin` sends (both tried, on 6.8.4 and 6.3.6). Don't grab input devices, write own XKB files or need a root daemon: a hang or a broken file there means a keyboard that doesn't type (the ways are compared in the PR that added the page). The first change also sets `ResetOldOptions=true`; without it KDE ignores its own list and uses the environment's `XKB_DEFAULT_OPTIONS`, so `options()` reads those then. KDE's tool drops comments, so the file from before the first change is kept as `~/.config/rig-hub/kxkbrc.before-rig-hub`. The test that writes and undoes runs KDE's real tools on a temp folder and skips itself where they are missing (CI).
-- **A new remap choice:** letters, digits, Enter, Space, Shift and right Alt must never be part of one. Two options on one key can break it (`ctrl:lctrl_meta` plus the Alt/Windows swap loses left Ctrl), so `Key::changed_by` covers every shipped option that touches the key; a row with a foreign one is locked, and nothing here ever removes the foreign one. The current choices were compiled for all layouts and next to every shipped option (`xkbcli compile-keymap`); do the same for a new one. Its name must exist in xkeyboard-config 2.41, because KWin silently ignores unknown names.
-- **Caps Lock guard:** KWin keeps Caps Lock on when the keys change, so while its light is on (`/sys/class/leds/*::capslock`) a Caps Lock change is refused; the user would be stuck in capitals. `grp_led:caps` makes that light show the layout instead, so it locks the Caps Lock row (of the 233 shipped options only it and `caps:shiftlock` change what the light means). About 1 in 20 people has no keyboard with that light; a change is not refused then, so the page says how to get out of capitals.
-- **Keyboard reset goes by option names,** not by who switched them on: every option in `KEYS` goes, also one the user picked in KDE's settings, and also on a locked row. So the way back never depends on a file of ours. Options that are not in `KEYS` stay.
-- **Which input device is a keyboard** (`keyboard::keyboard_node`): mice, joysticks, laptop touchpads and YubiKeys list a full keyboard too. The rule goes by mouse/joystick buttons, lights, node order and name, and was tried on about 1100 device lists from the web. Behind a Logitech receiver only the name tells a mouse from a keyboard with a touchpad. A keyboard it misses only lacks its status line; remaps work for all.
-- **HS80 MAX GETs:** replies don't name the property, so never leave a second answer in the queue. `hs80_get` drains, sends once, skips reports that don't parse until 500 ms passed, and only then sends again.
-- **Headset settings revert on failure:** the slider saves at once (headsetcontrol takes ~170 ms), and `set_or_revert` puts the last value the headset *confirmed* back if it rejects the new one (confirmed values are tracked per field in `State.conf_sidetone`/`conf_idle`, seeded from Settings once at startup so a crashed-and-restarted worker keeps them), but only while that command is still the newest stored edit for the field — every save bumps a per-field counter in `State` (`sidetone_seq`/`idle_seq`) and the command carries it, so a repeated value can't make an older failure revert a newer edit. `Settings.sidetone`/`idle_minutes` are `Option<u32>`: `None` = the user never set it (sliders show 0 / 10 min). A value outside the UI range (sidetone > 128, auto-off > 90) loads as `None`, never clamped: loaded values only fill the UI and seed the confirmed values, so a filtered-out value never reaches the headset; an in-range saved value is re-sent once by `reapply` when the headset is first detected. `live_slider` uses `SliderClamping::Edits` so an out-of-range current value never counts as a change, and debounces keyboard steps (0.4 s after the last one) so a held arrow key sends one value. Its number box goes through `typed_value` (the value whose label is closest to the typed number), because the slider's own number is often an index or a raw step; both it and `rotation_slider` use `update_while_editing(false)`, so a typed number counts once. When the headset reconnects — detected at startup or by a poll that catches it Missing or listed-but-off (a power cycle entirely between two polls is not detected) — the worker re-sends only the values the headset last confirmed (`reapply` reads `State.conf_*`, not `Settings`), so a fresh install never pushes defaults onto the headset and a still-queued edit is re-sent by its own command, not by reapply. The poll deadline (`HEADSET_POLL`, 5 s) is fixed and preserved across command wakeups: `recv_tick` handles a queued command without counting it as a poll, so reapply/re-send retries only run on scheduled polls and a burst of commands can't exhaust the bounded retry budget early. Files written by alpha.6 always hold plain values (defaults included), so after upgrading they load as "set" and are re-sent once — documented in CHANGELOG.md.
-- **HID++ profile switch:** ratbagd's `IsActive` doesn't follow the mouse's profile button. The mouse worker resolves each HID++ profile change to a ratbag profile index (`mouse::resolve_profile_change`, via the delta between two HID++ readings, so it works whether HID++ numbers 0- or 1-based) into `State::hid_profile`, anchored at the previously resolved index (never ratbagd's stale `IsActive`); the (HID++ sample, resolved profile) pair is kept across transient HID++ read failures and invalidated only when the mouse's device path changes or a successful UI profile activation re-baselines (the post-activation baseline is paired via the learned numbering base or the activated index, never IsActive). Limitation: a hardware switch between the initial ratbagd load and the first HID++ sample stores that sample unresolved, so readouts keep ratbagd's active profile until the next change. All DPI readouts pick the profile by it (`Mouse::profile_for`) and fall back to `IsActive` when it's None. In the picker, clicking a profile number always (re)sends the activation — including the pill already shown after a hardware switch, so ratbagd can be reconciled to it — and a DPI stage's "Use now" click is read from the button's own response (`use_now_button` returns the inner response; the enclosing scope only senses hover).
-- **Mouse retry:** if `ratbagd` can't load the mouse (not running, unplugged, plugged in later), the worker tries again every 5 s. With a mouse but no HID++ it rechecks every 30 s, since HID++ read failures are otherwise the only unplug signal. When HID++ opens but its reads keep failing (e.g. Solaar switched onboard profiles off), the reopen backs off 2, 4, 8, 16, then 30 s (`hidpp_backoff`) instead of reloading twice a second. After every mouse command the toast says "Sent to the mouse", not "Saved": ratbagd's `Commit()` always succeeds and writes flash asynchronously (a failure only shows as a later `Resync` signal, which we don't subscribe to), so a second reload ~3 s after the last successful command (`recheck_at`; each success resets it, a failed command does not arm it) picks up what ratbagd actually kept. The button editor refuses to change the profile's only left click (`mouse::only_left_click`). No system D-Bus: retry every 10 s. A command that arrives while the mouse is marked missing is dropped with a "not connected" toast (`not_connected`); the device path is extracted via `mouse_cmd_device` first, so the State guard is released before the toast re-locks it — holding the guard across that call would deadlock the worker and block the UI and all other workers.
-- **Settings** live in `<config dir>/rig-hub/settings.json` and are saved atomically (`write_atomic`: write `.tmp`, fsync, rename). The path is canonicalized first so a symlinked `settings.json` (dotfiles) keeps its target instead of being replaced. Save after releasing the `State` lock. Saving happens when settings drift from the last saved copy (`save_settings_if_changed`): at the end of each UI frame, in the tray loop (`wait_in_tray`, which runs no frames), and once more on Quit from the tray.
-- **Kraken sensors:** the nzxt-kraken3 driver names hwmon differently per model. `kraken::status()` tries name prefixes `kraken` (2023/2024 models, e.g. `kraken2023`, `kraken2024elite`; the prefix also matches the older `nzxt-kraken2` driver's `kraken2`), then `z53` (Kraken Z), then `x53` (X series). Fan channels are mapped by `fanN_label` ("Pump…"/"Fan…"), so kraken2's swapped order reads right and its missing pwm shows as unknown duty; every unreadable/non-finite hwmon value is `None` and renders "–", never 0.0.
-- **Kraken without permission:** hidraw nodes are root-only without a udev rule, but listing devices still works. `Kraken::open` returns `Ok(None)` for "not plugged in" and `Err` for "there but can't open", and the cooler page shows that real error plus the udev hint.
-- **Kraken temps are separate from the LCD:** liquid/pump/fan come from hwmon (world-readable) and live in `State::liquid`, not in `Cooler`. They are read by their own `sensors` thread, because the cooler worker is blocked during a GIF upload. So they show in the tray, widget and cooler page even when the LCD can't be opened, or the model has no LCD (Kraken X53 is only found through hwmon).
-- **HID++ replies:** an error report shifts the bytes by one (`[id, dev, 0x8F|0xFF, feature, function|swid, code]`), so match it on byte 3 = feature and byte 4 = our software id (`mouse::reply`). When HID++ reads stop, the worker clears `dpi_stage` so the UI falls back to ratbagd's active stage instead of showing a stale one.
-- **resvg 0.50+ bbox:** usvg's bbox methods (`abs_bounding_box`, `abs_layer_bounding_box`) return `Option` (empty nodes have none). `src/diagram.rs` skips such boxes (label/hit-rect) instead of unwrapping — don't reintroduce `unwrap`. Since 0.51, `usvg::Tree::from_data` takes a third `&usvg::Resolvers` argument (image hrefs and fonts moved out of `Options`); we pass `Resolvers::default()` (no fonts, same as the old empty fontdb).
-- **LCD images** are opened by content (`kraken::open_image`, `kraken::is_gif`), never by file extension; use these for the preview too. Crop with `kraken::center_square` before resizing, in the preview as well (it runs on the UI thread). `prepared` flattens alpha onto black, because the LCD ignores it.
-- **Kraken LCD buckets:** reuse a slot only when the upload fits; a bad overlap check once wiped other stored screens. GIFs are decoded one frame at a time with decoder limits (512 MiB alloc, 4096 px sides, 600-frame cap), and `prepared` crops to the LCD aspect ratio before resizing so extreme-aspect frames can't allocate a huge intermediate, and an LCD memory wipe is reported back (`Upload.wiped`, set as soon as the liquid-mode switch succeeds — even if a later bucket deletion fails — so the UI forgets the old image instead of claiming it is still shown; the error distinguishes a completed wipe from a partial one). The cooler worker checks the USB bus on every idle tick, so an unplugged cooler drops out of "connected" within ~2 s. The check compares the hidraw path too (`present_in`), so a cooler that came back as a new node between two ticks is reopened. Kraken 2023 (0x300E) refuses LCD uploads up front when the firmware reads back as 2.x or can't be read (`upload_gate`; any other known major, 1.x or a future 3.x, is allowed, matching liquidctl's `_is_2023_fw_version2`; firmware read via [0x10, 0x01] at open, reply [0x11, 0x01] with the version at 0x11..0x14, and a reply shorter than 0x14 bytes counts as unknown, never as version 0): the legacy bucket transfer fails on firmware 2.x and GIFs are unsupported there (liquidctl issue #631); the 2023 Elite (0x300C) and 2024 models are never gated.
-- **LCD pending flag:** `State::lcd_pending` (not the shared `busy` label, which the mouse worker also sets) gates rotation and image picking. The UI sets it when it queues `CoolerCmd::Show`; the cooler worker clears it in the same update that stores the new image/angle, or when it drops the command. `lcd_running` marks the upload the worker has taken, so a worker crash clears `lcd_pending` only for that one, not for an upload still queued. The picker re-checks `pick_action` under the lock before opening the dialog, because its click is consumed one frame after the `uploading` gate was read; while an upload is pending it keeps the request and opens the dialog on a later frame, and with the cooler gone it drops the request with a "not connected" toast instead of staying armed and opening the dialog much later on its own. A dropped LCD command of any kind raises a toast. Around the dialog (open and close, cancel or select) an error toast's timer is refreshed so a failed upload can't expire unseen; a `Show` the worker drops because the cooler is gone, or a failed send, raises an error toast. `toasts()` renders the toast below the busy spinner and marks it `shown` only on a visible paint (`ui.is_visible()`, not the Area sizing pass), restarting `at` on that first display so a toast created while hidden to tray gets a full readable lifetime; it expires only once shown and idle (`toast_expired`); all toast sites go through `set_toast`, which folds a new message into any undisplayed error, or one displayed less than `ERROR_READ` (3 s) ago (refreshing its timer and clearing `shown`, so the added text gets its own full display time), instead of replacing it, so a worker result that arrives before the next frame — or while the picker dialog is still open — can neither hide a prior failure nor be lost itself. Each worker clears only its own `busy` marker.
-- **Settings temp sweep:** `clean_tmp` deletes another pid's `settings.tmp.<pid>` only when it's over a minute old, since a second instance may be mid-save. It also sweeps the full-name pattern (`settings.json.tmp.<pid>`), because the one-time `.bad` copy is written through `write_atomic` and its temp replaces the `.bad` extension.
-- **State lock:** every `State` lock goes through `workers::lock_state`, which recovers from mutex poisoning (`unwrap_or_else(|e| e.into_inner())`). A panic while holding the guard must not panic every other worker and the UI on their next lock; `go`'s restart relies on it.
-- **Private files** (widget status file `rig-hub-status.json`, KWin raise script) go only in `$XDG_RUNTIME_DIR` or an owner-only `~/.cache/rig-hub`, never shared `/tmp`. The widget reads the same path.
-- **Wayland close-to-tray:** winit can't hide a window, so on Linux closing destroys the window while `App`, workers and tray live on; `main()` reruns `eframe::run_native` to reopen. Closing hides to the tray only while a tray host (`org.kde.StatusNotifierWatcher`) owns its name on the session bus (`tray_host_running`, checked at close time): tray-icon's ksni backend builds the icon even with no host, so `tray.is_some()` alone would hide the window into nothing on stock GNOME. Raising the window goes through a KWin script over D-Bus.
-- **Tray menu event handler:** with `tray-icon` 0.27 (muda 0.22), `MenuEvent::set_event_handler` needs an `Arc` closure; `TrayIconEvent::set_event_handler` still accepts a plain closure.
-- **Single instance (Unix only):** an flock on `rig-hub.lock` next to the socket `rig-hub.sock` (runtime dir, or the system temp dir when there's none, e.g. macOS) picks exactly one winner even on a simultaneous double launch; a second launch pokes the first over the socket to show itself and exits — including the lock-contention path, which connects to the socket before returning, so a window hidden in the tray comes back too. A lock file that cannot be opened at all (e.g. a read-only runtime dir) is NOT a running instance: startup then continues without the flock, best effort. Not guaranteed: Windows has no guard, `--screenshot` runs skip it, and a failed bind still starts the app. So don't assume exclusive access to settings or devices.
-- **CLI flags:** `--page overview|cooler|mouse|keyboard|headset|mic|settings` (default `overview`), `--screenshot <file>` (saves the window to an image after ~4 s and exits; no tray, no lock), `--version`. `--page` only applies to a fresh start: a second launch just shows the running window on its current page.
-- **Windows:** the app has no console, so every child process (`headsetcontrol`, `curl`, …) needs `CREATE_NO_WINDOW` or a black window flashes.
-- **KDE widget** is reinstalled into `~/.local/share/plasma/plasmoids/com.susiee.righub` whenever its embedded files change (KDE sessions only). Plasma picks it up after re-adding the widget or restarting Plasma.
+| Path | What |
+|---|---|
+| `src/main.rs` | UI, tray, single instance, update-version parsing, widget install, window raise, status file |
+| `src/workers.rs` | Shared `State`, `Settings`, one background thread per device, a `sensors` thread, the update check |
+| `src/mouse.rs`, `src/diagram.rs`, `src/keys.rs` | ratbagd + HID++, the clickable mouse picture, key codes ↔ names (codes are positions, so `captured` takes the physical key) |
+| `src/kraken.rs` | Kraken sensors (hwmon) and LCD protocol (USB) |
+| `src/audio.rs` | `headsetcontrol`, `amixer`, `upower`, HS80 MAX reads |
+| `src/keyboard.rs` | Keyboard list, remaps through KDE's settings |
+| `src/theme.rs` | Color themes; all colors come from its `Palette` |
+| `plasmoid/` | KDE widget, built into the binary |
+| `assets/` | App icon (built in, and shipped in the Linux and macOS archives), README screenshots |
+| `install.sh`, `install.ps1` | Installers. `install.sh` also offers the udev rule for NZXT coolers (asks first, uses sudo) |
+
+## Don't break a device
+
+- **Kraken LCD:** keep `upload_gate` (it refuses the Kraken 2023 with firmware 2.x or unknown). Reuse a memory slot only when the upload fits; a wrong overlap check once wiped other stored screens.
+- **HS80 MAX:** Rig Hub's own reads never send the software-mode switch (`02 08 01 03 00 02`), never write to a HID collection with another usage, and never leave a second answer in the queue. Replies don't say which property they answer.
+- **Headset:** send only values the user set or the headset confirmed. Never push defaults, and never clamp an out-of-range saved value: it loads as "never set".
+- **Mouse:** never let the user remove the profile's only left click. ratbagd's `Commit()` says OK before the flash is written, so the toast says "Sent to the mouse", not "Saved".
+- **Keyboard:** remaps only switch on KDE's own key options. Never grab an input device, write own XKB files or add a root daemon: a hang there means a keyboard that doesn't type. Letters, digits, Enter, Space, Shift and right Alt are never part of a remap. Leave options that were set outside Rig Hub alone.
+
+## Gotchas that apply everywhere
+
+- **State lock:** the UI only reads `State` and sends commands to the workers. Take the lock with `workers::lock_state`, which survives a panic in another thread. Never hold it during device I/O or slow disk work, or while calling `toast` / `not_connected`: they lock it again, and the whole app hangs.
+- **Unknown is never 0.** An unreadable value is `None` and shows as "–" or "unknown". A fake 0 looks real and sets off warnings.
+- **No silent failures:** a command that is dropped or refused raises a toast, always through `set_toast` so it can't hide an earlier error.
+- **`busy` is shared by the workers:** clear only your own marker. For LCD uploads check `lcd_pending`.
+- **A second instance is possible.** Windows has no guard, `--screenshot` skips it, and on Unix it is best effort. Don't assume exclusive access to settings or devices.
+- **Files:** write through `write_atomic`. Private files go only in `private_dir()`, never in shared `/tmp`.
+- **Windows:** start programs with `audio::command` (it sets `CREATE_NO_WINDOW`), or a black window flashes.
+- **Tray:** on Wayland closing destroys the window while the app lives on, and no frames run in the tray. Work that must go on there can't sit in the UI code.
 
 ## Only verifiable on real hardware
 
-Unit tests and CI can't cover these; test by hand and say so in the PR:
+Unit tests and CI can't cover these. They need a hand test; say in the PR what was and wasn't tried. The steps are under "Check by hand" in each doc.
 
-- Mouse remapping, DPI stages, profiles, DPI pop-up, unplug/replug recovery (dev rig: Logitech G502 HERO). On the G502, check that a hardware profile switch moves `State::hid_profile` by the same number of profiles as the HID++ reading (the delta in `mouse::resolve_profile_change` is base-independent; the raw-number fallback assumes HID++ matches ratbag's `Index`).
-- Kraken temps/RPM and LCD upload, rotation, brightness (dev rig: Kraken Elite 2024, hwmon `kraken2024elite`). Kraken Z and Windows/macOS LCD are untested. The 2023 models (0x300C/0x300E) were added to the LCD model table from liquidctl's match table — liquidctl marks the 2023 Elite "(broken)", so its LCD needs a hand test too. The old nzxt-kraken2 driver (X42-X72) has swapped fan labels and no pwm; the label-based mapping is unit-tested but not hardware-tested.
-- Headset battery, charging, and boom mute (HS80 MAX: plug and unplug the USB-C cable and check the card says "charging" then "on battery"; flip the boom up and down and check the card says "Mic muted" only while it is up; the percent still comes from headsetcontrol), sidetone, auto-off, low-battery warning, and the sidetone/auto-off re-apply on reconnect (dev rig: Corsair HS80 MAX, receiver 1b1c:0a97). The charge read is one GET of Bragi property 0x10, then a GET of property 0xa6 for mute, on the same open, preferring usage page 0xFF42 usage 0x0001. Each GET skips replies that are not the flag it asked for for 500 ms and is then sent once more. Mute accepts only byte 4 equal to 0 or 1 (high byte 0); anything else stays hidden. If hidapi reports no usage page, the open falls back to USB interface 4 without checking usage, so those GETs are not verified as FF42/0001. It does not send the software-mode switch. Needs HeadsetControl >= 4.0.0 or the receiver is "not found" and the reads never run.
-- Mic mute sync, gain, monitoring (Blue Yeti).
-- Keyboard page: the real keyboard is listed with its link and the mouse and joystick are not (dev rig: Corsair K70 CORE RGB over USB), unplug/replug shows "Not connected" and back, battery of a wireless keyboard. A remap works live, on the lock screen and after a new login; the reset button works with the mouse alone; with Caps Lock on, a Caps Lock change is refused.
-- Tray, KDE widget, and window raise on KDE Plasma 6 Wayland.
+| Part | Dev rig |
+|---|---|
+| Mouse: remaps, DPI, profiles, unplug and replug | Logitech G502 HERO |
+| Cooler: readings, LCD upload, rotation, brightness | Kraken Elite 2024 (Kraken Z, the 2023 models and LCD on Windows/macOS are untested) |
+| Headset: battery, charging, boom mute, sidetone, auto-off, reconnect | Corsair HS80 MAX |
+| Mic: mute sync, gain, monitoring | Blue Yeti |
+| Keyboard: list, live remap, lock screen, new login, reset | Corsair K70 CORE RGB |
+| Tray, widget, window raise | KDE Plasma 6 Wayland |
