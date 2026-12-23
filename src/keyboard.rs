@@ -290,7 +290,9 @@ fn run(c: &mut Command) -> Result<String> {
     let tool = c.get_program().to_string_lossy().into_owned();
     let out = c.output().with_context(|| format!("{tool} not found"))?;
     if !out.status.success() {
-        bail!("{tool}: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let why = String::from_utf8_lossy(&out.stderr);
+        // the writer says nothing at all about a read-only file (e.g. on NixOS)
+        bail!("{tool}: {}", if why.trim().is_empty() { "~/.config/kxkbrc is read-only" } else { why.trim() });
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -542,6 +544,13 @@ mod tests {
         std::fs::write(&rc, theirs).unwrap();
         assert!(KEYS[0].set(&dir, Some("caps:escape")).is_err() && KEYS[0].set(&dir, None).is_err());
         reset(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), theirs);
+
+        let mut locked = rc.metadata().unwrap().permissions();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&rc, locked).unwrap();
+        let error = KEYS[2].set(&dir, Some("compose:menu")).unwrap_err().to_string();
+        assert!(error.contains("read-only"), "{error}");
         assert_eq!(std::fs::read_to_string(&rc).unwrap(), theirs);
 
         // no file at all, then back to normal: nothing left but the harmless switch
