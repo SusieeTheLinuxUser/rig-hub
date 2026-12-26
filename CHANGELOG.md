@@ -34,6 +34,26 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Fixed
 
+- Recording a mouse button key on an ISO keyboard now stores the 102nd key (left of Z)
+  instead of the other backslash, or nothing. A physical key egui cannot name is no
+  longer replaced by the logical key.
+- HID++ replies must match the requested function, so a late profile reply cannot be
+  taken as the DPI stage (and the other way round).
+- A GIF with no frames is refused instead of uploading an empty LCD image. A short
+  Kraken HID reply is ignored instead of reading leftover or zero bytes as brightness
+  or an empty memory slot.
+- A failed LCD info read shows brightness as "–" instead of 100%. A mouse command no
+  longer clears the LCD upload spinner.
+- Overview cards show the real missing reason (HeadsetControl error, ratbagd, …)
+  instead of a generic "Needs HeadsetControl". The KDE widget shows charging with ⚡.
+- Clicking another page after typing a slider value keeps that value. A mic mute
+  click flips at once so a second click toggles back. Settings save while the window
+  sits in the tray on Windows and macOS.
+- Headset reconnect still re-sends confirmed sidetone and auto-off. A failed LCD
+  info read retries while the cooler stays plugged in.
+- The Windows installer (`irm … | iex`) no longer leaves `$ErrorActionPreference` and
+  its variables in the caller's session.
+
 - Typing a number past every label into a slider's box (a long paste, or one so big it
   parses to infinity) no longer selects the slider's minimum and sends it to the device
   (lowest DPI, or brightness 0 = a black LCD). The typed number is clamped into the

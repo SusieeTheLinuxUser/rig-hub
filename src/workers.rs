@@ -274,7 +274,8 @@ impl<T> Dev<T> {
 
 pub struct Cooler {
     pub name: &'static str,
-    pub brightness: u8,
+    /// None = lcd_info failed; the slider must not invent 100%
+    pub brightness: Option<u8>,
 }
 
 pub struct Mic {
@@ -328,6 +329,10 @@ pub struct State {
     /// everything else with a battery, from UPower
     pub batteries: Vec<audio::PowerDevice>,
     pub mic: Dev<Mic>,
+    /// optimistic mute the UI already showed; polls must not overwrite it until amixer finishes
+    pub mic_mute_pending: Option<bool>,
+    /// newest mute click; an older mic_done must not clear mic_mute_pending
+    pub mic_mute_seq: u64,
     pub busy: Option<&'static str>,
     /// an LCD image/rotation upload is queued or running. Set by the UI when it sends one,
     /// cleared by the cooler worker in the same update that stores the result, so rotation
@@ -447,9 +452,16 @@ pub enum CoolerCmd {
 
 #[cfg(target_os = "linux")]
 pub enum MouseCmd {
-    Action(zbus::OwnedObjectPath, crate::mouse::Action),
-    Dpi(crate::mouse::Resolution, u32),
-    Activate(zbus::OwnedObjectPath, &'static str),
+    Action(String, zbus::OwnedObjectPath, crate::mouse::Action),
+    Dpi(String, crate::mouse::Resolution, u32),
+    Activate(String, zbus::OwnedObjectPath, &'static str),
+}
+
+#[cfg(target_os = "linux")]
+fn mouse_cmd_model(cmd: &MouseCmd) -> &str {
+    match cmd {
+        MouseCmd::Action(model, ..) | MouseCmd::Dpi(model, ..) | MouseCmd::Activate(model, ..) => model,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -473,6 +485,8 @@ pub struct MicCmd {
     pub control: &'static str,
     pub direction: &'static str,
     pub value: String,
+    /// mute clicks only: the newest click's number, so an older command cannot clear a later pending mute
+    pub seq: u64,
 }
 
 #[derive(Clone)]
@@ -562,7 +576,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
             s.dpi_stage = None; // the next mouse may not report one
             s.hid_profile = None;
             if s.busy == Some(MOUSE_BUSY) {
-                s.busy = None;
+                s.busy = s.lcd_running.then_some(LCD_BUSY);
             }
         },
         mouse,
@@ -592,6 +606,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         &ctx,
         |s| {
             s.mic = Dev::Missing("The microphone worker crashed; restarting it.".into());
+            s.mic_mute_pending = None;
         },
         mic,
     );
@@ -628,7 +643,7 @@ fn check_update(st: Shared, ctx: Context) {
     // audio::command also sets CREATE_NO_WINDOW on Windows, so no black window flashes
     let mut curl = audio::command("curl");
     curl.args(["-sSI", "--max-time", "10"]).arg(format!("{}/releases/latest", crate::REPO));
-    let Ok(out) = curl.output() else {
+    let Ok(out) = audio::output_with_timeout(curl, Duration::from_secs(15)) else {
         return;
     };
     let headers = String::from_utf8_lossy(&out.stdout);
@@ -675,7 +690,7 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             let dev = match &kraken {
                 Some(k) => Dev::Ok(Cooler {
                     name: k.name,
-                    brightness: k.lcd_info().map(|i| i.0).unwrap_or(100),
+                    brightness: k.lcd_info().ok().map(|i| i.0),
                 }),
                 None => Dev::Missing(why),
             };
@@ -692,6 +707,16 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                 };
                 if gone {
                     kraken = None; // reopen (and mark Missing) on the next round
+                } else if let Some(k) = &kraken
+                    && matches!(&lock_state(&st).cooler, Dev::Ok(c) if c.brightness.is_none())
+                    && let Ok((b, _)) = k.lcd_info()
+                {
+                    // a transient lcd_info failure must not hide the slider until reopen
+                    update(&st, &ctx, |s| {
+                        if let Dev::Ok(c) = &mut s.cooler {
+                            c.brightness = Some(b);
+                        }
+                    });
                 }
                 continue;
             }
@@ -714,7 +739,11 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             }
             CoolerCmd::Show(path, angle) => {
                 update(&st, &ctx, |s| {
-                    s.busy = Some(LCD_BUSY);
+                    // don't steal the mouse marker: the spinner can wait, a stolen
+                    // LCD_BUSY would vanish when the mouse command finishes
+                    if s.busy.is_none() || s.busy == Some(LCD_BUSY) {
+                        s.busy = Some(LCD_BUSY);
+                    }
                     s.lcd_running = true;
                 });
                 let up = if kraken::is_gif(&path) { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
@@ -757,7 +786,7 @@ fn brightness_done(st: &mut State, r: &anyhow::Result<()>, pct: u8) {
     if r.is_ok()
         && let Dev::Ok(c) = &mut st.cooler
     {
-        c.brightness = pct;
+        c.brightness = Some(pct);
     }
 }
 
@@ -795,12 +824,47 @@ fn cant_open(e: &anyhow::Error) -> String {
 
 // ------------------------------------------------------------------ mouse
 
-/// The device path a mouse command must commit to. The State guard is dropped before
-/// returning — never hold it across `not_connected`, which re-locks State (that deadlocks
-/// the worker and blocks the UI and every other worker).
+/// Check the current profile just before writing. Two remaps can both pass the UI's
+/// left-click check while the first is still queued. Release State before I/O or a toast.
 #[cfg(target_os = "linux")]
-fn mouse_cmd_device(st: &Shared) -> Option<zbus::OwnedObjectPath> {
-    lock_state(st).mouse.ok().map(|m| m.path.clone())
+fn mouse_cmd_device(st: &Shared, cmd: &MouseCmd) -> anyhow::Result<zbus::OwnedObjectPath> {
+    use crate::mouse::{Action, only_left_click};
+    let s = lock_state(st);
+    let m = s
+        .mouse
+        .ok()
+        .ok_or_else(|| anyhow::anyhow!("Mouse is not connected; the command was dropped."))?;
+    if m.model != mouse_cmd_model(cmd) {
+        anyhow::bail!("That mouse is no longer connected; the command was dropped.");
+    }
+    match cmd {
+        MouseCmd::Action(_, path, action) => {
+            let (profile, button) = m
+                .profiles
+                .iter()
+                .find_map(|p| p.buttons.iter().find(|b| &b.path == path).map(|b| (p, b)))
+                .ok_or_else(|| anyhow::anyhow!("That mouse button is no longer available."))?;
+            let clicks = profile.buttons.iter().filter(|b| b.action == Action::Button(1)).count();
+            if *action != Action::Button(1) && only_left_click(&button.action, clicks) {
+                anyhow::bail!("That button is now the only left click on this profile.");
+            }
+        }
+        MouseCmd::Dpi(_, res, _) => {
+            if !m.profiles.iter().any(|p| p.resolutions.iter().any(|r| r.path == res.path)) {
+                anyhow::bail!("That DPI stage is no longer available.");
+            }
+        }
+        MouseCmd::Activate(_, path, iface) => {
+            if !m
+                .profiles
+                .iter()
+                .any(|p| &p.path == path || p.resolutions.iter().any(|r| &r.path == path))
+            {
+                anyhow::bail!("That mouse {iface} is no longer available.");
+            }
+        }
+    }
+    Ok(m.path.clone())
 }
 
 #[cfg(target_os = "linux")]
@@ -869,26 +933,43 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
 
         match rx.recv_timeout(Duration::from_millis(400)) {
             Ok(cmd) => {
-                // extract the owned path first: the State guard must be dropped before
-                // not_connected re-locks it — a guard held across the match deadlocks
-                // the worker and blocks the UI and every other worker
-                let device = mouse_cmd_device(&st);
-                let Some(device) = device else {
-                    not_connected(&st, &ctx, "Mouse");
-                    continue;
+                let device = match mouse_cmd_device(&st, &cmd) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        toast(&st, &ctx, e.to_string(), true);
+                        continue;
+                    }
                 };
-                update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
+                match rb.current_device() {
+                    Ok((path, model)) if path == device && model == mouse_cmd_model(&cmd) => {}
+                    Ok(_) => {
+                        toast(&st, &ctx, "That mouse is no longer connected; the command was dropped.", true);
+                        reload = true;
+                        continue;
+                    }
+                    Err(e) => {
+                        toast(&st, &ctx, format!("{e:#}"), true);
+                        reload = true;
+                        continue;
+                    }
+                }
+                update(&st, &ctx, |s| {
+                    if s.busy.is_none() || s.busy == Some(MOUSE_BUSY) {
+                        s.busy = Some(MOUSE_BUSY);
+                    }
+                });
                 let r = match &cmd {
-                    MouseCmd::Action(button, action) => rb.set_action(button, action),
-                    MouseCmd::Dpi(res, dpi) => rb.set_dpi(res, *dpi),
-                    MouseCmd::Activate(path, iface) => rb.set_active(path, iface),
+                    MouseCmd::Action(_, button, action) => rb.set_action(button, action),
+                    MouseCmd::Dpi(_, res, dpi) => rb.set_dpi(res, *dpi),
+                    MouseCmd::Activate(_, path, iface) => rb.set_active(path, iface),
                     };
                 let r = r.and_then(|()| rb.commit(&device));
                 let ok = r.is_ok();
                 update(&st, &ctx, |s| {
-                    // only our own marker: an LCD upload may have set it meanwhile
+                    // only our own marker: an LCD upload may have set it meanwhile.
+                    // if the upload started while we owned busy, hand the spinner over
                     if s.busy == Some(MOUSE_BUSY) {
-                        s.busy = None;
+                        s.busy = s.lcd_running.then_some(LCD_BUSY);
                     }
                     mouse_done(s, &r, &cmd);
                 });
@@ -904,7 +985,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 if rebaseline_after_command(&cmd, ok) {
                     // the activated ratbag index pairs the first post-activation HID++ reading
                     let activated = match &cmd {
-                        MouseCmd::Activate(path, _) => lock_state(&st)
+                        MouseCmd::Activate(_, path, _) => lock_state(&st)
                             .mouse
                             .ok()
                             .and_then(|m| m.profiles.iter().find(|p| &p.path == path).map(|p| p.index)),
@@ -991,7 +1072,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
 /// the still-correct `hid_profile` instead of skipping the change.
 #[cfg(target_os = "linux")]
 fn rebaseline_after_command(cmd: &MouseCmd, ok: bool) -> bool {
-    ok && matches!(cmd, MouseCmd::Activate(_, "Profile"))
+    ok && matches!(cmd, MouseCmd::Activate(_, _, "Profile"))
 }
 
 /// Resolve a changed HID++ profile reading to a ratbag profile index, anchored at the
@@ -1224,7 +1305,7 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
     }
     let Dev::Ok(m) = &mut st.mouse else { return };
     match cmd {
-        MouseCmd::Action(path, action) => {
+        MouseCmd::Action(_, path, action) => {
             for p in &mut m.profiles {
                 for b in &mut p.buttons {
                     if b.path == *path {
@@ -1233,7 +1314,7 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
                 }
             }
         }
-        MouseCmd::Dpi(res, dpi) => {
+        MouseCmd::Dpi(_, res, dpi) => {
             for p in &mut m.profiles {
                 for x in &mut p.resolutions {
                     if x.path == res.path {
@@ -1242,7 +1323,7 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
                 }
             }
         }
-        MouseCmd::Activate(_, "Profile") => {
+        MouseCmd::Activate(_, _, "Profile") => {
             // ratbagd follows a UI activation, so its IsActive is the new profile now; drop
             // the HID++ override until the next HID++ reading, because it still points at
             // the profile we just left
@@ -1397,7 +1478,16 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 // must not fire them again immediately — the headset may not take writes yet
                 let came = came_back(was_ok, was_off, &dev);
                 if came {
-                    resend = reapply(&st, &ctx).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
+                    // State.headset is still the previous poll (Loading at startup): use the
+                    // headset that just became usable, or reapply skips every confirmed value
+                    let caps = match &dev {
+                        Dev::Ok(h) => (h.sidetone, h.inactive_time),
+                        _ => (false, false),
+                    };
+                    resend = reapply_with(&st, &ctx, audio::headset_set, caps)
+                        .into_iter()
+                        .map(|(f, v, n)| (f, v, n, 1))
+                        .collect();
                 }
                 // bounded retry of failed re-sends on later live polls while the headset stays
                 // connected; a later detected reconnect restarts the count via came above
@@ -1407,13 +1497,16 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 was_ok = matches!(&dev, Dev::Ok(_));
                 was_off = matches!(&dev, Dev::Ok(h) if h.battery == audio::Battery::Off);
                 if let Dev::Ok(h) = &dev {
-                    let (notify_low, new_warned) = battery_warn(&h.battery, warned);
-                    warned = new_warned;
-                    if notify_low
-                        && let audio::Battery::Level(p) = h.battery
-                        && lock_state(&st).settings.notify_battery
-                    {
-                        notify("Headset battery low", &format!("{} is at {p}%", h.name));
+                    if lock_state(&st).settings.notify_battery {
+                        let (notify_low, new_warned) = battery_warn(&h.battery, warned);
+                        warned = new_warned;
+                        if notify_low && let audio::Battery::Level(p) = h.battery {
+                            notify("Headset battery low", &format!("{} is at {p}%", h.name));
+                        }
+                    } else {
+                        // turning the warning off must not consume the "already warned" flag:
+                        // turning it back on while still low should warn on the next poll
+                        warned = false;
                     }
                 }
                 let batteries = audio::batteries();
@@ -1461,23 +1554,24 @@ fn reapply_list(s: &State) -> Vec<(&'static str, u32, &'static str)> {
     v
 }
 
-/// Re-send the last confirmed sidetone/auto-off to a headset that just (re)appeared.
-/// Returns the entries that failed, for the bounded retry on later polls.
-fn reapply(st: &Shared, ctx: &Context) -> Vec<(&'static str, u32, &'static str)> {
-    reapply_with(st, ctx, audio::headset_set)
-}
-
 /// The todo list is computed under the lock and the lock released before any device I/O:
 /// holding it across the loop would stall the UI during each write and deadlock the worker
 /// on the first failed re-send, when `toast` locks the same mutex. Returns the failed entries.
+/// `caps` is the headset that just became usable, not `State.headset` (still the previous poll).
 fn reapply_with(
     st: &Shared,
     ctx: &Context,
     set: impl Fn(&str, u32) -> anyhow::Result<()>,
+    caps: (bool, bool),
 ) -> Vec<(&'static str, u32, &'static str)> {
     let todo = reapply_list(&lock_state(st));
+    let (sidetone, idle) = caps;
     let mut failed = Vec::new();
     for (flag, value, name) in todo {
+        // a headset that cannot do sidetone or auto-off must not get the previous one's values
+        if (flag == "-s" && !sidetone) || (flag == "-i" && !idle) {
+            continue;
+        }
         if let Err(e) = set(flag, value) {
             toast(st, ctx, format!("Headset: couldn't re-apply {name}: {e:#}"), true);
             failed.push((flag, value, name));
@@ -1637,7 +1731,16 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
             None => Dev::Missing("No Blue Yeti found.".into()),
         };
         let card = dev.ok().map(|m| m.card.clone());
-        update(&st, &ctx, |s| s.mic = dev);
+        update(&st, &ctx, |s| {
+            let pending = s.mic_mute_pending;
+            s.mic = dev;
+            if let Some(want) = pending
+                && let Dev::Ok(m) = &mut s.mic
+                && let Some(g) = &mut m.gain
+            {
+                g.on = want;
+            }
+        });
 
         // short poll: the mute button on the mic flips the capture switch
         match rx.recv_timeout(Duration::from_secs(3)) {
@@ -1650,7 +1753,10 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
                             toast(&st, &ctx, format!("Mic: {e:#}"), true);
                         }
                     }
-                    None => not_connected(&st, &ctx, "Mic"),
+                    None => {
+                        update(&st, &ctx, |s| drop_mic_cmd(s, &cmd));
+                        not_connected(&st, &ctx, "Mic");
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -1661,8 +1767,40 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
 
 /// The Yeti's controls change in `State` only when amixer took the value; the UI reads
 /// `State`, so it never shows a switch or level the mic refused.
+/// A mute click whose command never reached amixer must not keep overriding later polls.
+/// An older dropped click must not clear a newer pending one.
+fn drop_mic_cmd(st: &mut State, cmd: &MicCmd) {
+    let mute = matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap"));
+    if mute && cmd.seq == st.mic_mute_seq {
+        st.mic_mute_pending = None;
+    }
+}
+
 fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
-    if r.is_err() {
+    let mute = matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap"));
+    if mute && cmd.seq != st.mic_mute_seq {
+        // an older click finished after a newer one: keep showing the newer intent
+        if let Some(want) = st.mic_mute_pending
+            && let Dev::Ok(m) = &mut st.mic
+            && let Some(g) = &mut m.gain
+        {
+            g.on = want;
+        }
+        return;
+    }
+    if mute {
+        let pending = st.mic_mute_pending.take();
+        if r.is_err() {
+            // the click already flipped the switch; put it back if amixer refused
+            if let Some(want) = pending
+                && let Dev::Ok(m) = &mut st.mic
+                && let Some(g) = &mut m.gain
+            {
+                g.on = !want;
+            }
+            return;
+        }
+    } else if r.is_err() {
         return;
     }
     let Dev::Ok(m) = &mut st.mic else { return };
@@ -1945,11 +2083,19 @@ mod tests {
 
     #[test]
     fn a_failed_reapply_toasts_and_never_holds_the_lock_across_device_io() {
-        let st: Shared = Arc::new(Mutex::new(State::new(Settings {
+        let mut state = State::new(Settings {
             sidetone: Some(64),
             idle_minutes: Some(30),
             ..Default::default()
-        })));
+        });
+        state.headset = Dev::Ok(audio::Headset {
+            name: "HS80".into(),
+            battery: audio::Battery::Level(80),
+            sidetone: true,
+            inactive_time: true,
+            mic_muted: None,
+        });
+        let st: Shared = Arc::new(Mutex::new(state));
         let ctx = Context::default();
         // run reapply on a thread with a timeout: if the todo list were computed in the for
         // head, the guard would live across the loop and the first failed re-send would
@@ -1957,12 +2103,25 @@ mod tests {
         let (done_tx, done_rx) = channel();
         let (st2, ctx2) = (st.clone(), ctx.clone());
         let failed = std::thread::spawn(move || {
-            let failed = reapply_with(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")));
+            let failed = reapply_with(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")), (true, true));
             let _ = done_tx.send(());
             failed
         });
         assert!(done_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "reapply deadlocked on the state lock");
         let failed = failed.join().unwrap();
+        // startup: State.headset is still Loading, but the freshly polled headset can take both
+        let loading: Shared = Arc::new(Mutex::new(State::new(Settings {
+            sidetone: Some(64),
+            idle_minutes: Some(30),
+            ..Default::default()
+        })));
+        let sent = std::cell::RefCell::new(Vec::new());
+        let none_failed = reapply_with(&loading, &Context::default(), |flag, _| {
+            sent.borrow_mut().push(flag.to_string());
+            Ok(())
+        }, (true, true));
+        assert!(none_failed.is_empty());
+        assert_eq!(*sent.borrow(), vec!["-s".to_string(), "-i".to_string()]);
         let s = lock_state(&st);
         let t = s.toast.as_ref().expect("a failed re-send must raise an error toast");
         assert!(t.error);
@@ -2300,13 +2459,13 @@ mod tests {
 
     #[test]
     fn brightness_sticks_only_when_the_device_takes_it() {
-        let mut st = State { cooler: Dev::Ok(Cooler { name: "Kraken Elite", brightness: 30 }), ..Default::default() };
+        let mut st = State { cooler: Dev::Ok(Cooler { name: "Kraken Elite", brightness: Some(30) }), ..Default::default() };
         // refused: the slider keeps the value the cooler still runs at
         brightness_done(&mut st, &Err(anyhow::anyhow!("unplugged")), 80);
-        assert!(st.cooler.ok().unwrap().brightness == 30, "a refused brightness must not move the slider");
+        assert!(st.cooler.ok().unwrap().brightness == Some(30), "a refused brightness must not move the slider");
         // accepted: now it moves
         brightness_done(&mut st, &Ok(()), 80);
-        assert!(st.cooler.ok().unwrap().brightness == 80);
+        assert!(st.cooler.ok().unwrap().brightness == Some(80));
     }
 
     #[test]
@@ -2322,19 +2481,87 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn queued_remaps_cannot_remove_the_last_left_click() {
+        use crate::mouse::{Action, Button, Mouse, Profile};
+        let button = |index| Button {
+            path: format!("/p0/b{index}").try_into().unwrap(),
+            index, action: Action::Button(1), types: vec![],
+        };
+        let buttons = vec![button(0), button(1)];
+        // Both pass the editor check while the first write is waiting on ratbagd.
+        let first = MouseCmd::Action("g502".into(), buttons[0].path.clone(), Action::Button(2));
+        let next = MouseCmd::Action("g502".into(), buttons[1].path.clone(), Action::Button(3));
+        let profile = Profile { path: "/p0".try_into().unwrap(), index: 0, active: true, resolutions: vec![], buttons };
+        let mouse = Mouse { path: "/d0".try_into().unwrap(), name: "G502".into(), model: "g502".into(), profiles: vec![profile] };
+        let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(mouse), ..Default::default() }));
+        assert!(mouse_cmd_device(&st, &first).is_ok());
+        assert!(mouse_cmd_device(&st, &next).is_ok());
+        mouse_done(&mut lock_state(&st), &Ok(()), &first);
+        assert!(mouse_cmd_device(&st, &next).is_err());
+        assert!(st.try_lock().is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn queued_commands_from_an_unplugged_mouse_are_rejected() {
+        use crate::mouse::{Mouse, Profile, Resolution};
+        let dev0: zbus::OwnedObjectPath = "/org/ratbag/device0".try_into().unwrap();
+        let prof0: zbus::OwnedObjectPath = "/org/ratbag/device0/p0".try_into().unwrap();
+        let res0: zbus::OwnedObjectPath = "/org/ratbag/device0/p0/r0".try_into().unwrap();
+        let old_prof: zbus::OwnedObjectPath = "/org/ratbag/device9/p0".try_into().unwrap();
+        let old_res = Resolution {
+            path: "/org/ratbag/device9/p0/r0".try_into().unwrap(),
+            index: 0, dpi: 800, pair: false, allowed: vec![800, 1600], active: true, default: true,
+        };
+        let cur_res = Resolution { path: res0, ..old_res.clone() };
+        let profile = Profile { path: prof0.clone(), index: 0, active: true, resolutions: vec![cur_res], buttons: vec![] };
+        let mouse = Mouse { path: dev0, name: "G502".into(), model: "g502".into(), profiles: vec![profile] };
+        let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(mouse), ..Default::default() }));
+        assert!(mouse_cmd_device(&st, &MouseCmd::Dpi("g502".into(), old_res, 1600)).is_err());
+        assert!(mouse_cmd_device(&st, &MouseCmd::Activate("g502".into(), old_prof, "Profile")).is_err());
+        assert!(mouse_cmd_device(&st, &MouseCmd::Activate("g502".into(), prof0, "Profile")).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_queued_command_is_refused_when_another_mouse_reused_the_same_paths() {
+        use crate::mouse::{Mouse, Profile, Resolution};
+        let path: zbus::OwnedObjectPath = "/org/freedesktop/ratbag1/device/hidraw0".try_into().unwrap();
+        let prof: zbus::OwnedObjectPath = "/org/freedesktop/ratbag1/device/hidraw0/p0".try_into().unwrap();
+        let res = Resolution {
+            path: "/org/freedesktop/ratbag1/device/hidraw0/p0/r0".try_into().unwrap(),
+            index: 0, dpi: 800, pair: false, allowed: vec![800, 1600], active: true, default: true,
+        };
+        let profile = Profile { path: prof, index: 0, active: true, resolutions: vec![res.clone()], buttons: vec![] };
+        let mouse_b = Mouse { path, name: "Other".into(), model: "usb:1234:0001:0".into(), profiles: vec![profile] };
+        let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(mouse_b), ..Default::default() }));
+        assert!(mouse_cmd_device(&st, &MouseCmd::Dpi("usb:046d:c08b:0".into(), res, 1600)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn extracting_the_mouse_command_device_never_holds_the_state_lock() {
         use crate::mouse::Mouse;
         // with a mouse: the command's commit path; without: None and the caller drops the
         // command with a toast — which re-locks State, so the guard must already be gone
         let dev0: zbus::OwnedObjectPath = "/org/ratbag/device0".try_into().unwrap();
-        let m = Mouse { path: dev0.clone(), name: "G502".into(), model: "g502".into(), profiles: vec![] };
+        let prof0: zbus::OwnedObjectPath = "/org/ratbag/device0/p0".try_into().unwrap();
+        let m = Mouse {
+            path: dev0.clone(),
+            name: "G502".into(),
+            model: "g502".into(),
+            profiles: vec![crate::mouse::Profile {
+                path: prof0.clone(), index: 0, active: true, resolutions: vec![], buttons: vec![],
+            }],
+        };
         let st: Shared = Arc::new(Mutex::new(State::default()));
         st.lock().unwrap().mouse = Dev::Ok(m);
-        assert_eq!(mouse_cmd_device(&st), Some(dev0));
+        let cmd = MouseCmd::Activate("g502".into(), prof0, "Profile");
+        assert_eq!(mouse_cmd_device(&st, &cmd).unwrap(), dev0);
         assert!(st.try_lock().is_ok(), "the State guard must be released after extracting the device path");
         st.lock().unwrap().mouse = Dev::Missing("gone".into());
-        assert_eq!(mouse_cmd_device(&st), None);
-        assert!(st.try_lock().is_ok(), "the guard must be released — not_connected re-locks State and would deadlock");
+        assert!(mouse_cmd_device(&st, &cmd).is_err());
+        assert!(st.try_lock().is_ok(), "the guard must be released — toast re-locks State and would deadlock");
     }
 
     #[cfg(target_os = "linux")]
@@ -2497,15 +2724,15 @@ mod tests {
             default: false,
         };
         // successful UI profile activation: re-baseline (IsActive is the truth again)
-        assert!(rebaseline_after_command(&MouseCmd::Activate(path.clone(), "Profile"), true));
+        assert!(rebaseline_after_command(&MouseCmd::Activate("g502".into(), path.clone(), "Profile"), true));
         // failed activation: keep the sample and the hid_profile override
-        assert!(!rebaseline_after_command(&MouseCmd::Activate(path.clone(), "Profile"), false));
+        assert!(!rebaseline_after_command(&MouseCmd::Activate("g502".into(), path.clone(), "Profile"), false));
         // a resolution activation doesn't change profiles: keep the sample
-        assert!(!rebaseline_after_command(&MouseCmd::Activate(path, "Resolution"), true));
+        assert!(!rebaseline_after_command(&MouseCmd::Activate("g502".into(), path, "Resolution"), true));
         // other commands keep the sample too, so a hardware switch during them is detected
-        assert!(!rebaseline_after_command(&MouseCmd::Dpi(res.clone(), 1600), true));
-        assert!(!rebaseline_after_command(&MouseCmd::Dpi(res, 1600), false));
-        assert!(!rebaseline_after_command(&MouseCmd::Action("/p0/b0".try_into().unwrap(), Action::Button(5)), true));
+        assert!(!rebaseline_after_command(&MouseCmd::Dpi("g502".into(), res.clone(), 1600), true));
+        assert!(!rebaseline_after_command(&MouseCmd::Dpi("g502".into(), res, 1600), false));
+        assert!(!rebaseline_after_command(&MouseCmd::Action("g502".into(), "/p0/b0".try_into().unwrap(), Action::Button(5)), true));
     }
 
     #[cfg(target_os = "linux")]
@@ -2529,7 +2756,7 @@ mod tests {
             ..Default::default()
         };
         // refused action: the button keeps what the mouse still does
-        let act = MouseCmd::Action(btn_path.clone(), Action::Button(5));
+        let act = MouseCmd::Action("g502-hero".into(), btn_path.clone(), Action::Button(5));
         mouse_done(&mut st, &Err(anyhow::anyhow!("commit failed")), &act);
         assert!(st.mouse.ok().unwrap().profiles[0].buttons[0].action == Action::None, "a refused action must not change the button");
         // accepted action: now it changes
@@ -2558,7 +2785,7 @@ mod tests {
             ..Default::default()
         };
         // refused DPI: the stage keeps the value the mouse still runs at
-        let dpi = MouseCmd::Dpi(Resolution { path: res_path, index: 0, dpi: 800, pair: true, allowed: vec![400, 800, 1600], active: true, default: false }, 1600);
+        let dpi = MouseCmd::Dpi("g502-hero".into(), Resolution { path: res_path, index: 0, dpi: 800, pair: true, allowed: vec![400, 800, 1600], active: true, default: false }, 1600);
         mouse_done(&mut st, &Err(anyhow::anyhow!("commit failed")), &dpi);
         assert!(st.mouse.ok().unwrap().profiles[0].resolutions[0].dpi == 800, "a refused DPI must not move the stage");
         // accepted DPI: now it changes
@@ -2578,16 +2805,64 @@ mod tests {
             ..Default::default()
         };
         // refused mute: the switch stays where the mic has it
-        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into() };
+        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused mute must not flip the switch");
         // accepted mute: now it flips
         mic_done(&mut st, &Ok(()), &mute);
         assert!(!st.mic.ok().unwrap().gain.as_ref().unwrap().on);
         // and back the other way
-        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into() };
+        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 0 };
         mic_done(&mut st, &Ok(()), &unmute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
+        // the click already showed muted; a refused write must put Live back
+        st.mic_mute_pending = Some(false);
+        if let Dev::Ok(m) = &mut st.mic
+            && let Some(g) = &mut m.gain
+        {
+            g.on = false;
+        }
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused optimistic mute must not stay muted");
+        assert_eq!(st.mic_mute_pending, None);
+    }
+
+    #[test]
+    fn an_older_mute_command_does_not_clear_a_newer_pending_click() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: true }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            mic_mute_seq: 2,
+            mic_mute_pending: Some(true),
+            ..Default::default()
+        };
+        let older = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        mic_done(&mut st, &Ok(()), &older);
+        assert_eq!(st.mic_mute_pending, Some(true), "the newer click must stay pending");
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "the older mute must not flip the switch back");
+        let newer = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
+        mic_done(&mut st, &Ok(()), &newer);
+        assert_eq!(st.mic_mute_pending, None);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
+    }
+
+    #[test]
+    fn a_dropped_mute_does_not_stick_after_the_yeti_is_gone() {
+        let mut st = State {
+            mic_mute_seq: 2,
+            mic_mute_pending: Some(false),
+            ..Default::default()
+        };
+        let older = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        drop_mic_cmd(&mut st, &older);
+        assert_eq!(st.mic_mute_pending, Some(false), "an older dropped click must not clear a newer pending one");
+        let newest = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 2 };
+        drop_mic_cmd(&mut st, &newest);
+        assert_eq!(st.mic_mute_pending, None, "the dropped latest click must not keep overriding later polls");
     }
 
     #[test]
@@ -2602,19 +2877,19 @@ mod tests {
             ..Default::default()
         };
         // refused gain: the slider keeps what the mic still runs at
-        let gain = MicCmd { control: "Mic", direction: "capture", value: "80".into() };
+        let gain = MicCmd { control: "Mic", direction: "capture", value: "80".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &gain);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 60, "a refused gain must not move the slider");
         // accepted gain: now it moves
         mic_done(&mut st, &Ok(()), &gain);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 80);
         // monitor and headphone jack volume: same rule
-        let mon = MicCmd { control: "Mic", direction: "playback", value: "40".into() };
+        let mon = MicCmd { control: "Mic", direction: "playback", value: "40".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mon);
         assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 0);
         mic_done(&mut st, &Ok(()), &mon);
         assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 40);
-        let spk = MicCmd { control: "Speaker", direction: "playback", value: "25".into() };
+        let spk = MicCmd { control: "Speaker", direction: "playback", value: "25".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &spk);
         assert!(st.mic.ok().unwrap().speaker.as_ref().unwrap().value == 10);
         mic_done(&mut st, &Ok(()), &spk);
@@ -2682,7 +2957,7 @@ mod tests {
             if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
                 panic!("first run dies");
             }
-            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: Some(1) }));
             let _ = rx.recv(); // stay until the test drops the sender
         }
         fn reset(s: &mut State) {
@@ -2730,7 +3005,7 @@ mod tests {
             if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
                 update(&st, &ctx, |_| panic!("boom while holding the lock"));
             }
-            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: Some(1) }));
             let _ = rx.recv(); // stay until the test drops the sender
         }
         fn reset(s: &mut State) {

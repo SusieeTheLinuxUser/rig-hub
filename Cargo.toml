@@ -8,9 +8,12 @@ repository = "https://github.com/SusieeTheLinuxUser/rig-hub"
 
 [dependencies]
 anyhow = "1"
+async-io = "2"
+async-process = "2"
 dirs = "7"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
+futures-lite = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 imageproc = { version = "0.27", default-features = false }
 notify-rust = "4"

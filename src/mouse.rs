@@ -230,19 +230,46 @@ fn action_of(kind: u32, v: &Value<'_>) -> Action {
     }
 }
 
+/// Run a zbus future with a hard wall-clock limit so a wedged D-Bus daemon or
+/// unresponsive service (`ratbagd`) cannot hang the worker forever.
+pub(crate) fn zbus_timeout<T>(
+    limit: Duration,
+    fut: impl std::future::Future<Output = Result<T>>,
+    what: &str,
+) -> Result<T> {
+    zbus::block_on(futures_lite::future::or(
+        fut,
+        async {
+            async_io::Timer::after(limit).await;
+            bail!("{what} timed out after {} ms", limit.as_millis())
+        },
+    ))
+}
+
 /// Talks to ratbagd. All calls block; run them on a worker thread.
 pub struct Ratbag {
     conn: Connection,
+    timeout: Duration,
 }
 
 impl Ratbag {
     pub fn connect() -> Result<Self> {
-        let conn = zbus::block_on(Connection::system())?;
-        Ok(Self { conn })
+        Self::connect_with(zbus::connection::Builder::system(), Duration::from_secs(5))
+    }
+
+    fn connect_with(builder: zbus::connection::Builder<'_>, timeout: Duration) -> Result<Self> {
+        let conn = zbus_timeout(
+            timeout,
+            async { Ok(builder.method_timeout(timeout).build().await?) },
+            "ratbagd D-Bus connect",
+        )?;
+        Ok(Self { conn, timeout })
     }
 
     pub fn load(&self) -> Result<Mouse> {
-        zbus::block_on(self.load_async())
+        // load_async walks profiles/resolutions/buttons sequentially, so give it 2x the
+        // per-call limit overall while still bounding a wedged or very slow ratbagd.
+        zbus_timeout(self.timeout.saturating_mul(2), self.load_async(), "ratbagd load")
     }
 
     async fn load_async(&self) -> Result<Mouse> {
@@ -307,39 +334,69 @@ impl Ratbag {
     }
 
     pub fn set_action(&self, button: &OwnedObjectPath, action: &Action) -> Result<()> {
-        zbus::block_on(async {
-            let p = proxy(&self.conn, button, "Button").await?;
-            p.set_property("Mapping", action.to_dbus()).await?;
-            Ok(())
-        })
+        zbus_timeout(
+            self.timeout,
+            async {
+                let p = proxy(&self.conn, button, "Button").await?;
+                p.set_property("Mapping", action.to_dbus()).await?;
+                Ok(())
+            },
+            "ratbagd set_action",
+        )
     }
 
     pub fn set_dpi(&self, res: &Resolution, dpi: u32) -> Result<()> {
-        zbus::block_on(async {
-            let p = proxy(&self.conn, &res.path, "Resolution").await?;
-            let v = if res.pair {
-                Value::from((dpi, dpi))
-            } else {
-                Value::U32(dpi)
-            };
-            p.set_property("Resolution", v).await?;
-            Ok(())
-        })
+        zbus_timeout(
+            self.timeout,
+            async {
+                let p = proxy(&self.conn, &res.path, "Resolution").await?;
+                let v = if res.pair {
+                    Value::from((dpi, dpi))
+                } else {
+                    Value::U32(dpi)
+                };
+                p.set_property("Resolution", v).await?;
+                Ok(())
+            },
+            "ratbagd set_dpi",
+        )
     }
 
     /// `iface` is "Profile" or "Resolution"; both have SetActive().
     pub fn set_active(&self, path: &OwnedObjectPath, iface: &str) -> Result<()> {
-        zbus::block_on(async {
-            proxy(&self.conn, path, iface).await?.call::<_, _, u32>("SetActive", &()).await?;
-            Ok(())
-        })
+        zbus_timeout(
+            self.timeout,
+            async {
+                proxy(&self.conn, path, iface).await?.call::<_, _, u32>("SetActive", &()).await?;
+                Ok(())
+            },
+            "ratbagd set_active",
+        )
+    }
+
+    /// Path and ratbag model of the mouse ratbagd currently sees. Used to refuse a queued
+    /// command after a different mouse reused the same hidraw node.
+    pub fn current_device(&self) -> Result<(OwnedObjectPath, String)> {
+        zbus_timeout(self.timeout, self.current_device_async(), "ratbagd device")
+    }
+
+    async fn current_device_async(&self) -> Result<(OwnedObjectPath, String)> {
+        let root: OwnedObjectPath = "/org/freedesktop/ratbag1".try_into()?;
+        let devices: Vec<OwnedObjectPath> = get(&proxy(&self.conn, &root, "Manager").await?, "Devices").await?;
+        let path = devices.into_iter().next().context("ratbagd sees no mouse")?;
+        let model = get(&proxy(&self.conn, &path, "Device").await?, "Model").await?;
+        Ok((path, model))
     }
 
     pub fn commit(&self, device: &OwnedObjectPath) -> Result<()> {
-        zbus::block_on(async {
-            proxy(&self.conn, device, "Device").await?.call::<_, _, u32>("Commit", &()).await?;
-            Ok(())
-        })
+        zbus_timeout(
+            self.timeout,
+            async {
+                proxy(&self.conn, device, "Device").await?.call::<_, _, u32>("Commit", &()).await?;
+                Ok(())
+            },
+            "ratbagd commit",
+        )
     }
 }
 
@@ -389,7 +446,7 @@ impl HidppDpi {
         let mut buf = [0u8; 20];
         while Instant::now() < deadline {
             let n = self.dev.read_timeout(&mut buf, 100)?;
-            match reply(&buf[..n], feature) {
+            match reply(&buf[..n], feature, func) {
                 Some(Ok(())) => return Ok(buf),
                 Some(Err(code)) => bail!("HID++ error {code:#04x}"),
                 None => {}
@@ -423,15 +480,18 @@ fn request_msg(feature: u8, func: u8, params: &[u8]) -> Result<[u8; 7]> {
     Ok(msg)
 }
 
-/// Is report `r` the answer to our request on `feature`? None: someone else's report, keep reading.
+/// Is report `r` the answer to our request on `feature` / `func`? None: someone else's report, keep reading.
 /// An error report shifts everything one byte: [id, device, 0x8F|0xFF, feature, function|swid, code].
-fn reply(r: &[u8], feature: u8) -> Option<std::result::Result<(), u8>> {
+/// The function nibble must match too: profile (0x04) and stage (0x0B) share the feature and SWID,
+/// so a late reply to the previous GET must not be taken as the current one.
+fn reply(r: &[u8], feature: u8, func: u8) -> Option<std::result::Result<(), u8>> {
     if r.len() < 5 || !matches!(r[0], 0x10 | 0x11) || r[1] != 0xFF {
         return None;
     }
+    let ours = (func << 4) | SWID;
     match r[2] {
-        0x8F | 0xFF => (r.len() >= 6 && r[3] == feature && r[4] & 0x0F == SWID).then(|| Err(r[5])),
-        f => (f == feature && r[3] & 0x0F == SWID).then_some(Ok(())),
+        0x8F | 0xFF => (r.len() >= 6 && r[3] == feature && r[4] == ours).then(|| Err(r[5])),
+        f => (f == feature && r[3] == ours).then_some(Ok(())),
     }
 }
 
@@ -556,24 +616,26 @@ mod tests {
     #[test]
     fn hidpp_replies() {
         // getCurrentDpiIndex on feature 0x0E answered: stage 2
-        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA, 0x02, 0, 0], 0x0E), Some(Ok(())));
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA, 0x02, 0, 0], 0x0E, 0x0B), Some(Ok(())));
         // HID++ 2.0 error for our request (ERR_INVALID_ARGUMENT)
-        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xBA, 0x02, 0], 0x0E), Some(Err(0x02)));
+        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xBA, 0x02, 0], 0x0E, 0x0B), Some(Err(0x02)));
         // HID++ 1.0 error, e.g. a receiver whose mouse is asleep (ERR_RESOURCE_ERROR)
-        assert_eq!(reply(&[0x10, 0xFF, 0x8F, 0x0E, 0xBA, 0x09, 0], 0x0E), Some(Err(0x09)));
+        assert_eq!(reply(&[0x10, 0xFF, 0x8F, 0x0E, 0xBA, 0x09, 0], 0x0E, 0x0B), Some(Err(0x09)));
         // another app's request (different software id) or another feature: not ours
-        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xB1, 0x02, 0, 0], 0x0E), None);
-        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x05, 0xBA, 0x02, 0], 0x0E), None);
-        assert_eq!(reply(&[0x01, 0x00, 0x00], 0x0E), None); // a plain mouse report
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xB1, 0x02, 0, 0], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x05, 0xBA, 0x02, 0], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x01, 0x00, 0x00], 0x0E, 0x0B), None); // a plain mouse report
         // an error reply whose device index isn't 0xFF is for another device
-        assert_eq!(reply(&[0x10, 0x05, 0x8F, 0x0E, 0xBA, 0x09, 0], 0x0E), None);
-        assert_eq!(reply(&[0x11, 0x02, 0xFF, 0x0E, 0xBA, 0x02, 0], 0x0E), None);
+        assert_eq!(reply(&[0x10, 0x05, 0x8F, 0x0E, 0xBA, 0x09, 0], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11, 0x02, 0xFF, 0x0E, 0xBA, 0x02, 0], 0x0E, 0x0B), None);
         // an error reply too short to carry its code: keep waiting for the real one
-        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xBA], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xBA], 0x0E, 0x0B), None);
         // an error reply on our feature but another app's software id
-        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xB1, 0x02, 0], 0x0E), None);
-        // a 5-byte HID++ 1.0 reply (short report) still matches on feature + swid
-        assert_eq!(reply(&[0x10, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), Some(Ok(())));
+        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xB1, 0x02, 0], 0x0E, 0x0B), None);
+        // a 5-byte HID++ 1.0 reply (short report) still matches on feature + function + swid
+        assert_eq!(reply(&[0x10, 0xFF, 0x0E, 0xBA, 0x02], 0x0E, 0x0B), Some(Ok(())));
+        // a late reply to getCurrentProfile (func 0x04) must not answer getCurrentDpiIndex (0x0B)
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0x4A, 0x01, 0, 0], 0x0E, 0x0B), None);
     }
 
     #[test]
@@ -654,24 +716,24 @@ mod tests {
     #[test]
     fn hidpp_replies_survive_junk() {
         // empty and tiny reads: keep waiting, never panic
-        assert_eq!(reply(&[], 0x0E), None);
-        assert_eq!(reply(&[0x11], 0x0E), None);
-        assert_eq!(reply(&[0x11, 0xFF], 0x0E), None);
-        assert_eq!(reply(&[0x11, 0xFF, 0x0E], 0x0E), None);
-        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA], 0x0E), None);
+        assert_eq!(reply(&[], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11, 0xFF], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA], 0x0E, 0x0B), None);
         // wrong report ids: not ours
-        assert_eq!(reply(&[0x01, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), None);
-        assert_eq!(reply(&[0xA1, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), None);
+        assert_eq!(reply(&[0x01, 0xFF, 0x0E, 0xBA, 0x02], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0xA1, 0xFF, 0x0E, 0xBA, 0x02], 0x0E, 0x0B), None);
         // ours but a feature nobody asked about
-        assert_eq!(reply(&[0x11, 0xFF, 0x00, 0xBA, 0x02], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0x00, 0xBA, 0x02], 0x0E, 0x0B), None);
         // the longest real reply (20 bytes, whatever else landed in the buffer after it)
         let mut full = [0u8; 20];
         full[..5].copy_from_slice(&[0x10, 0xFF, 0x0E, 0xBA, 0x02]);
-        assert_eq!(reply(&full, 0x0E), Some(Ok(())));
+        assert_eq!(reply(&full, 0x0E, 0x0B), Some(Ok(())));
         // an error report has the same 20-byte length, bytes shifted one right
         let mut err = [0u8; 20];
         err[..6].copy_from_slice(&[0x10, 0xFF, 0x8F, 0x0E, 0xBA, 0x02]);
-        assert_eq!(reply(&err, 0x0E), Some(Err(0x02)));
+        assert_eq!(reply(&err, 0x0E, 0x0B), Some(Err(0x02)));
     }
 
     #[test]
@@ -713,6 +775,75 @@ mod tests {
         // Special(0) has no table entry and still labels safely
         assert_eq!(Action::Special(0).label(), "Special");
     }
+
+    #[test]
+    fn stalled_dbus_connect_times_out() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc::channel;
+        let (client, server) = UnixStream::pair().unwrap();
+        let (tx, rx) = channel();
+        let join = std::thread::spawn(move || {
+            let r = Ratbag::connect_with(
+                zbus::connection::Builder::unix_stream(client),
+                Duration::from_millis(100),
+            );
+            let _ = tx.send(r.is_err());
+        });
+        let done = rx.recv_timeout(Duration::from_secs(1));
+        drop(server);
+        let _ = join.join();
+        assert_eq!(done, Ok(true), "connect hung instead of timing out");
+    }
+
+    #[test]
+    fn stalled_ratbagd_load_and_commit_time_out() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc::channel;
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let cmd = line.trim_start_matches('\0').trim();
+                if cmd.starts_with("AUTH") {
+                    let _ = server.write_all(b"OK 00000000000000000000000000000000\r\n");
+                } else if cmd == "NEGOTIATE_UNIX_FD" {
+                    let _ = server.write_all(b"ERROR\r\n");
+                } else if cmd == "BEGIN" {
+                    break;
+                }
+                line.clear();
+            }
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = reader.read(&mut buf)
+                && n > 0
+                && let Ok(hello) = zbus::Message::from_parts(buf[..n].to_vec(), &mut Vec::new())
+                && let Ok(reply) = zbus::Message::method_return(&hello.header()).build(&":1.1")
+            {
+                let _ = server.write_all(reply.data());
+            }
+            // Keep the socket open without replying to ratbagd calls.
+            let mut sink = [0u8; 256];
+            while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+        });
+        let rb = Ratbag::connect_with(
+            zbus::connection::Builder::unix_stream(client),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let (tx, rx) = channel();
+        let load_res = std::thread::spawn(move || {
+            let load_err = rb.load().is_err();
+            let dev: OwnedObjectPath = "/org/freedesktop/ratbag1/device0".try_into().unwrap();
+            let commit_err = rb.commit(&dev).is_err();
+            let _ = tx.send((load_err, commit_err));
+        });
+        let done = rx.recv_timeout(Duration::from_secs(2));
+        assert_eq!(done, Ok((true, true)), "ratbagd load/commit hung instead of timing out");
+        let _ = load_res.join();
+        let _ = srv.join();
+    }
 }
 
 #[cfg(test)]
@@ -741,8 +872,8 @@ mod prop_tests {
 
     proptest! {
         #[test]
-        fn reply_never_panics_on_any_report_bytes(r in proptest::collection::vec(any::<u8>(), 0..40), feature in any::<u8>()) {
-            let _ = reply(&r, feature);
+        fn reply_never_panics_on_any_report_bytes(r in proptest::collection::vec(any::<u8>(), 0..40), feature in any::<u8>(), func in any::<u8>()) {
+            let _ = reply(&r, feature, func);
         }
 
         #[test]
@@ -768,7 +899,7 @@ mod prop_tests {
         ) {
             let mut r = vec![0x11, 0xFF, feature, 0xB0 | SWID, 0x42];
             r.extend_from_slice(&tail);
-            prop_assert_eq!(reply(&r, feature), Some(Ok(())));
+            prop_assert_eq!(reply(&r, feature, 0x0B), Some(Ok(())));
         }
 
         #[test]
@@ -782,7 +913,7 @@ mod prop_tests {
                 for marker in [0x8Fu8, 0xFF] {
                     let mut e = vec![id, 0xFF, marker, feature, 0xB0 | SWID, code];
                     e.extend_from_slice(&tail);
-                    prop_assert_eq!(reply(&e, feature), Some(Err(code)));
+                    prop_assert_eq!(reply(&e, feature, 0x0B), Some(Err(code)));
                 }
             }
         }

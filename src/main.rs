@@ -69,13 +69,22 @@ fn icon_rgba(size: u32) -> Vec<u8> {
         .collect()
 }
 
+/// After this many `gresource` timeouts in a row, stop retrying until the window reopens.
+const ARTWORK_TIMEOUT_LIMIT: u8 = 3;
+
+fn artwork_timeouts_exhausted(timeouts: u8) -> bool {
+    timeouts >= ARTWORK_TIMEOUT_LIMIT
+}
+
 /// Use the desktop's own sans font when fontconfig can tell us which one it is.
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut defaults = fonts.families[&FontFamily::Proportional].clone();
     let find = |pattern: &str| -> Option<Vec<u8>> {
         // audio::command also sets CREATE_NO_WINDOW on Windows, so no black window flashes
-        let out = audio::command("fc-match").args(["-f", "%{file}", pattern]).output().ok()?;
+        let mut c = audio::command("fc-match");
+        c.args(["-f", "%{file}", pattern]);
+        let out = audio::output_with_timeout(c, Duration::from_secs(3)).ok()?;
         std::fs::read(String::from_utf8(out.stdout).ok()?).ok()
     };
     if let Some(regular) = find("sans-serif") {
@@ -432,7 +441,9 @@ fn status_path() -> Option<PathBuf> {
 
 fn write_status(st: &State, rows: &[(String, String)]) -> bool {
     let panel = match st.headset.ok().map(|h| &h.battery) {
-        Some(audio::Battery::Level(p) | audio::Battery::Charging(Some(p))) => format!("{p}%"),
+        Some(audio::Battery::Level(p)) => format!("{p}%"),
+        Some(audio::Battery::Charging(Some(p))) => format!("{p}% ⚡"),
+        Some(audio::Battery::Charging(None)) => "charging ⚡".into(),
         Some(audio::Battery::Unknown) => "unknown".to_string(),
         _ => String::new(),
     };
@@ -578,12 +589,17 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
     // a stored edit outside the range (the device changed meanwhile) is stale: drop it, so it
     // can never index past a shorter DPI list or be sent to the new device
     let stored = ui.data(|d| d.get_temp::<u32>(id));
-    if stored.is_some_and(|x| !range.contains(&x)) {
+    let due_now = ui.data(|d| d.get_temp::<f64>(due_id));
+    let now0 = ui.input(|i| i.time);
+    // a pending edit whose settle time is long past means the slider was not drawn
+    // (page change, device gone): drop it instead of sending a stale value later
+    if stored.is_some_and(|x| !range.contains(&x)) || due_now.is_some_and(|t| now0 > t + 1.0) {
         ui.data_mut(|d| {
             d.remove::<u32>(id);
             d.remove::<f64>(due_id);
         });
     }
+    let stored = ui.data(|d| d.get_temp::<u32>(id));
     let mut v = stored.filter(|x| range.contains(x)).unwrap_or(current);
     let before = v;
     let r = ui.add(
@@ -600,6 +616,15 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
     use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
     let held = ui.input(|i| [ArrowLeft, ArrowRight, ArrowUp, ArrowDown].iter().any(|k| i.key_down(*k)));
     if r.drag_stopped() || due.is_some_and(|t| now >= t && !held && !r.changed() && !r.dragged()) {
+        ui.data_mut(|d| {
+            d.remove::<u32>(id);
+            d.remove::<f64>(due_id);
+        });
+        return Some(v);
+    }
+    if r.changed() && !r.dragged() && !held {
+        // typed Enter / leaving the box: send now. A page change would otherwise
+        // drop the 0.4 s settle because the slider is no longer drawn.
         ui.data_mut(|d| {
             d.remove::<u32>(id);
             d.remove::<f64>(due_id);
@@ -836,6 +861,8 @@ struct App {
     w: Workers,
     repaint: workers::Context,
     page: Page,
+    /// applied after the current page is drawn, so a slider can commit on lost focus
+    pending_page: Option<Page>,
     saved: Settings,
     /// a settings save already failed and the user has been told; stay quiet until one works again
     save_failed: bool,
@@ -844,6 +871,14 @@ struct App {
     tray: Option<Tray>,
     tray_rx: Receiver<TrayMsg>,
     diagram: Option<(String, Option<diagram::Diagram>)>, // (model, artwork)
+    /// a gresource timeout is retried after this, instead of caching "no picture"
+    diagram_retry_at: Option<Instant>,
+    /// timeouts in a row for the current mouse model; after three, stop until the window reopens
+    diagram_timeouts: u8,
+    /// model those timeout retries belong to; `diagram` is empty while a retry is pending
+    diagram_retry_model: Option<String>,
+    /// true after those timeouts, so the page does not claim Piper is missing
+    diagram_gave_up: bool,
     selected: Option<usize>,
     /// a key recording in progress, bound to the (profile index, button index) where it
     /// started — a HID++ profile change meanwhile must not retarget it
@@ -894,12 +929,17 @@ impl App {
             w,
             repaint,
             page,
+            pending_page: None,
             theme: settings.theme.clone(),
             saved: settings,
             save_failed: false,
             logo: load_logo(ctx),
             tray_rx,
             diagram: None,
+            diagram_retry_at: None,
+            diagram_timeouts: 0,
+            diagram_retry_model: None,
+            diagram_gave_up: false,
             selected: None,
             capture: None,
             preview: None,
@@ -919,6 +959,10 @@ impl App {
         theme::apply(ctx, &theme::by_name(&self.theme));
         self.logo = load_logo(ctx);
         self.diagram = None;
+        self.diagram_retry_at = None;
+        self.diagram_timeouts = 0;
+        self.diagram_retry_model = None;
+        self.diagram_gave_up = false;
         self.preview = None;
         self.preview_base = None;
         self.repaint.set(ctx);
@@ -1035,11 +1079,9 @@ fn kwin_raise() {
             return;
         }
         let kwin = |path: &str, method: &str, args: &[&str]| {
-            std::process::Command::new("dbus-send")
-                .args(["--session", "--print-reply", "--dest=org.kde.KWin", path, method])
-                .args(args)
-                .output()
-                .ok()
+            let mut c = std::process::Command::new("dbus-send");
+            c.args(["--session", "--print-reply", "--dest=org.kde.KWin", path, method]).args(args);
+            audio::output_with_timeout(c, Duration::from_secs(2)).ok()
         };
         // a freshly opened window may not be mapped yet, so try again a bit later
         for wait in [250, 750] {
@@ -1129,6 +1171,10 @@ impl eframe::App for App {
             t.refresh(&st);
         }
         drop(st);
+        // Windows/macOS minimize to the tray, so ui() never runs and settings would sit
+        // unsaved until the window is shown again
+        #[cfg(not(target_os = "linux"))]
+        save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
         // on Linux the window really closes and main() keeps the tray going
         #[cfg(not(target_os = "linux"))]
         if ctx.input(|i| i.viewport().close_requested()) && self.closes_to_tray() {
@@ -1204,6 +1250,10 @@ impl eframe::App for App {
         // Saved after the State lock is released: the durable save waits on the disk.
         drop(st);
         save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
+        if let Some(page) = self.pending_page.take() {
+            self.page = page;
+            self.capture = None;
+        }
     }
 }
 
@@ -1255,7 +1305,7 @@ fn save_settings_if_changed(
     } else if !std::mem::replace(save_failed, true) {
         // first failure only: plain one-time notice, no spam while the disk stays broken;
         // saved stays behind so the retry happens once the disk works again
-        set_toast(&mut lock_state(st), "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?", true);
+        set_toast(&mut lock_state(st), "Settings couldn't be saved to disk. Is it full, or is the Rig Hub config folder read-only?", true);
     }
 }
 
@@ -1331,8 +1381,7 @@ impl App {
         ];
         for (page, icon, label, status) in items {
             if nav_item(ui, p, icon, label, self.page == page, status) {
-                self.page = page;
-                self.capture = None;
+                self.pending_page = Some(page);
             }
         }
 
@@ -1405,7 +1454,16 @@ impl App {
                     let profile = profile.map_or(String::new(), |i| format!("  ·  profile {}", i + 1));
                     ui.label(RichText::new(format!("{name}{profile}")).color(p.sub));
                 }
-                None => not_found(ui, mouse_looking, if cfg!(target_os = "linux") { "Needs ratbagd" } else { "Linux only for now" }),
+                None => {
+                    #[cfg(target_os = "linux")]
+                    let why = match &st.mouse {
+                        Dev::Missing(w) => w.as_str(),
+                        _ => "Needs ratbagd",
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let why = "Linux only for now";
+                    not_found(ui, mouse_looking, why)
+                }
             }) {
                 go = Some(Page::Mouse);
             }
@@ -1424,6 +1482,7 @@ impl App {
                     }
                 }
                 Dev::Loading => not_found(ui, true, ""),
+                Dev::Missing(why) => not_found(ui, false, why),
                 _ => not_found(ui, false, "No keyboard is plugged in"),
             }) {
                 go = Some(Page::Keyboard);
@@ -1441,7 +1500,13 @@ impl App {
                         mic_muted_label(ui, p, h.mic_muted);
                     });
                 }
-                None => not_found(ui, matches!(st.headset, Dev::Loading), "Needs HeadsetControl"),
+                None => {
+                    let why = match &st.headset {
+                        Dev::Missing(w) => w.as_str(),
+                        _ => "Needs HeadsetControl",
+                    };
+                    not_found(ui, matches!(st.headset, Dev::Loading), why)
+                }
             }) {
                 go = Some(Page::Headset);
             }
@@ -1462,14 +1527,13 @@ impl App {
                     }
                 },
                 Dev::Loading => not_found(ui, true, ""),
-                Dev::Missing(_) => not_found(ui, false, "No Blue Yeti found"),
+                Dev::Missing(why) => not_found(ui, false, why),
             }) {
                 go = Some(Page::Mic);
             }
         });
         if let Some(page) = go {
-            self.page = page;
-            self.capture = None;
+            self.pending_page = Some(page);
         }
     }
 
@@ -1487,7 +1551,7 @@ impl App {
         let s = st.liquid.clone();
         // unreadable readings are "–", not a fake 0.0° / 0 rpm / 0%
         let dash = || "–".to_string();
-        let no_driver = "kernel driver not loaded";
+        let no_driver = if cfg!(target_os = "linux") { "kernel driver not loaded" } else { "temperatures are Linux only" };
         let liq = s.as_ref().and_then(|s| s.liquid_c);
         let duty = |pct: Option<f32>, rpm: Option<u32>| match (&s, pct) {
             (None, _) => (None, dash(), no_driver.to_string()),
@@ -1552,9 +1616,16 @@ impl App {
                     ui.add_space(8.0);
 
                     ui.label(RichText::new("Brightness").color(p.sub));
-                    if let Some(v) = live_slider(ui, "brightness", c.brightness as u32, 0..=100, |v| format!("{v}%")) {
-                        // the worker moves the slider once the cooler has taken the value
-                        let _ = self.w.cooler.send(CoolerCmd::Brightness(v as u8));
+                    match c.brightness {
+                        Some(b) => {
+                            if let Some(v) = live_slider(ui, "brightness", b as u32, 0..=100, |v| format!("{v}%")) {
+                                // the worker moves the slider once the cooler has taken the value
+                                let _ = self.w.cooler.send(CoolerCmd::Brightness(v as u8));
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("–").color(p.sub));
+                        }
                     }
                     ui.add_space(8.0);
 
@@ -1611,8 +1682,39 @@ impl App {
             if let Some(model) = model
                 && self.diagram.as_ref().is_none_or(|d| d.0 != model)
             {
-                let art = diagram::piper_svg(&model).and_then(|svg| diagram::Diagram::new(&svg));
-                self.diagram = Some((model, art));
+                if self.diagram_retry_model.as_deref() != Some(model.as_str()) {
+                    self.diagram_timeouts = 0;
+                    self.diagram_gave_up = false;
+                    self.diagram_retry_at = None;
+                    self.diagram_retry_model = Some(model.clone());
+                }
+                if !self.diagram_gave_up && self.diagram_retry_at.is_none_or(|t| Instant::now() >= t) {
+                    match diagram::piper_artwork(&model) {
+                        diagram::Artwork::Svg(svg) => {
+                            self.diagram = Some((model, diagram::Diagram::new(&svg)));
+                            self.diagram_retry_at = None;
+                            self.diagram_timeouts = 0;
+                            self.diagram_gave_up = false;
+                        }
+                        diagram::Artwork::Missing => {
+                            self.diagram = Some((model, None));
+                            self.diagram_retry_at = None;
+                            self.diagram_timeouts = 0;
+                            self.diagram_gave_up = false;
+                        }
+                        diagram::Artwork::Timeout => {
+                            self.diagram_timeouts = self.diagram_timeouts.saturating_add(1);
+                            if artwork_timeouts_exhausted(self.diagram_timeouts) {
+                                self.diagram = Some((model, None));
+                                self.diagram_retry_at = None;
+                                self.diagram_gave_up = true;
+                            } else {
+                                self.diagram = None;
+                                self.diagram_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                            }
+                        }
+                    }
+                }
             }
         }
         let Some(path) = lock_state(&self.st).settings.lcd_image.clone() else { return };
@@ -1658,6 +1760,10 @@ impl App {
         let Some(path) = path else {
             return;
         };
+        if path.to_str().is_none() {
+            set_toast(&mut lock_state(&self.st), "That file name isn't valid text, so settings couldn't store it.", true);
+            return;
+        }
         // picking a file (even the same one again) always reloads the preview
         self.preview_base = None;
         self.preview = None;
@@ -1917,7 +2023,7 @@ impl App {
             for prof in &m.profiles {
                 let on = Some(prof.index) == selected;
                 if profile_pill(ui, on, prof.index).clicked() {
-                    let _ = self.w.mouse.send(MouseCmd::Activate(prof.path.clone(), "Profile"));
+                    let _ = self.w.mouse.send(MouseCmd::Activate(m.model.clone(), prof.path.clone(), "Profile"));
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1950,7 +2056,8 @@ impl App {
                     });
                 }
                 None => {
-                    // no artwork (Piper not installed): plain list
+                    // no artwork (Piper not installed): plain list. A timeout leaves
+                    // `diagram` empty so the next visit can retry, without the install hint.
                     egui::Grid::new("buttons").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
                         for b in &prof.buttons {
                             let sel = self.selected == Some(b.index as usize);
@@ -1962,7 +2069,9 @@ impl App {
                             ui.end_row();
                         }
                     });
-                    ui.label(RichText::new("Install Piper to get a picture of your mouse here.").small().color(p.sub));
+                    if self.diagram.is_some() && !self.diagram_gave_up {
+                        ui.label(RichText::new("Install Piper to get a picture of your mouse here.").small().color(p.sub));
+                    }
                 }
             }
         });
@@ -2025,7 +2134,7 @@ impl App {
             });
             if let Some(a) = set {
                 // the worker applies the action once ratbagd has taken it
-                let _ = self.w.mouse.send(MouseCmd::Action(b.path.clone(), a));
+                let _ = self.w.mouse.send(MouseCmd::Action(model.clone(), b.path.clone(), a));
             }
         }
 
@@ -2051,7 +2160,7 @@ impl App {
                     };
                     if let Some(dpi) = new.filter(|&d| d != r.dpi) {
                         // the worker applies the DPI once ratbagd has taken it
-                        let _ = self.w.mouse.send(MouseCmd::Dpi(r.clone(), dpi));
+                        let _ = self.w.mouse.send(MouseCmd::Dpi(model.clone(), r.clone(), dpi));
                     }
                     if r.default {
                         ui.label(RichText::new("default").small().color(p.sub));
@@ -2063,7 +2172,7 @@ impl App {
                         // offer "Use now" when both profiles agree
                         let enabled = active_idx == Some(prof.index);
                         if use_now_button(ui, enabled, "Activate this profile first (click its number in the picker) — a DPI stage can only be activated on the active profile.").clicked() {
-                            let _ = self.w.mouse.send(MouseCmd::Activate(r.path.clone(), "Resolution"));
+                            let _ = self.w.mouse.send(MouseCmd::Activate(model.clone(), r.path.clone(), "Resolution"));
                         }
                     }
                 });
@@ -2164,10 +2273,14 @@ impl App {
             Dev::Loading => return loading(ui, p),
             Dev::Missing(why) => {
                 header(ui, p, "Headset", "");
-                return missing(ui, p, "No headset found", why, &[
-                    "  sudo pacman -S headsetcontrol      # Arch / CachyOS",
-                    "  sudo apt install headsetcontrol    # Debian / Ubuntu",
-                ]);
+                return missing(ui, p, "No headset found", why, if cfg!(target_os = "linux") {
+                    &[
+                        "  sudo pacman -S headsetcontrol      # Arch / CachyOS",
+                        "  sudo apt install headsetcontrol    # Debian / Ubuntu",
+                    ]
+                } else {
+                    &["Install HeadsetControl from https://github.com/Sapd/HeadsetControl"]
+                });
             }
         };
         header(ui, p, "Headset", &h.name);
@@ -2231,8 +2344,12 @@ impl App {
         };
         header(ui, p, "Microphone", "Blue Yeti");
         let send = |control, direction, value: String| {
-            let _ = self.w.mic.send(MicCmd { control, direction, value });
+            let _ = self.w.mic.send(MicCmd { control, direction, value, seq: 0 });
         };
+
+        if m.gain.is_none() && m.monitor.is_none() && m.speaker.is_none() {
+            missing(ui, p, "Mixer controls couldn't be read", "The Yeti is plugged in, but amixer did not answer. Install alsa-utils.", &[]);
+        }
 
         if let Some(g) = &mut m.gain {
             let live = g.on;
@@ -2242,8 +2359,17 @@ impl App {
                 .corner_radius(14)
                 .min_size(vec2(200.0, 56.0));
             if ui.add(btn).on_hover_text("Same as the mute button on the mic").clicked() {
-                // the worker flips the switch once amixer has taken it
-                send("Mic", "capture", if live { "nocap" } else { "cap" }.into());
+                // flip now so a second click before amixer returns toggles back
+                st.mic_mute_seq += 1;
+                let seq = st.mic_mute_seq;
+                let _ = self.w.mic.send(MicCmd {
+                    control: "Mic",
+                    direction: "capture",
+                    value: if live { "nocap" } else { "cap" }.into(),
+                    seq,
+                });
+                g.on = !live;
+                st.mic_mute_pending = Some(g.on);
             }
             ui.add_space(6.0);
             card(ui, p, "Input gain", |ui| {
@@ -2669,7 +2795,7 @@ mod tests {
     #[test]
     fn the_picker_waits_for_an_upload_but_never_rearms_without_a_cooler() {
         use super::PickAction::*;
-        let cooler = || super::Dev::Ok(super::workers::Cooler { name: "Kraken", brightness: 100 });
+        let cooler = || super::Dev::Ok(super::workers::Cooler { name: "Kraken", brightness: Some(100) });
         // cooler connected + upload queued: re-arm (open the dialog once it finishes)
         assert_eq!(super::pick_action(&super::State { lcd_pending: true, cooler: cooler(), ..Default::default() }), Wait);
         // cooler gone: drop the request — even if an upload is somehow still pending, the
@@ -2822,6 +2948,14 @@ mod save_tests {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    #[test]
+    fn artwork_retries_stop_after_three_timeouts() {
+        assert!(!artwork_timeouts_exhausted(1));
+        assert!(!artwork_timeouts_exhausted(2));
+        assert!(artwork_timeouts_exhausted(3));
+        assert!(artwork_timeouts_exhausted(4));
+    }
 
     fn state() -> State {
         State {

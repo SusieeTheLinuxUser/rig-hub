@@ -28,7 +28,8 @@ const KEYS: &[(u32, &str, Option<Key>)] = &[
     (59, "F1", Some(Key::F1)), (60, "F2", Some(Key::F2)), (61, "F3", Some(Key::F3)),
     (62, "F4", Some(Key::F4)), (63, "F5", Some(Key::F5)), (64, "F6", Some(Key::F6)),
     (65, "F7", Some(Key::F7)), (66, "F8", Some(Key::F8)), (67, "F9", Some(Key::F9)),
-    (68, "F10", Some(Key::F10)), (87, "F11", Some(Key::F11)), (88, "F12", Some(Key::F12)),
+    (68, "F10", Some(Key::F10)), (86, "102nd", Some(Key::IntlBackslash)),
+    (87, "F11", Some(Key::F11)), (88, "F12", Some(Key::F12)),
     (97, "Right Ctrl", None), (100, "Right Alt", None),
     (102, "Home", Some(Key::Home)), (103, "Up", Some(Key::ArrowUp)),
     (104, "Page Up", Some(Key::PageUp)), (105, "Left", Some(Key::ArrowLeft)),
@@ -61,9 +62,12 @@ pub fn from_egui(key: Key) -> Option<u32> {
 /// synthetic key reports a physical key; then the logical one has to do.
 pub fn captured(events: &[Event]) -> Option<u32> {
     events.iter().find_map(|e| match e {
-        Event::Key { key, physical_key, pressed: true, .. } => {
-            physical_key.and_then(from_egui).or_else(|| from_egui(*key))
-        }
+        Event::Key { key, physical_key, pressed: true, .. } => match physical_key {
+            // a known physical key that we have no code for must not fall through to the
+            // logical key: on a UK layout that would record `\` as the other backslash
+            Some(k) => from_egui(*k),
+            None => from_egui(*key),
+        },
         _ => None,
     })
 }
@@ -81,6 +85,8 @@ mod tests {
     fn roundtrip() {
         use eframe::egui::Key;
         assert_eq!(super::from_egui(Key::A), Some(30));
+        assert_eq!(super::from_egui(Key::IntlBackslash), Some(86));
+        assert_eq!(super::name(86), "102nd");
         assert_eq!(super::name(30), "A");
         assert_eq!(super::name(164), "Play/Pause");
         assert_eq!(super::name(9999), "code 9999");
@@ -107,9 +113,12 @@ mod tests {
         assert_eq!(super::captured(&[press(Key::Z, Some(Key::Y))]), Some(21));
         // Shift+1 is "!" to egui, but still the 1 key
         assert_eq!(super::captured(&[press(Key::Exclamationmark, Some(Key::Num1))]), Some(2));
-        // no physical key reported, or one we have no code for: the logical key
+        // no physical key reported: the logical key
         assert_eq!(super::captured(&[press(Key::A, None)]), Some(30));
-        assert_eq!(super::captured(&[press(Key::A, Some(Key::F35))]), Some(30));
+        // a physical key we have no code for must not become the logical key
+        assert_eq!(super::captured(&[press(Key::A, Some(Key::F35))]), None);
+        // UK ISO: the key left of Z is IntlBackslash, not the other backslash (code 43)
+        assert_eq!(super::captured(&[press(Key::Backslash, Some(Key::IntlBackslash))]), Some(86));
         assert_eq!(super::captured(&[]), None);
     }
 

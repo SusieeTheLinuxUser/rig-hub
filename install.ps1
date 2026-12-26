@@ -1,5 +1,7 @@
 # Rig Hub installer for Windows:
 #   irm https://raw.githubusercontent.com/SusieeTheLinuxUser/rig-hub/main/install.ps1 | iex
+# Wrapped so `iex` does not leak $ErrorActionPreference or installer variables into the session.
+& {
 $ErrorActionPreference = 'Stop'
 $repo = 'SusieeTheLinuxUser/rig-hub'
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\RigHub'
@@ -55,3 +57,4 @@ $s.Save()
 
 Write-Host "Installed to $dir - find 'Rig Hub' in the Start menu."
 Write-Host 'Headset support needs HeadsetControl: https://github.com/Sapd/HeadsetControl'
+}
