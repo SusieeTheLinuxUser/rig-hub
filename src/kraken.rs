@@ -138,10 +138,12 @@ impl Kraken {
     }
 
     fn read_until(&self, prefix: [u8; 2]) -> Result<[u8; REPORT]> {
-        let mut buf = [0u8; REPORT];
         for _ in 0..MAX_READ_ATTEMPTS {
+            // zero each attempt: a short read must not keep leftover bytes from the last reply
+            let mut buf = [0u8; REPORT];
             let n = self.hid.read_timeout(&mut buf, 1000)?;
-            if n >= 2 && buf[..2] == prefix {
+            // a truncated report is not an answer: brightness 0 / empty slots would look real
+            if n == REPORT && buf[..2] == prefix {
                 return Ok(buf);
             }
         }
@@ -404,6 +406,7 @@ fn gif_for_lcd(path: &Path, side: u32, angle: f32) -> Result<Vec<u8>> {
     {
         let mut enc = GifEncoder::new_with_speed(&mut out, 10);
         enc.set_repeat(Repeat::Infinite)?;
+        let mut n = 0usize;
         for (i, f) in frames.enumerate() {
             ensure!(
                 i < MAX_GIF_FRAMES,
@@ -413,7 +416,9 @@ fn gif_for_lcd(path: &Path, side: u32, angle: f32) -> Result<Vec<u8>> {
             let delay = f.delay();
             let img = prepared(f.into_buffer(), side, angle);
             enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay))?;
+            n += 1;
         }
+        ensure!(n > 0, "GIF has no frames");
     }
     let out = out.buf;
     ensure!(
@@ -807,6 +812,19 @@ mod tests {
         for f in &frames {
             assert_eq!(f.buffer().dimensions(), (32, 32), "every frame is resized to the LCD side");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_gif_with_no_frames_is_refused() {
+        // header + trailer only: the encoder writes nothing, and an empty upload must not
+        // be reported as "LCD updated"
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-gif0-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("empty.gif");
+        // a GIF the encoder itself writes with no frames (header + trailer)
+        std::fs::write(&p, encode_gif(&[])).unwrap();
+        assert!(gif_for_lcd(&p, 32, 0.0).is_err(), "an empty GIF must not upload");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

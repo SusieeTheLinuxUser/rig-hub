@@ -274,7 +274,8 @@ impl<T> Dev<T> {
 
 pub struct Cooler {
     pub name: &'static str,
-    pub brightness: u8,
+    /// None = lcd_info failed; the slider must not invent 100%
+    pub brightness: Option<u8>,
 }
 
 pub struct Mic {
@@ -675,7 +676,7 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             let dev = match &kraken {
                 Some(k) => Dev::Ok(Cooler {
                     name: k.name,
-                    brightness: k.lcd_info().map(|i| i.0).unwrap_or(100),
+                    brightness: k.lcd_info().ok().map(|i| i.0),
                 }),
                 None => Dev::Missing(why),
             };
@@ -714,7 +715,11 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             }
             CoolerCmd::Show(path, angle) => {
                 update(&st, &ctx, |s| {
-                    s.busy = Some(LCD_BUSY);
+                    // don't steal the mouse marker: the spinner can wait, a stolen
+                    // LCD_BUSY would vanish when the mouse command finishes
+                    if s.busy.is_none() || s.busy == Some(LCD_BUSY) {
+                        s.busy = Some(LCD_BUSY);
+                    }
                     s.lcd_running = true;
                 });
                 let up = if kraken::is_gif(&path) { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
@@ -757,7 +762,7 @@ fn brightness_done(st: &mut State, r: &anyhow::Result<()>, pct: u8) {
     if r.is_ok()
         && let Dev::Ok(c) = &mut st.cooler
     {
-        c.brightness = pct;
+        c.brightness = Some(pct);
     }
 }
 
@@ -877,7 +882,11 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     not_connected(&st, &ctx, "Mouse");
                     continue;
                 };
-                update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
+                update(&st, &ctx, |s| {
+                    if s.busy.is_none() || s.busy == Some(MOUSE_BUSY) {
+                        s.busy = Some(MOUSE_BUSY);
+                    }
+                });
                 let r = match &cmd {
                     MouseCmd::Action(button, action) => rb.set_action(button, action),
                     MouseCmd::Dpi(res, dpi) => rb.set_dpi(res, *dpi),
@@ -1407,13 +1416,16 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 was_ok = matches!(&dev, Dev::Ok(_));
                 was_off = matches!(&dev, Dev::Ok(h) if h.battery == audio::Battery::Off);
                 if let Dev::Ok(h) = &dev {
-                    let (notify_low, new_warned) = battery_warn(&h.battery, warned);
-                    warned = new_warned;
-                    if notify_low
-                        && let audio::Battery::Level(p) = h.battery
-                        && lock_state(&st).settings.notify_battery
-                    {
-                        notify("Headset battery low", &format!("{} is at {p}%", h.name));
+                    if lock_state(&st).settings.notify_battery {
+                        let (notify_low, new_warned) = battery_warn(&h.battery, warned);
+                        warned = new_warned;
+                        if notify_low && let audio::Battery::Level(p) = h.battery {
+                            notify("Headset battery low", &format!("{} is at {p}%", h.name));
+                        }
+                    } else {
+                        // turning the warning off must not consume the "already warned" flag:
+                        // turning it back on while still low should warn on the next poll
+                        warned = false;
                     }
                 }
                 let batteries = audio::batteries();
@@ -1475,9 +1487,20 @@ fn reapply_with(
     ctx: &Context,
     set: impl Fn(&str, u32) -> anyhow::Result<()>,
 ) -> Vec<(&'static str, u32, &'static str)> {
-    let todo = reapply_list(&lock_state(st));
+    let (todo, sidetone, idle) = {
+        let s = lock_state(st);
+        let (sidetone, idle) = match s.headset.ok() {
+            Some(h) => (h.sidetone, h.inactive_time),
+            None => (false, false),
+        };
+        (reapply_list(&s), sidetone, idle)
+    };
     let mut failed = Vec::new();
     for (flag, value, name) in todo {
+        // a headset that cannot do sidetone or auto-off must not get the previous one's values
+        if (flag == "-s" && !sidetone) || (flag == "-i" && !idle) {
+            continue;
+        }
         if let Err(e) = set(flag, value) {
             toast(st, ctx, format!("Headset: couldn't re-apply {name}: {e:#}"), true);
             failed.push((flag, value, name));
@@ -1945,11 +1968,19 @@ mod tests {
 
     #[test]
     fn a_failed_reapply_toasts_and_never_holds_the_lock_across_device_io() {
-        let st: Shared = Arc::new(Mutex::new(State::new(Settings {
+        let mut state = State::new(Settings {
             sidetone: Some(64),
             idle_minutes: Some(30),
             ..Default::default()
-        })));
+        });
+        state.headset = Dev::Ok(audio::Headset {
+            name: "HS80".into(),
+            battery: audio::Battery::Level(80),
+            sidetone: true,
+            inactive_time: true,
+            mic_muted: None,
+        });
+        let st: Shared = Arc::new(Mutex::new(state));
         let ctx = Context::default();
         // run reapply on a thread with a timeout: if the todo list were computed in the for
         // head, the guard would live across the loop and the first failed re-send would
@@ -2300,13 +2331,13 @@ mod tests {
 
     #[test]
     fn brightness_sticks_only_when_the_device_takes_it() {
-        let mut st = State { cooler: Dev::Ok(Cooler { name: "Kraken Elite", brightness: 30 }), ..Default::default() };
+        let mut st = State { cooler: Dev::Ok(Cooler { name: "Kraken Elite", brightness: Some(30) }), ..Default::default() };
         // refused: the slider keeps the value the cooler still runs at
         brightness_done(&mut st, &Err(anyhow::anyhow!("unplugged")), 80);
-        assert!(st.cooler.ok().unwrap().brightness == 30, "a refused brightness must not move the slider");
+        assert!(st.cooler.ok().unwrap().brightness == Some(30), "a refused brightness must not move the slider");
         // accepted: now it moves
         brightness_done(&mut st, &Ok(()), 80);
-        assert!(st.cooler.ok().unwrap().brightness == 80);
+        assert!(st.cooler.ok().unwrap().brightness == Some(80));
     }
 
     #[test]
@@ -2682,7 +2713,7 @@ mod tests {
             if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
                 panic!("first run dies");
             }
-            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: Some(1) }));
             let _ = rx.recv(); // stay until the test drops the sender
         }
         fn reset(s: &mut State) {
@@ -2730,7 +2761,7 @@ mod tests {
             if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
                 update(&st, &ctx, |_| panic!("boom while holding the lock"));
             }
-            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: Some(1) }));
             let _ = rx.recv(); // stay until the test drops the sender
         }
         fn reset(s: &mut State) {
