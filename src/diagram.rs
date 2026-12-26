@@ -9,7 +9,13 @@ const GRESOURCE: &str = "/usr/share/piper/piper.gresource";
 const SVG_DIR: &str = "/org/freedesktop/Piper/svgs/";
 
 fn extract(name: &str) -> Option<Vec<u8>> {
-    let out = Command::new("gresource").args(["extract", GRESOURCE, &format!("{SVG_DIR}{name}")]).output().ok()?;
+    let mut c = Command::new("gresource");
+    c.args(["extract", GRESOURCE, &format!("{SVG_DIR}{name}")]);
+    extract_cmd(c, std::time::Duration::from_millis(500))
+}
+
+fn extract_cmd(c: Command, limit: std::time::Duration) -> Option<Vec<u8>> {
+    let out = crate::audio::output_with_timeout(c, limit).ok()?;
     out.status.success().then_some(out.stdout)
 }
 
@@ -224,4 +230,14 @@ mod prop_tests {
             let _ = Diagram::new(&bytes);
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_stalled_artwork_tool_returns_none_quickly() {
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", "exec /bin/sleep 2"]);
+    let start = std::time::Instant::now();
+    assert!(extract_cmd(c, std::time::Duration::from_millis(100)).is_none());
+    assert!(start.elapsed() < std::time::Duration::from_secs(1), "UI waits {:?}", start.elapsed());
 }

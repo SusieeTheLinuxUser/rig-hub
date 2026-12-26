@@ -230,19 +230,46 @@ fn action_of(kind: u32, v: &Value<'_>) -> Action {
     }
 }
 
+/// Run a zbus future with a hard wall-clock limit so a wedged D-Bus daemon or
+/// unresponsive service (`ratbagd`) cannot hang the worker forever.
+pub(crate) fn zbus_timeout<T>(
+    limit: Duration,
+    fut: impl std::future::Future<Output = Result<T>>,
+    what: &str,
+) -> Result<T> {
+    zbus::block_on(futures_lite::future::or(
+        fut,
+        async {
+            async_io::Timer::after(limit).await;
+            bail!("{what} timed out after {} ms", limit.as_millis())
+        },
+    ))
+}
+
 /// Talks to ratbagd. All calls block; run them on a worker thread.
 pub struct Ratbag {
     conn: Connection,
+    timeout: Duration,
 }
 
 impl Ratbag {
     pub fn connect() -> Result<Self> {
-        let conn = zbus::block_on(Connection::system())?;
-        Ok(Self { conn })
+        Self::connect_with(zbus::connection::Builder::system(), Duration::from_secs(5))
+    }
+
+    fn connect_with(builder: zbus::connection::Builder<'_>, timeout: Duration) -> Result<Self> {
+        let conn = zbus_timeout(
+            timeout,
+            async { Ok(builder.method_timeout(timeout).build().await?) },
+            "ratbagd D-Bus connect",
+        )?;
+        Ok(Self { conn, timeout })
     }
 
     pub fn load(&self) -> Result<Mouse> {
-        zbus::block_on(self.load_async())
+        // load_async walks profiles/resolutions/buttons sequentially, so give it 2x the
+        // per-call limit overall while still bounding a wedged or very slow ratbagd.
+        zbus_timeout(self.timeout.saturating_mul(2), self.load_async(), "ratbagd load")
     }
 
     async fn load_async(&self) -> Result<Mouse> {
@@ -307,39 +334,55 @@ impl Ratbag {
     }
 
     pub fn set_action(&self, button: &OwnedObjectPath, action: &Action) -> Result<()> {
-        zbus::block_on(async {
-            let p = proxy(&self.conn, button, "Button").await?;
-            p.set_property("Mapping", action.to_dbus()).await?;
-            Ok(())
-        })
+        zbus_timeout(
+            self.timeout,
+            async {
+                let p = proxy(&self.conn, button, "Button").await?;
+                p.set_property("Mapping", action.to_dbus()).await?;
+                Ok(())
+            },
+            "ratbagd set_action",
+        )
     }
 
     pub fn set_dpi(&self, res: &Resolution, dpi: u32) -> Result<()> {
-        zbus::block_on(async {
-            let p = proxy(&self.conn, &res.path, "Resolution").await?;
-            let v = if res.pair {
-                Value::from((dpi, dpi))
-            } else {
-                Value::U32(dpi)
-            };
-            p.set_property("Resolution", v).await?;
-            Ok(())
-        })
+        zbus_timeout(
+            self.timeout,
+            async {
+                let p = proxy(&self.conn, &res.path, "Resolution").await?;
+                let v = if res.pair {
+                    Value::from((dpi, dpi))
+                } else {
+                    Value::U32(dpi)
+                };
+                p.set_property("Resolution", v).await?;
+                Ok(())
+            },
+            "ratbagd set_dpi",
+        )
     }
 
     /// `iface` is "Profile" or "Resolution"; both have SetActive().
     pub fn set_active(&self, path: &OwnedObjectPath, iface: &str) -> Result<()> {
-        zbus::block_on(async {
-            proxy(&self.conn, path, iface).await?.call::<_, _, u32>("SetActive", &()).await?;
-            Ok(())
-        })
+        zbus_timeout(
+            self.timeout,
+            async {
+                proxy(&self.conn, path, iface).await?.call::<_, _, u32>("SetActive", &()).await?;
+                Ok(())
+            },
+            "ratbagd set_active",
+        )
     }
 
     pub fn commit(&self, device: &OwnedObjectPath) -> Result<()> {
-        zbus::block_on(async {
-            proxy(&self.conn, device, "Device").await?.call::<_, _, u32>("Commit", &()).await?;
-            Ok(())
-        })
+        zbus_timeout(
+            self.timeout,
+            async {
+                proxy(&self.conn, device, "Device").await?.call::<_, _, u32>("Commit", &()).await?;
+                Ok(())
+            },
+            "ratbagd commit",
+        )
     }
 }
 
@@ -712,6 +755,75 @@ mod tests {
         assert_eq!(action_of(MACRO, &Value::Bool(false)), Action::Macro);
         // Special(0) has no table entry and still labels safely
         assert_eq!(Action::Special(0).label(), "Special");
+    }
+
+    #[test]
+    fn stalled_dbus_connect_times_out() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc::channel;
+        let (client, server) = UnixStream::pair().unwrap();
+        let (tx, rx) = channel();
+        let join = std::thread::spawn(move || {
+            let r = Ratbag::connect_with(
+                zbus::connection::Builder::unix_stream(client),
+                Duration::from_millis(100),
+            );
+            let _ = tx.send(r.is_err());
+        });
+        let done = rx.recv_timeout(Duration::from_secs(1));
+        drop(server);
+        let _ = join.join();
+        assert_eq!(done, Ok(true), "connect hung instead of timing out");
+    }
+
+    #[test]
+    fn stalled_ratbagd_load_and_commit_time_out() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc::channel;
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let cmd = line.trim_start_matches('\0').trim();
+                if cmd.starts_with("AUTH") {
+                    let _ = server.write_all(b"OK 00000000000000000000000000000000\r\n");
+                } else if cmd == "NEGOTIATE_UNIX_FD" {
+                    let _ = server.write_all(b"ERROR\r\n");
+                } else if cmd == "BEGIN" {
+                    break;
+                }
+                line.clear();
+            }
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = reader.read(&mut buf)
+                && n > 0
+                && let Ok(hello) = zbus::Message::from_parts(buf[..n].to_vec(), &mut Vec::new())
+                && let Ok(reply) = zbus::Message::method_return(&hello.header()).build(&":1.1")
+            {
+                let _ = server.write_all(reply.data());
+            }
+            // Keep the socket open without replying to ratbagd calls.
+            let mut sink = [0u8; 256];
+            while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+        });
+        let rb = Ratbag::connect_with(
+            zbus::connection::Builder::unix_stream(client),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let (tx, rx) = channel();
+        let load_res = std::thread::spawn(move || {
+            let load_err = rb.load().is_err();
+            let dev: OwnedObjectPath = "/org/freedesktop/ratbag1/device0".try_into().unwrap();
+            let commit_err = rb.commit(&dev).is_err();
+            let _ = tx.send((load_err, commit_err));
+        });
+        let done = rx.recv_timeout(Duration::from_secs(2));
+        assert_eq!(done, Ok((true, true)), "ratbagd load/commit hung instead of timing out");
+        let _ = load_res.join();
+        let _ = srv.join();
     }
 }
 

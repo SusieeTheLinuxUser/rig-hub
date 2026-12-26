@@ -75,7 +75,9 @@ fn setup_fonts(ctx: &egui::Context) {
     let mut defaults = fonts.families[&FontFamily::Proportional].clone();
     let find = |pattern: &str| -> Option<Vec<u8>> {
         // audio::command also sets CREATE_NO_WINDOW on Windows, so no black window flashes
-        let out = audio::command("fc-match").args(["-f", "%{file}", pattern]).output().ok()?;
+        let mut c = audio::command("fc-match");
+        c.args(["-f", "%{file}", pattern]);
+        let out = audio::output_with_timeout(c, Duration::from_millis(500)).ok()?;
         std::fs::read(String::from_utf8(out.stdout).ok()?).ok()
     };
     if let Some(regular) = find("sans-serif") {
@@ -1035,11 +1037,9 @@ fn kwin_raise() {
             return;
         }
         let kwin = |path: &str, method: &str, args: &[&str]| {
-            std::process::Command::new("dbus-send")
-                .args(["--session", "--print-reply", "--dest=org.kde.KWin", path, method])
-                .args(args)
-                .output()
-                .ok()
+            let mut c = std::process::Command::new("dbus-send");
+            c.args(["--session", "--print-reply", "--dest=org.kde.KWin", path, method]).args(args);
+            audio::output_with_timeout(c, Duration::from_secs(2)).ok()
         };
         // a freshly opened window may not be mapped yet, so try again a bit later
         for wait in [250, 750] {
