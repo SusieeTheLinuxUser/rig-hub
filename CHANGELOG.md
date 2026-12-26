@@ -49,6 +49,8 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - Clicking another page after typing a slider value keeps that value. A mic mute
   click flips at once so a second click toggles back. Settings save while the window
   sits in the tray on Windows and macOS.
+- Headset reconnect still re-sends confirmed sidetone and auto-off. A failed LCD
+  info read retries while the cooler stays plugged in.
 - The Windows installer (`irm … | iex`) no longer leaves `$ErrorActionPreference` and
   its variables in the caller's session.
 

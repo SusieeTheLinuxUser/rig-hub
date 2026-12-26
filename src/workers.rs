@@ -329,6 +329,8 @@ pub struct State {
     /// everything else with a battery, from UPower
     pub batteries: Vec<audio::PowerDevice>,
     pub mic: Dev<Mic>,
+    /// optimistic mute the UI already showed; polls must not overwrite it until amixer finishes
+    pub mic_mute_pending: Option<bool>,
     pub busy: Option<&'static str>,
     /// an LCD image/rotation upload is queued or running. Set by the UI when it sends one,
     /// cleared by the cooler worker in the same update that stores the result, so rotation
@@ -563,7 +565,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
             s.dpi_stage = None; // the next mouse may not report one
             s.hid_profile = None;
             if s.busy == Some(MOUSE_BUSY) {
-                s.busy = None;
+                s.busy = s.lcd_running.then_some(LCD_BUSY);
             }
         },
         mouse,
@@ -693,6 +695,16 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                 };
                 if gone {
                     kraken = None; // reopen (and mark Missing) on the next round
+                } else if let Some(k) = &kraken
+                    && matches!(&lock_state(&st).cooler, Dev::Ok(c) if c.brightness.is_none())
+                    && let Ok((b, _)) = k.lcd_info()
+                {
+                    // a transient lcd_info failure must not hide the slider until reopen
+                    update(&st, &ctx, |s| {
+                        if let Dev::Ok(c) = &mut s.cooler {
+                            c.brightness = Some(b);
+                        }
+                    });
                 }
                 continue;
             }
@@ -895,9 +907,10 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 let r = r.and_then(|()| rb.commit(&device));
                 let ok = r.is_ok();
                 update(&st, &ctx, |s| {
-                    // only our own marker: an LCD upload may have set it meanwhile
+                    // only our own marker: an LCD upload may have set it meanwhile.
+                    // if the upload started while we owned busy, hand the spinner over
                     if s.busy == Some(MOUSE_BUSY) {
-                        s.busy = None;
+                        s.busy = s.lcd_running.then_some(LCD_BUSY);
                     }
                     mouse_done(s, &r, &cmd);
                 });
@@ -1406,7 +1419,16 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 // must not fire them again immediately — the headset may not take writes yet
                 let came = came_back(was_ok, was_off, &dev);
                 if came {
-                    resend = reapply(&st, &ctx).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
+                    // State.headset is still the previous poll (Loading at startup): use the
+                    // headset that just became usable, or reapply skips every confirmed value
+                    let caps = match &dev {
+                        Dev::Ok(h) => (h.sidetone, h.inactive_time),
+                        _ => (false, false),
+                    };
+                    resend = reapply_with(&st, &ctx, audio::headset_set, caps)
+                        .into_iter()
+                        .map(|(f, v, n)| (f, v, n, 1))
+                        .collect();
                 }
                 // bounded retry of failed re-sends on later live polls while the headset stays
                 // connected; a later detected reconnect restarts the count via came above
@@ -1473,28 +1495,18 @@ fn reapply_list(s: &State) -> Vec<(&'static str, u32, &'static str)> {
     v
 }
 
-/// Re-send the last confirmed sidetone/auto-off to a headset that just (re)appeared.
-/// Returns the entries that failed, for the bounded retry on later polls.
-fn reapply(st: &Shared, ctx: &Context) -> Vec<(&'static str, u32, &'static str)> {
-    reapply_with(st, ctx, audio::headset_set)
-}
-
 /// The todo list is computed under the lock and the lock released before any device I/O:
 /// holding it across the loop would stall the UI during each write and deadlock the worker
 /// on the first failed re-send, when `toast` locks the same mutex. Returns the failed entries.
+/// `caps` is the headset that just became usable, not `State.headset` (still the previous poll).
 fn reapply_with(
     st: &Shared,
     ctx: &Context,
     set: impl Fn(&str, u32) -> anyhow::Result<()>,
+    caps: (bool, bool),
 ) -> Vec<(&'static str, u32, &'static str)> {
-    let (todo, sidetone, idle) = {
-        let s = lock_state(st);
-        let (sidetone, idle) = match s.headset.ok() {
-            Some(h) => (h.sidetone, h.inactive_time),
-            None => (false, false),
-        };
-        (reapply_list(&s), sidetone, idle)
-    };
+    let todo = reapply_list(&lock_state(st));
+    let (sidetone, idle) = caps;
     let mut failed = Vec::new();
     for (flag, value, name) in todo {
         // a headset that cannot do sidetone or auto-off must not get the previous one's values
@@ -1660,7 +1672,16 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
             None => Dev::Missing("No Blue Yeti found.".into()),
         };
         let card = dev.ok().map(|m| m.card.clone());
-        update(&st, &ctx, |s| s.mic = dev);
+        update(&st, &ctx, |s| {
+            let pending = s.mic_mute_pending;
+            s.mic = dev;
+            if let Some(want) = pending
+                && let Dev::Ok(m) = &mut s.mic
+                && let Some(g) = &mut m.gain
+            {
+                g.on = want;
+            }
+        });
 
         // short poll: the mute button on the mic flips the capture switch
         match rx.recv_timeout(Duration::from_secs(3)) {
@@ -1685,6 +1706,9 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
 /// The Yeti's controls change in `State` only when amixer took the value; the UI reads
 /// `State`, so it never shows a switch or level the mic refused.
 fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
+    if matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap")) {
+        st.mic_mute_pending = None;
+    }
     if r.is_err() {
         return;
     }
@@ -1988,12 +2012,25 @@ mod tests {
         let (done_tx, done_rx) = channel();
         let (st2, ctx2) = (st.clone(), ctx.clone());
         let failed = std::thread::spawn(move || {
-            let failed = reapply_with(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")));
+            let failed = reapply_with(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")), (true, true));
             let _ = done_tx.send(());
             failed
         });
         assert!(done_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "reapply deadlocked on the state lock");
         let failed = failed.join().unwrap();
+        // startup: State.headset is still Loading, but the freshly polled headset can take both
+        let loading: Shared = Arc::new(Mutex::new(State::new(Settings {
+            sidetone: Some(64),
+            idle_minutes: Some(30),
+            ..Default::default()
+        })));
+        let sent = std::cell::RefCell::new(Vec::new());
+        let none_failed = reapply_with(&loading, &Context::default(), |flag, _| {
+            sent.borrow_mut().push(flag.to_string());
+            Ok(())
+        }, (true, true));
+        assert!(none_failed.is_empty());
+        assert_eq!(*sent.borrow(), vec!["-s".to_string(), "-i".to_string()]);
         let s = lock_state(&st);
         let t = s.toast.as_ref().expect("a failed re-send must raise an error toast");
         assert!(t.error);

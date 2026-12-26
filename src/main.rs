@@ -613,6 +613,15 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
         });
         return Some(v);
     }
+    if r.changed() && !r.dragged() && !held {
+        // typed Enter / leaving the box: send now. A page change would otherwise
+        // drop the 0.4 s settle because the slider is no longer drawn.
+        ui.data_mut(|d| {
+            d.remove::<u32>(id);
+            d.remove::<f64>(due_id);
+        });
+        return Some(v);
+    }
     if r.changed() && !r.dragged() {
         ui.data_mut(|d| {
             d.insert_temp(id, v);
@@ -2296,6 +2305,7 @@ impl App {
                 // flip now so a second click before amixer returns toggles back
                 send("Mic", "capture", if live { "nocap" } else { "cap" }.into());
                 g.on = !live;
+                st.mic_mute_pending = Some(g.on);
             }
             ui.add_space(6.0);
             card(ui, p, "Input gain", |ui| {
