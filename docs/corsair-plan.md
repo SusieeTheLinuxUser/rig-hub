@@ -76,7 +76,7 @@ to stay remapped with no daemon has to capture those writes themselves.
 The receiver `1b1c:0a97` is a Corsair Slipstream dongle. The headset behind
 it is `1b1c:0a96`. Control is Bragi HID on the vendor collection
 **usage page `0xFF42`, usage `0x0001`**. Report id `0x02` out, `0x01` in,
-64-byte payloads. A subdevice byte routes the packet: `0x08` the receiver,
+64 bytes including the report ID. A subdevice byte routes the packet: `0x08` the receiver,
 `0x09` the headset.
 
 This is not the older HS80 (`1b1c:0a6b` and similar), whose sidetone is an
@@ -108,7 +108,8 @@ Sources:
   `0x10`, and the status it returns is always `BATTERY_AVAILABLE` (or
   unavailable). That is why the card used to say "on battery" while the
   cable was plugged in.
-- **chrisingram22/hs80-battery-widget**, `RESULTS.md`, captured 2026-10-16
+- **chrisingram22/hs80-battery-widget**, [Windows 11 capture](https://github.com/chrisingram22/hs80-battery-widget/blob/c804f98bc37869c24ee2189575072fb68d1d83b9/RESULTS.md#L34-L61)
+  and [USB-C charging log](https://github.com/chrisingram22/hs80-battery-widget/blob/c804f98bc37869c24ee2189575072fb68d1d83b9/RESULTS.md#L152-L164), captured 2026-10-16
   on `1b1c:0a97` with iCUE running. Same collection. Battery
   `02 09 02 0f` → `01 01 02 00 c2 01` = 450 = 45.0%. Charge
   `02 09 02 10` → `01 01 02 00 02 00` on battery, and after USB-C plug-in
@@ -117,10 +118,7 @@ Sources:
   boom is up. Reply layout: `[0]` report id `0x01`, `[1]` route, `[2]`
   command echo `0x02`, `[3]` status `0x00`, `[4..5]` uint16 LE. The property
   id is not echoed, so a reply has to be matched to the request that was
-  just sent. Linux hidapi writes the same frame as 65 bytes starting
-  `00 02 09 02 …` (what HeadsetControl sends). Windows hidapi writes 64
-  bytes starting at report id `0x02`. Do not send the software-mode set
-  `02 08 01 03 00 02`.
+  just sent. Do not send the software-mode set `02 08 01 03 00 02`.
 - **ToastKiste21/corsair-hs80-max-re**, `docs/bragi_protocol.md`. Same
   transport (report ids, 64 bytes, subdevice `0x09` = child 1). Property
   table: `0x0f` battery, `0x10` battery status, `0xa6` mic mute. The table
@@ -136,6 +134,33 @@ HeadsetControl issue 321 is closed by the 4.0.0 work for `0a97`. A distro
 package older than 4.0.0 still prints an empty device list for this
 receiver. Rig Hub then shows "No headset found" and does not attempt the
 charge read.
+
+### Why the GET buffers differ
+
+Rig Hub uses [hidapi 2.6.7](../Cargo.lock#L1420) with [linux-native on Linux and the defaults elsewhere](../Cargo.toml#L26-L36).
+Both GETs use `02 09 02` followed by `10` (charge) or `a6` (mute) and 60 zero bytes.
+
+- **Windows** counts the [report ID in the report length](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/hidpi/ns-hidpi-_hidp_caps).
+  The [default build](https://github.com/ruabmbua/hidapi-rs/blob/8729463f8a96b6d4671b7ef114b5ead65ccd7469/build.rs#L174-L190)
+  uses the [C backend](https://github.com/libusb/hidapi/blob/ff67c77daddbd8e61ad3873ac16f8edc005f943f/windows/hid.c#L1081-L1106), which
+  pads short writes at the end and passes longer ones to `WriteFile` unchanged.
+  A leading zero would select ID zero. Send the captured 64 bytes directly.
+- **Linux** keeps the extra `00` before those 64 bytes, as in [OpenLinkHub](https://github.com/jurkovic-nikola/OpenLinkHub/blob/4bf0a064de6a4540d3480e85c2b7d1e39951d601/src/devices/hs80maxW/hs80maxW.go#L1715-L1764).
+  [hidapi](https://github.com/ruabmbua/hidapi-rs/blob/8729463f8a96b6d4671b7ef114b5ead65ccd7469/src/linux_native.rs#L496-L538)
+  passes all 65 bytes to hidraw. The [USB HID driver](https://github.com/torvalds/linux/blob/v6.18/drivers/hid/usbhid/hid-core.c#L905-L968)
+  removes the zero from the data sent over USB.
+- **macOS** keeps the existing 65-byte write. [hidapi](https://github.com/libusb/hidapi/blob/ff67c77daddbd8e61ad3873ac16f8edc005f943f/mac/hid.c#L1111-L1129)
+  passes ID zero separately and the remaining 64 bytes to IOKit. Untested on hardware.
+
+Read up to 64 bytes on both Windows and Linux. [Windows hidapi](https://github.com/libusb/hidapi/blob/ff67c77daddbd8e61ad3873ac16f8edc005f943f/windows/hid.c#L1167-L1219)
+only skips an initial zero, and [Linux hidraw](https://docs.kernel.org/hid/hidraw.html#read) keeps numbered reports intact.
+Both leave reply ID `01` at byte 0.
+
+On Windows, first check that `headsetcontrol -b -o json` lists the HS80 MAX
+as the first device. Otherwise [the worker](../src/workers.rs#L1373-L1384)
+never reaches these GETs. The [Windows capture](https://github.com/chrisingram22/hs80-battery-widget/blob/c804f98bc37869c24ee2189575072fb68d1d83b9/RESULTS.md#L119-L126)
+found the control collection on interface 3, while [HeadsetControl](https://github.com/Sapd/HeadsetControl/blob/9e52de8b3864ab6f0f662a83d5fc4256bd2b2065/lib/devices/corsair_void_v2w.hpp#L54-L59)
+specifies interface 4. Rig Hub selects it by usage.
 
 ## Features that matter when leaving iCUE and G HUB
 
@@ -163,7 +188,7 @@ remaps through KDE came later, in PR #75.)
 
 The poll still runs HeadsetControl for the percent, sidetone capability and
 auto-off capability. Only when the product name contains "HS80 MAX" does the
-worker send one extra GET (`00 02 09 02 10`), retried once if the reply is not a charge flag, and on `01 01 02 00 01 00`,
+worker send one extra GET (property `10`), retried once if the reply is not a charge flag, and on `01 01 02 00 01 00`,
 mark the existing battery value as charging. No software-mode write.
 
 Hand check (not run here): with HeadsetControl ≥ 4.0.0, open the headset

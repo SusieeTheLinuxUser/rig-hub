@@ -210,10 +210,8 @@ pub struct Hs80Flags {
 /// Open the vendor collection once (usage page 0xFF42, usage 0x0001) and GET
 /// property 0x10, then property 0xa6, on that same handle.
 ///
-/// Each write is the Linux hidapi form HeadsetControl uses (`00 02 09 02 …`,
-/// 65 bytes). It does not send the
-/// software-mode switch (`02 08 01 03 00 02`), which takes the headset over
-/// and pops the audio.
+/// Never send the software-mode switch (`02 08 01 03 00 02`), which takes
+/// the headset over and pops the audio.
 pub fn read_hs80_flags() -> Option<Hs80Flags> {
     let api = hidapi::HidApi::new().ok()?;
     let info = hs80_control_device(&api)?;
@@ -255,16 +253,33 @@ fn hs80_flags(dev: &impl BragiPort) -> Hs80Flags {
     Hs80Flags { charging, mic_muted }
 }
 
-/// One Bragi GET (`00 02 09 02 <property>`). A write or read error stops this
-/// property; the caller still owns the handle for the next one.
+// Windows passes byte 0 straight to WriteFile as the report ID. See docs/corsair-plan.md.
+fn hs80_windows_request(property: u8) -> [u8; 64] {
+    let mut req = [0; 64];
+    req[..4].copy_from_slice(&[0x02, 0x09, 0x02, property]);
+    req
+}
+
+// Linux USB HID strips the leading zero. Preserve the existing macOS write too.
+#[cfg(any(not(windows), test))]
+fn hs80_linux_request(property: u8) -> [u8; 65] {
+    let mut req = [0; 65];
+    req[1..].copy_from_slice(&hs80_windows_request(property));
+    req
+}
+
+/// One Bragi GET. A write or read error stops this property. The caller still
+/// owns the handle for the next one.
 ///
 /// A report that `parse` rejects (the first one is sometimes the paired headset id) is
 /// skipped and the read goes on, and the GET is sent a second time only when no answer came
 /// in time. Asking again right after a stray report left a second answer in the queue, and
 /// replies don't name their property: "charging" (01 00) then read as "mic muted".
 fn hs80_get(dev: &impl BragiPort, property: u8, parse: fn(&[u8]) -> Option<bool>) -> Option<bool> {
-    let mut req = [0u8; 65];
-    req[..5].copy_from_slice(&[0x00, 0x02, 0x09, 0x02, property]);
+    #[cfg(windows)]
+    let req = hs80_windows_request(property);
+    #[cfg(not(windows))]
+    let req = hs80_linux_request(property);
     hs80_drain(dev);
     for _ in 0..2 {
         dev.send(&req)?;
@@ -502,6 +517,18 @@ mod tests {
         assert_eq!(h.name, "SteelSeries Arctis 7");
     }
 
+    #[test]
+    fn hs80_get_reports_match_both_platforms() {
+        for property in [0x10, 0xa6] {
+            let mut windows = [0; 64];
+            windows[..4].copy_from_slice(&[0x02, 0x09, 0x02, property]);
+            let mut linux = [0; 65];
+            linux[..5].copy_from_slice(&[0x00, 0x02, 0x09, 0x02, property]);
+            assert_eq!(hs80_linux_request(property), linux);
+            assert_eq!(hs80_windows_request(property), windows);
+        }
+    }
+
     /// A receiver that answers every GET, with `extra` reports arriving ahead of the first answer.
     struct FakeReceiver {
         queue: std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>,
@@ -514,7 +541,12 @@ mod tests {
         fn send(&self, req: &[u8]) -> Option<()> {
             let mut q = self.queue.borrow_mut();
             q.extend(self.extra.borrow_mut().drain(..));
-            let v = if req[4] == 0x10 { self.charge } else { self.muted };
+            let property = req[if cfg!(windows) { 3 } else { 4 }];
+            let v = match property {
+                0x10 => self.charge,
+                0xa6 => self.muted,
+                _ => panic!("unexpected HS80 property {property:#x}"),
+            };
             q.push_back(vec![0x01, 0x01, 0x02, 0x00, v, 0x00]);
             Some(())
         }
