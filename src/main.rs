@@ -69,6 +69,13 @@ fn icon_rgba(size: u32) -> Vec<u8> {
         .collect()
 }
 
+/// After this many `gresource` timeouts in a row, stop retrying until the window reopens.
+const ARTWORK_TIMEOUT_LIMIT: u8 = 3;
+
+fn artwork_timeouts_exhausted(timeouts: u8) -> bool {
+    timeouts >= ARTWORK_TIMEOUT_LIMIT
+}
+
 /// Use the desktop's own sans font when fontconfig can tell us which one it is.
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -848,6 +855,10 @@ struct App {
     diagram: Option<(String, Option<diagram::Diagram>)>, // (model, artwork)
     /// a gresource timeout is retried after this, instead of caching "no picture"
     diagram_retry_at: Option<Instant>,
+    /// timeouts in a row for the current mouse model; after three, stop until the window reopens
+    diagram_timeouts: u8,
+    /// true after those timeouts, so the page does not claim Piper is missing
+    diagram_gave_up: bool,
     selected: Option<usize>,
     /// a key recording in progress, bound to the (profile index, button index) where it
     /// started — a HID++ profile change meanwhile must not retarget it
@@ -905,6 +916,8 @@ impl App {
             tray_rx,
             diagram: None,
             diagram_retry_at: None,
+            diagram_timeouts: 0,
+            diagram_gave_up: false,
             selected: None,
             capture: None,
             preview: None,
@@ -925,6 +938,8 @@ impl App {
         self.logo = load_logo(ctx);
         self.diagram = None;
         self.diagram_retry_at = None;
+        self.diagram_timeouts = 0;
+        self.diagram_gave_up = false;
         self.preview = None;
         self.preview_base = None;
         self.repaint.set(ctx);
@@ -1614,20 +1629,37 @@ impl App {
             let model = lock_state(&self.st).mouse.ok().map(|m| m.model.clone());
             if let Some(model) = model
                 && self.diagram.as_ref().is_none_or(|d| d.0 != model)
-                && self.diagram_retry_at.is_none_or(|t| Instant::now() >= t)
             {
-                match diagram::piper_artwork(&model) {
-                    diagram::Artwork::Svg(svg) => {
-                        self.diagram = Some((model, diagram::Diagram::new(&svg)));
-                        self.diagram_retry_at = None;
-                    }
-                    diagram::Artwork::Missing => {
-                        self.diagram = Some((model, None));
-                        self.diagram_retry_at = None;
-                    }
-                    diagram::Artwork::Timeout => {
-                        self.diagram = None;
-                        self.diagram_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                if self.diagram.as_ref().is_some_and(|d| d.0 != model) {
+                    self.diagram_timeouts = 0;
+                    self.diagram_gave_up = false;
+                    self.diagram_retry_at = None;
+                }
+                if !self.diagram_gave_up && self.diagram_retry_at.is_none_or(|t| Instant::now() >= t) {
+                    match diagram::piper_artwork(&model) {
+                        diagram::Artwork::Svg(svg) => {
+                            self.diagram = Some((model, diagram::Diagram::new(&svg)));
+                            self.diagram_retry_at = None;
+                            self.diagram_timeouts = 0;
+                            self.diagram_gave_up = false;
+                        }
+                        diagram::Artwork::Missing => {
+                            self.diagram = Some((model, None));
+                            self.diagram_retry_at = None;
+                            self.diagram_timeouts = 0;
+                            self.diagram_gave_up = false;
+                        }
+                        diagram::Artwork::Timeout => {
+                            self.diagram_timeouts = self.diagram_timeouts.saturating_add(1);
+                            if artwork_timeouts_exhausted(self.diagram_timeouts) {
+                                self.diagram = Some((model, None));
+                                self.diagram_retry_at = None;
+                                self.diagram_gave_up = true;
+                            } else {
+                                self.diagram = None;
+                                self.diagram_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                            }
+                        }
                     }
                 }
             }
@@ -1980,7 +2012,7 @@ impl App {
                             ui.end_row();
                         }
                     });
-                    if self.diagram.is_some() {
+                    if self.diagram.is_some() && !self.diagram_gave_up {
                         ui.label(RichText::new("Install Piper to get a picture of your mouse here.").small().color(p.sub));
                     }
                 }
@@ -2842,6 +2874,14 @@ mod save_tests {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    #[test]
+    fn artwork_retries_stop_after_three_timeouts() {
+        assert!(!artwork_timeouts_exhausted(1));
+        assert!(!artwork_timeouts_exhausted(2));
+        assert!(artwork_timeouts_exhausted(3));
+        assert!(artwork_timeouts_exhausted(4));
+    }
 
     fn state() -> State {
         State {
