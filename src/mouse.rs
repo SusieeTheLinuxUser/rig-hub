@@ -374,6 +374,20 @@ impl Ratbag {
         )
     }
 
+    /// Path and ratbag model of the mouse ratbagd currently sees. Used to refuse a queued
+    /// command after a different mouse reused the same hidraw node.
+    pub fn current_device(&self) -> Result<(OwnedObjectPath, String)> {
+        zbus_timeout(self.timeout, self.current_device_async(), "ratbagd device")
+    }
+
+    async fn current_device_async(&self) -> Result<(OwnedObjectPath, String)> {
+        let root: OwnedObjectPath = "/org/freedesktop/ratbag1".try_into()?;
+        let devices: Vec<OwnedObjectPath> = get(&proxy(&self.conn, &root, "Manager").await?, "Devices").await?;
+        let path = devices.into_iter().next().context("ratbagd sees no mouse")?;
+        let model = get(&proxy(&self.conn, &path, "Device").await?, "Model").await?;
+        Ok((path, model))
+    }
+
     pub fn commit(&self, device: &OwnedObjectPath) -> Result<()> {
         zbus_timeout(
             self.timeout,

@@ -8,15 +8,25 @@ use std::process::Command;
 const GRESOURCE: &str = "/usr/share/piper/piper.gresource";
 const SVG_DIR: &str = "/org/freedesktop/Piper/svgs/";
 
-fn extract(name: &str) -> Option<Vec<u8>> {
+fn extract(name: &str) -> Extracted {
     let mut c = Command::new("gresource");
     c.args(["extract", GRESOURCE, &format!("{SVG_DIR}{name}")]);
-    extract_cmd(c, std::time::Duration::from_millis(500))
+    extract_cmd(c, std::time::Duration::from_secs(3))
 }
 
-fn extract_cmd(c: Command, limit: std::time::Duration) -> Option<Vec<u8>> {
-    let out = crate::audio::output_with_timeout(c, limit).ok()?;
-    out.status.success().then_some(out.stdout)
+enum Extracted {
+    Data(Vec<u8>),
+    Absent,
+    Timeout,
+}
+
+fn extract_cmd(c: Command, limit: std::time::Duration) -> Extracted {
+    match crate::audio::output_with_timeout(c, limit) {
+        Ok(out) if out.status.success() => Extracted::Data(out.stdout),
+        Ok(_) => Extracted::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Extracted::Timeout,
+        Err(_) => Extracted::Absent,
+    }
 }
 
 /// The Svg= entry the lookup ini picks for `model`, or None. The name always
@@ -39,10 +49,30 @@ fn lookup_svg(ini: &str, model: &str) -> Option<String> {
     svg
 }
 
+/// Piper artwork for a ratbag model, or why it is missing. A timeout is not "no artwork":
+/// the caller should retry instead of caching a blank picture.
+pub enum Artwork {
+    Svg(Vec<u8>),
+    Missing,
+    Timeout,
+}
+
 /// Piper's artwork for a ratbag model string like "usb:046d:c08b:0".
-pub fn piper_svg(model: &str) -> Option<Vec<u8>> {
-    let ini = String::from_utf8(extract("svg-lookup.ini")?).ok()?;
-    extract(&lookup_svg(&ini, model)?)
+pub fn piper_artwork(model: &str) -> Artwork {
+    let ini = match extract("svg-lookup.ini") {
+        Extracted::Data(bytes) => match String::from_utf8(bytes) {
+            Ok(ini) => ini,
+            Err(_) => return Artwork::Missing,
+        },
+        Extracted::Absent => return Artwork::Missing,
+        Extracted::Timeout => return Artwork::Timeout,
+    };
+    let Some(name) = lookup_svg(&ini, model) else { return Artwork::Missing };
+    match extract(&name) {
+        Extracted::Data(svg) => Artwork::Svg(svg),
+        Extracted::Absent => Artwork::Missing,
+        Extracted::Timeout => Artwork::Timeout,
+    }
 }
 
 /// (width, height, highlighted button, color) the cached texture was drawn for.
@@ -238,6 +268,13 @@ fn a_stalled_artwork_tool_returns_none_quickly() {
     let mut c = Command::new("/bin/sh");
     c.args(["-c", "exec /bin/sleep 2"]);
     let start = std::time::Instant::now();
-    assert!(extract_cmd(c, std::time::Duration::from_millis(100)).is_none());
+    assert!(matches!(extract_cmd(c, std::time::Duration::from_millis(100)), Extracted::Timeout));
     assert!(start.elapsed() < std::time::Duration::from_secs(1), "UI waits {:?}", start.elapsed());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_missing_artwork_tool_is_absent_not_a_timeout() {
+    let c = Command::new("rig-hub-no-such-gresource-binary");
+    assert!(matches!(extract_cmd(c, std::time::Duration::from_millis(100)), Extracted::Absent));
 }
