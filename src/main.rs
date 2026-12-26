@@ -69,13 +69,22 @@ fn icon_rgba(size: u32) -> Vec<u8> {
         .collect()
 }
 
+/// After this many `gresource` timeouts in a row, stop retrying until the window reopens.
+const ARTWORK_TIMEOUT_LIMIT: u8 = 3;
+
+fn artwork_timeouts_exhausted(timeouts: u8) -> bool {
+    timeouts >= ARTWORK_TIMEOUT_LIMIT
+}
+
 /// Use the desktop's own sans font when fontconfig can tell us which one it is.
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut defaults = fonts.families[&FontFamily::Proportional].clone();
     let find = |pattern: &str| -> Option<Vec<u8>> {
         // audio::command also sets CREATE_NO_WINDOW on Windows, so no black window flashes
-        let out = audio::command("fc-match").args(["-f", "%{file}", pattern]).output().ok()?;
+        let mut c = audio::command("fc-match");
+        c.args(["-f", "%{file}", pattern]);
+        let out = audio::output_with_timeout(c, Duration::from_secs(3)).ok()?;
         std::fs::read(String::from_utf8(out.stdout).ok()?).ok()
     };
     if let Some(regular) = find("sans-serif") {
@@ -844,6 +853,12 @@ struct App {
     tray: Option<Tray>,
     tray_rx: Receiver<TrayMsg>,
     diagram: Option<(String, Option<diagram::Diagram>)>, // (model, artwork)
+    /// a gresource timeout is retried after this, instead of caching "no picture"
+    diagram_retry_at: Option<Instant>,
+    /// timeouts in a row for the current mouse model; after three, stop until the window reopens
+    diagram_timeouts: u8,
+    /// true after those timeouts, so the page does not claim Piper is missing
+    diagram_gave_up: bool,
     selected: Option<usize>,
     /// a key recording in progress, bound to the (profile index, button index) where it
     /// started — a HID++ profile change meanwhile must not retarget it
@@ -900,6 +915,9 @@ impl App {
             logo: load_logo(ctx),
             tray_rx,
             diagram: None,
+            diagram_retry_at: None,
+            diagram_timeouts: 0,
+            diagram_gave_up: false,
             selected: None,
             capture: None,
             preview: None,
@@ -919,6 +937,9 @@ impl App {
         theme::apply(ctx, &theme::by_name(&self.theme));
         self.logo = load_logo(ctx);
         self.diagram = None;
+        self.diagram_retry_at = None;
+        self.diagram_timeouts = 0;
+        self.diagram_gave_up = false;
         self.preview = None;
         self.preview_base = None;
         self.repaint.set(ctx);
@@ -1035,11 +1056,9 @@ fn kwin_raise() {
             return;
         }
         let kwin = |path: &str, method: &str, args: &[&str]| {
-            std::process::Command::new("dbus-send")
-                .args(["--session", "--print-reply", "--dest=org.kde.KWin", path, method])
-                .args(args)
-                .output()
-                .ok()
+            let mut c = std::process::Command::new("dbus-send");
+            c.args(["--session", "--print-reply", "--dest=org.kde.KWin", path, method]).args(args);
+            audio::output_with_timeout(c, Duration::from_secs(2)).ok()
         };
         // a freshly opened window may not be mapped yet, so try again a bit later
         for wait in [250, 750] {
@@ -1611,8 +1630,38 @@ impl App {
             if let Some(model) = model
                 && self.diagram.as_ref().is_none_or(|d| d.0 != model)
             {
-                let art = diagram::piper_svg(&model).and_then(|svg| diagram::Diagram::new(&svg));
-                self.diagram = Some((model, art));
+                if self.diagram.as_ref().is_some_and(|d| d.0 != model) {
+                    self.diagram_timeouts = 0;
+                    self.diagram_gave_up = false;
+                    self.diagram_retry_at = None;
+                }
+                if !self.diagram_gave_up && self.diagram_retry_at.is_none_or(|t| Instant::now() >= t) {
+                    match diagram::piper_artwork(&model) {
+                        diagram::Artwork::Svg(svg) => {
+                            self.diagram = Some((model, diagram::Diagram::new(&svg)));
+                            self.diagram_retry_at = None;
+                            self.diagram_timeouts = 0;
+                            self.diagram_gave_up = false;
+                        }
+                        diagram::Artwork::Missing => {
+                            self.diagram = Some((model, None));
+                            self.diagram_retry_at = None;
+                            self.diagram_timeouts = 0;
+                            self.diagram_gave_up = false;
+                        }
+                        diagram::Artwork::Timeout => {
+                            self.diagram_timeouts = self.diagram_timeouts.saturating_add(1);
+                            if artwork_timeouts_exhausted(self.diagram_timeouts) {
+                                self.diagram = Some((model, None));
+                                self.diagram_retry_at = None;
+                                self.diagram_gave_up = true;
+                            } else {
+                                self.diagram = None;
+                                self.diagram_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                            }
+                        }
+                    }
+                }
             }
         }
         let Some(path) = lock_state(&self.st).settings.lcd_image.clone() else { return };
@@ -1917,7 +1966,7 @@ impl App {
             for prof in &m.profiles {
                 let on = Some(prof.index) == selected;
                 if profile_pill(ui, on, prof.index).clicked() {
-                    let _ = self.w.mouse.send(MouseCmd::Activate(prof.path.clone(), "Profile"));
+                    let _ = self.w.mouse.send(MouseCmd::Activate(m.model.clone(), prof.path.clone(), "Profile"));
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1950,7 +1999,8 @@ impl App {
                     });
                 }
                 None => {
-                    // no artwork (Piper not installed): plain list
+                    // no artwork (Piper not installed): plain list. A timeout leaves
+                    // `diagram` empty so the next visit can retry, without the install hint.
                     egui::Grid::new("buttons").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
                         for b in &prof.buttons {
                             let sel = self.selected == Some(b.index as usize);
@@ -1962,7 +2012,9 @@ impl App {
                             ui.end_row();
                         }
                     });
-                    ui.label(RichText::new("Install Piper to get a picture of your mouse here.").small().color(p.sub));
+                    if self.diagram.is_some() && !self.diagram_gave_up {
+                        ui.label(RichText::new("Install Piper to get a picture of your mouse here.").small().color(p.sub));
+                    }
                 }
             }
         });
@@ -2025,7 +2077,7 @@ impl App {
             });
             if let Some(a) = set {
                 // the worker applies the action once ratbagd has taken it
-                let _ = self.w.mouse.send(MouseCmd::Action(b.path.clone(), a));
+                let _ = self.w.mouse.send(MouseCmd::Action(model.clone(), b.path.clone(), a));
             }
         }
 
@@ -2051,7 +2103,7 @@ impl App {
                     };
                     if let Some(dpi) = new.filter(|&d| d != r.dpi) {
                         // the worker applies the DPI once ratbagd has taken it
-                        let _ = self.w.mouse.send(MouseCmd::Dpi(r.clone(), dpi));
+                        let _ = self.w.mouse.send(MouseCmd::Dpi(model.clone(), r.clone(), dpi));
                     }
                     if r.default {
                         ui.label(RichText::new("default").small().color(p.sub));
@@ -2063,7 +2115,7 @@ impl App {
                         // offer "Use now" when both profiles agree
                         let enabled = active_idx == Some(prof.index);
                         if use_now_button(ui, enabled, "Activate this profile first (click its number in the picker) — a DPI stage can only be activated on the active profile.").clicked() {
-                            let _ = self.w.mouse.send(MouseCmd::Activate(r.path.clone(), "Resolution"));
+                            let _ = self.w.mouse.send(MouseCmd::Activate(model.clone(), r.path.clone(), "Resolution"));
                         }
                     }
                 });
@@ -2822,6 +2874,14 @@ mod save_tests {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    #[test]
+    fn artwork_retries_stop_after_three_timeouts() {
+        assert!(!artwork_timeouts_exhausted(1));
+        assert!(!artwork_timeouts_exhausted(2));
+        assert!(artwork_timeouts_exhausted(3));
+        assert!(artwork_timeouts_exhausted(4));
+    }
 
     fn state() -> State {
         State {
