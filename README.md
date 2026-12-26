@@ -40,7 +40,7 @@ Rig Hub stands on the shoulders of existing open-source drivers, so it supports 
 
 - **Mice**: anything [libratbag](https://github.com/libratbag/libratbag) supports (most Logitech G, Steelseries, Roccat, …). Live DPI pop-ups: Logitech HID++ mice. Needs `ratbagd` running. The mouse picture comes from [Piper](https://github.com/libratbag/piper) if installed.
 - **Keyboards**: any, for the status. Changing keys needs KDE Plasma 6 on Wayland with KDE Frameworks 6.11 or newer: Rig Hub switches on key options KDE already has, so there is no root, driver or background service, and your keys keep working without Rig Hub. Many games read the keys directly and ignore changes. RGB lighting stays out of scope; [OpenRGB](https://openrgb.org) does that well.
-- **Coolers**: NZXT Kraken Z, Kraken Elite 2024, Kraken Plus 2024. LCD protocol ported from [liquidctl](https://github.com/liquidctl/liquidctl).
+- **Coolers**: NZXT Kraken Z, Kraken Elite 2024, Kraken Plus 2024. Kraken 2023 and 2023 Elite are included but untested; on a Kraken 2023 the screen upload needs firmware 1.x. LCD protocol ported from [liquidctl](https://github.com/liquidctl/liquidctl).
 - **Headsets**: anything [HeadsetControl](https://github.com/Sapd/HeadsetControl) supports (Corsair, Logitech, SteelSeries, HyperX, …).
 - **Mics**: Blue Yeti (USB mixer controls via ALSA).
 
