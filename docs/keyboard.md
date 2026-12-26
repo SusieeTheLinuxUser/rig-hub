@@ -20,7 +20,7 @@ Code: `src/keyboard.rs`, the `keyboard` worker in `src/workers.rs`. Linux only; 
 
 ## Caps Lock guard
 
-- KWin keeps Caps Lock on when the keys change. So while its light is on (`/sys/class/leds/*::capslock`) a Caps Lock change is refused; the user would be stuck in capitals.
+- KWin keeps Caps Lock on when the keys change. So while its light is on (`/sys/class/leds/*::capslock`) setting Caps Lock to a remap is refused; the user would be stuck in capitals. Switching it back to Normal is allowed.
 - `grp_led:caps` makes that light show the layout instead, so it locks the Caps Lock row. Of the 233 shipped options only it and `caps:shiftlock` change what the light means.
 - About 1 in 20 people has no keyboard with that light. Then a change is not refused, so the page says how to get out of capitals.
 
@@ -40,4 +40,4 @@ Code: `src/keyboard.rs`, the `keyboard` worker in `src/workers.rs`. Linux only; 
 Dev rig: Corsair K70 CORE RGB over USB.
 
 - The real keyboard is listed with its link; the mouse and joystick are not. Unplug and replug shows "Not connected" and back. Battery of a wireless keyboard.
-- A remap works live, on the lock screen and after a new login. The reset button works with the mouse alone. With Caps Lock on, a Caps Lock change is refused.
+- A remap works live, on the lock screen and after a new login. The reset button works with the mouse alone. With Caps Lock on, setting Caps Lock to a remap is refused.
