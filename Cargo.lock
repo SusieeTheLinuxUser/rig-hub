@@ -3006,9 +3006,12 @@ name = "rig-hub"
 version = "0.1.0-alpha.7"
 dependencies = [
  "anyhow",
+ "async-io",
+ "async-process",
  "dirs",
  "eframe",
  "egui",
+ "futures-lite",
  "hidapi",
  "image",
  "imageproc",

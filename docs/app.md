@@ -52,7 +52,7 @@ Code: `src/main.rs`, `src/theme.rs`, `plasmoid/`, and `State` / `Settings` in `s
 
 - At startup a thread runs `curl -sSI --max-time 10 <repo>/releases/latest` and reads the tag from the `location:` header. Not the GitHub API: that allows only 60 requests an hour.
 - A newer tag shows a "⬆ Rig Hub X is out" button that opens the release page. Nothing is downloaded, and failures are silent.
-- It understands `X.Y.Z` plus `-alpha.N`, `-beta.N` and `-rc.N`. Anything else counts as "no update".
+- It understands `X.Y.Z` plus an optional `-alpha`, `-beta` or `-rc`, each with an optional `.N` (a missing number counts as 0). Anything else counts as "no update".
 
 ## Check by hand
 
