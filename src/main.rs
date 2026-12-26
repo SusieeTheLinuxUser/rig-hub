@@ -2287,7 +2287,7 @@ impl App {
         };
         header(ui, p, "Microphone", "Blue Yeti");
         let send = |control, direction, value: String| {
-            let _ = self.w.mic.send(MicCmd { control, direction, value });
+            let _ = self.w.mic.send(MicCmd { control, direction, value, seq: 0 });
         };
 
         if m.gain.is_none() && m.monitor.is_none() && m.speaker.is_none() {
@@ -2303,7 +2303,14 @@ impl App {
                 .min_size(vec2(200.0, 56.0));
             if ui.add(btn).on_hover_text("Same as the mute button on the mic").clicked() {
                 // flip now so a second click before amixer returns toggles back
-                send("Mic", "capture", if live { "nocap" } else { "cap" }.into());
+                st.mic_mute_seq += 1;
+                let seq = st.mic_mute_seq;
+                let _ = self.w.mic.send(MicCmd {
+                    control: "Mic",
+                    direction: "capture",
+                    value: if live { "nocap" } else { "cap" }.into(),
+                    seq,
+                });
                 g.on = !live;
                 st.mic_mute_pending = Some(g.on);
             }

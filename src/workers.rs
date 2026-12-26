@@ -331,6 +331,8 @@ pub struct State {
     pub mic: Dev<Mic>,
     /// optimistic mute the UI already showed; polls must not overwrite it until amixer finishes
     pub mic_mute_pending: Option<bool>,
+    /// newest mute click; an older mic_done must not clear mic_mute_pending
+    pub mic_mute_seq: u64,
     pub busy: Option<&'static str>,
     /// an LCD image/rotation upload is queued or running. Set by the UI when it sends one,
     /// cleared by the cooler worker in the same update that stores the result, so rotation
@@ -476,6 +478,8 @@ pub struct MicCmd {
     pub control: &'static str,
     pub direction: &'static str,
     pub value: String,
+    /// mute clicks only: the newest click's number, so an older command cannot clear a later pending mute
+    pub seq: u64,
 }
 
 #[derive(Clone)]
@@ -1706,7 +1710,18 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
 /// The Yeti's controls change in `State` only when amixer took the value; the UI reads
 /// `State`, so it never shows a switch or level the mic refused.
 fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
-    if matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap")) {
+    let mute = matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap"));
+    if mute && cmd.seq != st.mic_mute_seq {
+        // an older click finished after a newer one: keep showing the newer intent
+        if let Some(want) = st.mic_mute_pending
+            && let Dev::Ok(m) = &mut st.mic
+            && let Some(g) = &mut m.gain
+        {
+            g.on = want;
+        }
+        return;
+    }
+    if mute {
         st.mic_mute_pending = None;
     }
     if r.is_err() {
@@ -2646,15 +2661,38 @@ mod tests {
             ..Default::default()
         };
         // refused mute: the switch stays where the mic has it
-        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into() };
+        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused mute must not flip the switch");
         // accepted mute: now it flips
         mic_done(&mut st, &Ok(()), &mute);
         assert!(!st.mic.ok().unwrap().gain.as_ref().unwrap().on);
         // and back the other way
-        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into() };
+        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 0 };
         mic_done(&mut st, &Ok(()), &unmute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
+    }
+
+    #[test]
+    fn an_older_mute_command_does_not_clear_a_newer_pending_click() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: true }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            mic_mute_seq: 2,
+            mic_mute_pending: Some(true),
+            ..Default::default()
+        };
+        let older = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        mic_done(&mut st, &Ok(()), &older);
+        assert_eq!(st.mic_mute_pending, Some(true), "the newer click must stay pending");
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "the older mute must not flip the switch back");
+        let newer = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
+        mic_done(&mut st, &Ok(()), &newer);
+        assert_eq!(st.mic_mute_pending, None);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
     }
 
@@ -2670,19 +2708,19 @@ mod tests {
             ..Default::default()
         };
         // refused gain: the slider keeps what the mic still runs at
-        let gain = MicCmd { control: "Mic", direction: "capture", value: "80".into() };
+        let gain = MicCmd { control: "Mic", direction: "capture", value: "80".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &gain);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 60, "a refused gain must not move the slider");
         // accepted gain: now it moves
         mic_done(&mut st, &Ok(()), &gain);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 80);
         // monitor and headphone jack volume: same rule
-        let mon = MicCmd { control: "Mic", direction: "playback", value: "40".into() };
+        let mon = MicCmd { control: "Mic", direction: "playback", value: "40".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mon);
         assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 0);
         mic_done(&mut st, &Ok(()), &mon);
         assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 40);
-        let spk = MicCmd { control: "Speaker", direction: "playback", value: "25".into() };
+        let spk = MicCmd { control: "Speaker", direction: "playback", value: "25".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &spk);
         assert!(st.mic.ok().unwrap().speaker.as_ref().unwrap().value == 10);
         mic_done(&mut st, &Ok(()), &spk);
