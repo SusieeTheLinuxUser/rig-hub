@@ -1789,9 +1789,18 @@ fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
         return;
     }
     if mute {
-        st.mic_mute_pending = None;
-    }
-    if r.is_err() {
+        let pending = st.mic_mute_pending.take();
+        if r.is_err() {
+            // the click already flipped the switch; put it back if amixer refused
+            if let Some(want) = pending
+                && let Dev::Ok(m) = &mut st.mic
+                && let Some(g) = &mut m.gain
+            {
+                g.on = !want;
+            }
+            return;
+        }
+    } else if r.is_err() {
         return;
     }
     let Dev::Ok(m) = &mut st.mic else { return };
@@ -2806,6 +2815,16 @@ mod tests {
         let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 0 };
         mic_done(&mut st, &Ok(()), &unmute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
+        // the click already showed muted; a refused write must put Live back
+        st.mic_mute_pending = Some(false);
+        if let Dev::Ok(m) = &mut st.mic
+            && let Some(g) = &mut m.gain
+        {
+            g.on = false;
+        }
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused optimistic mute must not stay muted");
+        assert_eq!(st.mic_mute_pending, None);
     }
 
     #[test]

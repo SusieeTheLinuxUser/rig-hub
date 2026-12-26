@@ -875,6 +875,8 @@ struct App {
     diagram_retry_at: Option<Instant>,
     /// timeouts in a row for the current mouse model; after three, stop until the window reopens
     diagram_timeouts: u8,
+    /// model those timeout retries belong to; `diagram` is empty while a retry is pending
+    diagram_retry_model: Option<String>,
     /// true after those timeouts, so the page does not claim Piper is missing
     diagram_gave_up: bool,
     selected: Option<usize>,
@@ -936,6 +938,7 @@ impl App {
             diagram: None,
             diagram_retry_at: None,
             diagram_timeouts: 0,
+            diagram_retry_model: None,
             diagram_gave_up: false,
             selected: None,
             capture: None,
@@ -958,6 +961,7 @@ impl App {
         self.diagram = None;
         self.diagram_retry_at = None;
         self.diagram_timeouts = 0;
+        self.diagram_retry_model = None;
         self.diagram_gave_up = false;
         self.preview = None;
         self.preview_base = None;
@@ -1678,10 +1682,11 @@ impl App {
             if let Some(model) = model
                 && self.diagram.as_ref().is_none_or(|d| d.0 != model)
             {
-                if self.diagram.as_ref().is_some_and(|d| d.0 != model) {
+                if self.diagram_retry_model.as_deref() != Some(model.as_str()) {
                     self.diagram_timeouts = 0;
                     self.diagram_gave_up = false;
                     self.diagram_retry_at = None;
+                    self.diagram_retry_model = Some(model.clone());
                 }
                 if !self.diagram_gave_up && self.diagram_retry_at.is_none_or(|t| Instant::now() >= t) {
                     match diagram::piper_artwork(&model) {
