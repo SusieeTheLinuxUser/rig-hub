@@ -51,7 +51,7 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--version`
 
 - The tag without `v` must equal the version in `Cargo.toml`, or the build stops. With an old version the app would say its own release "is out".
 - Releases are published as "latest" and **not** marked pre-release. The installers and the update notice use `releases/latest`, which skips pre-releases.
-- The update notice only understands `X.Y.Z` plus `-alpha.N`, `-beta.N` or `-rc.N`.
+- The update notice only understands `X.Y.Z` plus an optional `-alpha`, `-beta` or `-rc`, each with an optional `.N`.
 
 ## Code map
 
