@@ -39,4 +39,4 @@ Dev rig: Corsair HS80 MAX (receiver 1b1c:0a97), Blue Yeti.
 
 - HS80 MAX: plug and unplug the USB-C cable; the card says "charging", then "on battery". Flip the boom; the card says "Mic muted" only while it is up. The percent still comes from headsetcontrol.
 - Sidetone, auto-off, both again after a reconnect, the low-battery warning.
-- Mic (Blue Yeti): mute in sync with its button, gain, monitoring.
+- Mic (Blue Yeti): mute in sync with its button, gain, monitoring. A refused mute goes back to the last capture switch amixer confirmed, including after two failed clicks in a row.

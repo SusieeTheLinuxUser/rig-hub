@@ -333,6 +333,10 @@ pub struct State {
     pub mic_mute_pending: Option<bool>,
     /// newest mute click; an older mic_done must not clear mic_mute_pending
     pub mic_mute_seq: u64,
+    /// last capture-switch value amixer confirmed (poll or accepted write). A refused mute
+    /// goes back here, not to `!want` of the last click: two failed clicks would otherwise
+    /// leave the UI showing Muted while the mic is still live.
+    pub mic_mute_confirmed: Option<bool>,
     pub busy: Option<&'static str>,
     /// an LCD image/rotation upload is queued or running. Set by the UI when it sends one,
     /// cleared by the cooler worker in the same update that stores the result, so rotation
@@ -1734,6 +1738,11 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
         update(&st, &ctx, |s| {
             let pending = s.mic_mute_pending;
             s.mic = dev;
+            if let Dev::Ok(m) = &s.mic
+                && let Some(g) = &m.gain
+            {
+                s.mic_mute_confirmed = Some(g.on);
+            }
             if let Some(want) = pending
                 && let Dev::Ok(m) = &mut s.mic
                 && let Some(g) = &mut m.gain
@@ -1778,6 +1787,9 @@ fn drop_mic_cmd(st: &mut State, cmd: &MicCmd) {
 
 fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
     let mute = matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap"));
+    if mute && r.is_ok() {
+        st.mic_mute_confirmed = Some(cmd.value == "cap");
+    }
     if mute && cmd.seq != st.mic_mute_seq {
         // an older click finished after a newer one: keep showing the newer intent
         if let Some(want) = st.mic_mute_pending
@@ -1791,12 +1803,16 @@ fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
     if mute {
         let pending = st.mic_mute_pending.take();
         if r.is_err() {
-            // the click already flipped the switch; put it back if amixer refused
-            if let Some(want) = pending
-                && let Dev::Ok(m) = &mut st.mic
+            // the click already flipped the switch; put back what amixer last confirmed.
+            // `!want` is wrong when the click before this one failed too.
+            if let Dev::Ok(m) = &mut st.mic
                 && let Some(g) = &mut m.gain
             {
-                g.on = !want;
+                if let Some(c) = st.mic_mute_confirmed {
+                    g.on = c;
+                } else if let Some(want) = pending {
+                    g.on = !want;
+                }
             }
             return;
         }
@@ -2816,6 +2832,7 @@ mod tests {
         mic_done(&mut st, &Ok(()), &unmute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
         // the click already showed muted; a refused write must put Live back
+        st.mic_mute_confirmed = Some(true);
         st.mic_mute_pending = Some(false);
         if let Dev::Ok(m) = &mut st.mic
             && let Some(g) = &mut m.gain
@@ -2825,6 +2842,61 @@ mod tests {
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused optimistic mute must not stay muted");
         assert_eq!(st.mic_mute_pending, None);
+    }
+
+    #[test]
+    fn two_failed_mute_clicks_go_back_to_what_amixer_confirmed() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: true }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            mic_mute_confirmed: Some(true),
+            ..Default::default()
+        };
+        // live, then mute, then unmute, both writes fail: `!want` of the last click
+        // would show Muted while the mic is still live
+        st.mic_mute_seq = 1;
+        st.mic_mute_pending = Some(false);
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = false;
+        }
+        st.mic_mute_seq = 2;
+        st.mic_mute_pending = Some(true);
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = true;
+        }
+        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
+        assert_eq!(st.mic_mute_pending, Some(true), "the newer click must stay pending");
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &unmute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "both writes failed: stay at the last confirmed Live");
+        assert_eq!(st.mic_mute_pending, None);
+
+        // first click taken, second refused: hardware is muted, so show Muted
+        st.mic_mute_confirmed = Some(true);
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = true;
+        }
+        st.mic_mute_seq = 3;
+        st.mic_mute_pending = Some(false);
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = false;
+        }
+        st.mic_mute_seq = 4;
+        st.mic_mute_pending = Some(true);
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = true;
+        }
+        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 3 };
+        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 4 };
+        mic_done(&mut st, &Ok(()), &mute);
+        assert_eq!(st.mic_mute_confirmed, Some(false));
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &unmute);
+        assert!(!st.mic.ok().unwrap().gain.as_ref().unwrap().on, "the accepted mute is what amixer confirmed");
     }
 
     #[test]

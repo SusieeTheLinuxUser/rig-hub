@@ -49,6 +49,10 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - Clicking another page after typing a slider value keeps that value. A mic mute
   click flips at once so a second click toggles back. Settings save while the window
   sits in the tray on Windows and macOS.
+- Two failed mute clicks in a row put the mic back to the last state amixer
+  confirmed, so it no longer shows Muted while it is still live. A typed DPI stays
+  on the profile and stage where it was typed. An arrow-key slider edit is sent
+  when you leave the page, and dropped if the mouse or profile changed.
 - Headset reconnect still re-sends confirmed sidetone and auto-off. A failed LCD
   info read retries while the cooler stays plugged in.
 - The Windows installer (`irm … | iex`) no longer leaves `$ErrorActionPreference` and

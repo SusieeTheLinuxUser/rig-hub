@@ -647,11 +647,34 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
         ui.data_mut(|d| d.remove::<u32>(id));
         ui.ctx().request_repaint();
     }
+    // last frame of this page: send a pending arrow edit now. A device or profile
+    // change uses a different id, so that slider is not drawn and the edit is dropped.
+    if slider_flush(ui)
+        && let Some(pending) = ui.data(|d| d.get_temp::<u32>(id)).filter(|x| range.contains(x))
+    {
+        ui.data_mut(|d| {
+            d.remove::<u32>(id);
+            d.remove::<f64>(due_id);
+        });
+        return Some(pending);
+    }
     if ui.data(|d| d.get_temp::<f64>(due_id)).is_some() {
         // keep frames coming while a keyboard edit is pending, so it settles without new input
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
     None
+}
+
+fn slider_flush_id() -> egui::Id {
+    egui::Id::unique("live_slider_flush")
+}
+
+fn slider_flush(ui: &Ui) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(slider_flush_id())).unwrap_or(false)
+}
+
+fn set_slider_flush(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(slider_flush_id(), on));
 }
 
 /// The first number in a label or in typed text, e.g. 1600 in "1600 DPI". A comma counts as
@@ -1225,6 +1248,10 @@ impl eframe::App for App {
             .frame(Frame::new().fill(p.surface).inner_margin(14).stroke(Stroke::new(1.0, p.border)))
             .show(ui, |ui| self.nav(ui, &p, &st));
 
+        // nav click keeps this page for one more frame so sliders can commit; flush
+        // pending arrow edits on that frame, before the page is gone
+        set_slider_flush(&ctx, self.pending_page.is_some());
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 24, bottom: 16 }))
             .show(ui, |ui| {
@@ -1250,6 +1277,7 @@ impl eframe::App for App {
         // Saved after the State lock is released: the durable save waits on the disk.
         drop(st);
         save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
+        set_slider_flush(&ctx, false);
         if let Some(page) = self.pending_page.take() {
             self.page = page;
             self.capture = None;
@@ -2151,9 +2179,14 @@ impl App {
                     let new = if r.allowed.len() > 1 {
                         let at = dpi_slider_index(&r.allowed, r.dpi) as u32;
                         let allowed = r.allowed.clone();
-                        // the id carries the profile, so a pending keyboard edit can never land on another profile
-                        live_slider(ui, &format!("dpi{}-{i}", prof_index), at, 0..=allowed.len() as u32 - 1, move |n| format!("{} DPI", allowed[n as usize]))
-                            .map(|n| r.allowed[n as usize])
+                        // live_slider's id is only for our pending edit. egui's number box
+                        // keeps its text on the Slider widget id, so scope that to mouse +
+                        // profile + stage: a typed 2500 must not follow a profile switch.
+                        ui.push_id((model.as_str(), prof_index, i), |ui| {
+                            live_slider(ui, &format!("dpi-{}-{}-{i}", model, prof_index), at, 0..=allowed.len() as u32 - 1, move |n| format!("{} DPI", allowed[n as usize]))
+                                .map(|n| r.allowed[n as usize])
+                        })
+                        .inner
                     } else {
                         ui.label(format!("{} DPI", r.dpi));
                         None
@@ -3429,6 +3462,105 @@ mod status_tests {
         run_frame(&ctx, vec![], show);
         run_frame(&ctx, vec![], show);
         assert_eq!(shown.get(), 10);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_typed_dpi_does_not_follow_a_profile_switch() {
+        let ctx = egui::Context::default();
+        let profile = std::cell::Cell::new(0u32);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(raw, |ui| {
+                let p = profile.get();
+                // same layout as the mouse page: widget id scoped to mouse + profile + stage
+                let r = ui.push_id(("g502", p, 0usize), |ui| {
+                    live_slider(ui, &format!("dpi-g502-{p}-0"), if p == 0 { 3 } else { 15 }, 0..=31, |n| format!("{} DPI", (n + 1) * 100))
+                });
+                rect.set(r.response.rect);
+                if let Some(v) = r.inner {
+                    sent.borrow_mut().push((p, v));
+                }
+            });
+            full.textures_delta.clear();
+        };
+        frame(vec![], 0.1);
+        let pos = rect.get().right_center() - egui::vec2(12.0, 0.0);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(pos), button(true)], 0.05);
+        frame(vec![button(false)], 0.05);
+        for c in "2500".chars() {
+            frame(vec![egui::Event::Text(c.to_string())], 0.05);
+        }
+        // mouse profile button: the other profile's slider must not keep "2500"
+        profile.set(1);
+        frame(vec![], 0.1);
+        frame(vec![egui::Event::PointerMoved(egui::Pos2::new(10.0, 10.0)), button(true)], 0.05);
+        frame(vec![button(false)], 0.05);
+        frame(vec![], 0.1);
+        assert!(sent.borrow().is_empty(), "typed 2500 leaked onto the other profile: {:?}", sent.borrow());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_arrow_edit_is_sent_when_the_page_changes() {
+        let ctx = egui::Context::default();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let slider_id = std::cell::Cell::new(egui::Id::NULL);
+        let time = std::cell::Cell::new(0.0);
+        let frame = |flush: bool, id: &str, dt: f64| {
+            time.set(time.get() + dt);
+            set_slider_flush(&ctx, flush);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                time: Some(time.get()),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(raw, |ui| {
+                ui.scope(|ui| {
+                    slider_id.set(ui.scope_id().with(id));
+                    if let Some(v) = live_slider(ui, id, 10, 0..=100, |v| v.to_string()) {
+                        sent.borrow_mut().push(v);
+                    }
+                });
+            });
+            full.textures_delta.clear();
+            set_slider_flush(&ctx, false);
+        };
+        frame(false, "dpi-g502-0-0", 0.1);
+        // arrow keys store the new value and a 0.4 s settle; leaving the page used to
+        // drop that pending edit because the slider was no longer drawn
+        let id = slider_id.get();
+        let due = time.get() + 0.4;
+        ctx.data_mut(|d| {
+            d.insert_temp(id, 11u32);
+            d.insert_temp(id.with("due"), due);
+        });
+        frame(false, "dpi-g502-0-0", 0.05);
+        assert!(sent.borrow().is_empty(), "the arrow edit is still inside the 0.4 s settle: {:?}", sent.borrow());
+        frame(true, "dpi-g502-0-0", 0.05);
+        assert_eq!(*sent.borrow(), vec![11], "page change must send the pending arrow value");
+
+        sent.borrow_mut().clear();
+        frame(false, "dpi-g502-0-0", 0.1);
+        let id = slider_id.get();
+        let due = time.get() + 0.4;
+        ctx.data_mut(|d| {
+            d.insert_temp(id, 12u32);
+            d.insert_temp(id.with("due"), due);
+        });
+        // profile changed: different id, so the pending edit is dropped
+        frame(true, "dpi-g502-1-0", 0.05);
+        assert!(sent.borrow().is_empty(), "a profile change must drop the pending arrow edit: {:?}", sent.borrow());
     }
 
     /// Runs hover, press and release at `pos` — building the UI via `f` in every frame,
