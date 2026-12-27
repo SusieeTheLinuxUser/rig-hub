@@ -71,7 +71,7 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--version`
 ## Don't break a device
 
 - **Kraken LCD:** keep `upload_gate` (it refuses the Kraken 2023 with firmware 2.x or unknown). Reuse a memory slot only when the upload fits; a wrong overlap check once wiped other stored screens.
-- **HS80 MAX:** Rig Hub's own reads never send the software-mode switch (`02 08 01 03 00 02`), never write to a HID collection with another usage, and never leave a second answer in the queue. Replies don't say which property they answer.
+- **HS80 MAX:** Windows GETs start with report ID `02` (64 bytes). Keep the leading `00` on Linux (65 bytes). Rig Hub's own reads never send the software-mode switch (`02 08 01 03 00 02`), never write to a HID collection with another usage, and never leave a second answer in the queue. Replies don't say which property they answer.
 - **Headset:** send only values the user set or the headset confirmed. Never push defaults, and never clamp an out-of-range saved value: it loads as "never set".
 - **Mouse:** never let the user remove the profile's only left click. ratbagd's `Commit()` says OK before the flash is written, so the toast says "Sent to the mouse", not "Saved".
 - **Keyboard:** remaps only switch on KDE's own key options. Never grab an input device, write own XKB files or add a root daemon: a hang there means a keyboard that doesn't type. Letters, digits, Enter, Space, Shift and right Alt are never part of a remap. Leave options that are not in `KEYS` alone; Reset removes every one that is, whoever set it.

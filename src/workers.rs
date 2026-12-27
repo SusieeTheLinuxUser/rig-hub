@@ -851,11 +851,45 @@ fn cant_open(e: &anyhow::Error) -> String {
 
 // ------------------------------------------------------------------ mouse
 
+/// Refuse a remap that would leave `buttons` with no left click. `buttons` must be the
+/// live mappings, not a cached profile: Piper can remove the other left click meanwhile.
+#[cfg(target_os = "linux")]
+fn refuse_last_left_click(
+    buttons: &[crate::mouse::Button],
+    path: &zbus::OwnedObjectPath,
+    action: &crate::mouse::Action,
+) -> anyhow::Result<()> {
+    use crate::mouse::{Action, only_left_click};
+    let button = buttons
+        .iter()
+        .find(|b| &b.path == path)
+        .ok_or_else(|| anyhow::anyhow!("That mouse button is no longer available."))?;
+    let clicks = buttons.iter().filter(|b| b.action == Action::Button(1)).count();
+    if *action != Action::Button(1) && only_left_click(&button.action, clicks) {
+        anyhow::bail!("That button is now the only left click on this profile.");
+    }
+    Ok(())
+}
+
+/// Profile that currently owns `button`, for the live left-click read.
+#[cfg(target_os = "linux")]
+fn mouse_cmd_profile(st: &Shared, button: &zbus::OwnedObjectPath) -> anyhow::Result<zbus::OwnedObjectPath> {
+    let s = lock_state(st);
+    let m = s
+        .mouse
+        .ok()
+        .ok_or_else(|| anyhow::anyhow!("Mouse is not connected; the command was dropped."))?;
+    m.profiles
+        .iter()
+        .find(|p| p.buttons.iter().any(|b| &b.path == button))
+        .map(|p| p.path.clone())
+        .ok_or_else(|| anyhow::anyhow!("That mouse button is no longer available."))
+}
+
 /// Check the current profile just before writing. Two remaps can both pass the UI's
 /// left-click check while the first is still queued. Release State before I/O or a toast.
 #[cfg(target_os = "linux")]
 fn mouse_cmd_device(st: &Shared, cmd: &MouseCmd) -> anyhow::Result<zbus::OwnedObjectPath> {
-    use crate::mouse::{Action, only_left_click};
     let s = lock_state(st);
     let m = s
         .mouse
@@ -865,15 +899,9 @@ fn mouse_cmd_device(st: &Shared, cmd: &MouseCmd) -> anyhow::Result<zbus::OwnedOb
         anyhow::bail!("That mouse is no longer connected; the command was dropped.");
     }
     match cmd {
-        MouseCmd::Action(_, path, action) => {
-            let (profile, button) = m
-                .profiles
-                .iter()
-                .find_map(|p| p.buttons.iter().find(|b| &b.path == path).map(|b| (p, b)))
-                .ok_or_else(|| anyhow::anyhow!("That mouse button is no longer available."))?;
-            let clicks = profile.buttons.iter().filter(|b| b.action == Action::Button(1)).count();
-            if *action != Action::Button(1) && only_left_click(&button.action, clicks) {
-                anyhow::bail!("That button is now the only left click on this profile.");
+        MouseCmd::Action(_, path, _) => {
+            if !m.profiles.iter().any(|p| p.buttons.iter().any(|b| &b.path == path)) {
+                anyhow::bail!("That mouse button is no longer available.");
             }
         }
         MouseCmd::Dpi(_, res, _) => {
@@ -978,6 +1006,19 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                         toast(&st, &ctx, format!("{e:#}"), true);
                         reload = true;
                         continue;
+                    }
+                }
+                if let MouseCmd::Action(_, button, action) = &cmd {
+                    let live = mouse_cmd_profile(&st, button).and_then(|profile| {
+                        rb.profile_buttons(&profile).map_err(|e| anyhow::anyhow!("{e:#}"))
+                    });
+                    match live.and_then(|buttons| refuse_last_left_click(&buttons, button, action)) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            toast(&st, &ctx, e.to_string(), true);
+                            reload = true;
+                            continue;
+                        }
                     }
                 }
                 update(&st, &ctx, |s| {
@@ -1635,6 +1676,12 @@ impl HField {
             Self::Idle => "Auto-off set",
         }
     }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sidetone => "sidetone",
+            Self::Idle => "auto-off",
+        }
+    }
     fn value(self, s: &mut State) -> &mut Option<u32> {
         match self {
             Self::Sidetone => &mut s.settings.sidetone,
@@ -1669,14 +1716,19 @@ fn set_or_revert(
     set: impl Fn(&str, u32) -> anyhow::Result<()>,
 ) {
     let r = set(f.flag(), v);
-    if r.is_ok() {
-        // a newer write succeeded: its field no longer needs a re-send retry
+    let timed_out = r.as_ref().err().is_some_and(helper_timed_out);
+    if r.is_ok() || timed_out {
+        // a newer write, even one that timed out, must not leave an older retry queued:
+        // that retry would put the previous value back on the headset
         resend.retain(|(flag, ..)| *flag != f.flag());
+        if timed_out {
+            resend.push((f.flag(), v, f.name(), 1));
+        }
     }
     update(st, ctx, |s| {
         if r.is_ok() {
             *f.conf(s) = Some(v);
-        } else if r.as_ref().err().is_some_and(helper_timed_out) {
+        } else if timed_out {
             // the helper may have applied the value after the deadline; keep the
             // user's edit and treat it as the reconnect baseline until proven otherwise
             *f.conf(s) = Some(v);
@@ -2229,6 +2281,12 @@ mod tests {
         set_or_revert(&st, &ctx, HField::Sidetone, 1, 100, &mut resend, |_, _| Ok(()));
         assert!(resend.is_empty(), "a newer successful write cancels the field's retry");
         assert_eq!(lock_state(&st).conf_sidetone, Some(100));
+        // a timed-out newer edit must replace the old retry, or the next poll would send 64
+        let mut resend: Vec<Resend> = vec![("-s", 64, "sidetone", 2)];
+        let timeout = |_: &str, _: u32| Err(anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)));
+        set_or_revert(&st, &ctx, HField::Sidetone, 2, 100, &mut resend, timeout);
+        assert_eq!(resend, vec![("-s", 100, "sidetone", 1)], "a timed-out edit replaces the old retry");
+        assert_eq!(lock_state(&st).conf_sidetone, Some(100));
         // later poll 2: auto-off recovers, nothing left pending
         let still = retry_round(&st, &ctx, still, &set);
         assert!(still.is_empty(), "auto-off recovers on a later poll");
@@ -2555,17 +2613,36 @@ mod tests {
             index, action: Action::Button(1), types: vec![],
         };
         let buttons = vec![button(0), button(1)];
+        let second = buttons[1].path.clone();
         // Both pass the editor check while the first write is waiting on ratbagd.
         let first = MouseCmd::Action("g502".into(), buttons[0].path.clone(), Action::Button(2));
-        let next = MouseCmd::Action("g502".into(), buttons[1].path.clone(), Action::Button(3));
+        let next = MouseCmd::Action("g502".into(), second.clone(), Action::Button(3));
         let profile = Profile { path: "/p0".try_into().unwrap(), index: 0, active: true, resolutions: vec![], buttons };
         let mouse = Mouse { path: "/d0".try_into().unwrap(), name: "G502".into(), model: "g502".into(), profiles: vec![profile] };
         let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(mouse), ..Default::default() }));
         assert!(mouse_cmd_device(&st, &first).is_ok());
         assert!(mouse_cmd_device(&st, &next).is_ok());
         mouse_done(&mut lock_state(&st), &Ok(()), &first);
-        assert!(mouse_cmd_device(&st, &next).is_err());
+        let live = lock_state(&st).mouse.ok().unwrap().profiles[0].buttons.clone();
+        assert!(refuse_last_left_click(&live, &second, &Action::Button(3)).is_err());
         assert!(st.try_lock().is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_piper_change_that_leaves_one_left_click_is_refused_from_the_live_mappings() {
+        use crate::mouse::{Action, Button};
+        let button = |index, action| Button {
+            path: format!("/p0/b{index}").try_into().unwrap(),
+            index,
+            action,
+            types: vec![],
+        };
+        // Rig Hub still thinks both buttons are left click; Piper already remapped button 1.
+        let cached = vec![button(0, Action::Button(1)), button(1, Action::Button(1))];
+        let live = vec![button(0, Action::Button(1)), button(1, Action::Button(2))];
+        assert!(refuse_last_left_click(&cached, &cached[0].path, &Action::Button(3)).is_ok());
+        assert!(refuse_last_left_click(&live, &live[0].path, &Action::Button(3)).is_err());
     }
 
     #[cfg(target_os = "linux")]
