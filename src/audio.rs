@@ -1,7 +1,7 @@
 //! Headset via the `headsetcontrol` CLI, USB mic via `amixer`, other batteries via `upower`.
 
 use anyhow::{Context, Result, bail};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 /// Rig Hub has no console on Windows, so a console child would flash a black window
@@ -14,11 +14,27 @@ pub(crate) fn command(cmd: &str) -> Command {
     c
 }
 
+/// Read both pipes while the helper runs. On timeout, dropping the output future kills
+/// the child and arranges to reap it. A late write must not race the next queued edit.
+pub(crate) fn output_with_timeout(c: Command, limit: Duration) -> std::io::Result<Output> {
+    let mut child = async_process::Command::from(c);
+    async_io::block_on(futures_lite::future::or(
+        child.kill_on_drop(true).output(),
+        async {
+            async_io::Timer::after(limit).await;
+            Err(std::io::ErrorKind::TimedOut.into())
+        },
+    ))
+}
+
+pub(crate) fn device_output(mut c: Command, args: &[&str]) -> Result<Output> {
+    let tool = c.get_program().to_string_lossy().into_owned();
+    c.args(args);
+    output_with_timeout(c, Duration::from_secs(5)).with_context(|| tool)
+}
+
 fn run(cmd: &str, args: &[&str]) -> Result<String> {
-    let out = command(cmd)
-        .args(args)
-        .output()
-        .with_context(|| format!("{cmd} not found"))?;
+    let out = device_output(command(cmd), args)?;
     if !out.status.success() {
         bail!("{cmd}: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -92,10 +108,7 @@ pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
 
 pub fn headset() -> Result<Option<Headset>> {
     // exits 1 with an empty device list when nothing is plugged in, so skip `run`'s status check
-    let out = command("headsetcontrol")
-        .args(["-b", "-o", "json"])
-        .output()
-        .context("headsetcontrol not found")?;
+    let out = device_output(command("headsetcontrol"), &["-b", "-o", "json"])?;
     parse_headset_output(out.status.success(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
 }
 
@@ -109,7 +122,7 @@ fn parse_headset_output(success: bool, stdout: &str, stderr: &str) -> Result<Opt
 
 /// `flag` is "-s" (sidetone 0-128) or "-i" (auto-off minutes 0-90).
 pub fn headset_set(flag: &str, value: u32) -> Result<()> {
-    let out = command("headsetcontrol").args([flag, &value.to_string()]).output().context("headsetcontrol not found")?;
+    let out = device_output(command("headsetcontrol"), &[flag, &value.to_string()])?;
     parse_set_output(out.status.success(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
 }
 
@@ -440,6 +453,21 @@ pub fn mixer_set(card: &str, control: &str, direction: &str, value: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_helper_times_out_even_after_printing_success() {
+        let mut c = command("/bin/sh");
+        c.args(["-c", "echo 'Successfully set sidetone!'; exec /bin/sleep 2"]);
+        let error = output_with_timeout(c, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_missing_helper_keeps_not_found_error_kind() {
+        let err = device_output(command("rig-hub-no-such-helper-binary-12345"), &[]).unwrap_err();
+        assert_eq!(err.downcast_ref::<std::io::Error>().map(|e| e.kind()), Some(std::io::ErrorKind::NotFound));
+    }
 
     // real output from a Blue Yeti (046d:0ab7)
     const MIC: &str = "Simple mixer control 'Mic',0

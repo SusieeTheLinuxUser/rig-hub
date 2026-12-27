@@ -447,9 +447,16 @@ pub enum CoolerCmd {
 
 #[cfg(target_os = "linux")]
 pub enum MouseCmd {
-    Action(zbus::OwnedObjectPath, crate::mouse::Action),
-    Dpi(crate::mouse::Resolution, u32),
-    Activate(zbus::OwnedObjectPath, &'static str),
+    Action(String, zbus::OwnedObjectPath, crate::mouse::Action),
+    Dpi(String, crate::mouse::Resolution, u32),
+    Activate(String, zbus::OwnedObjectPath, &'static str),
+}
+
+#[cfg(target_os = "linux")]
+fn mouse_cmd_model(cmd: &MouseCmd) -> &str {
+    match cmd {
+        MouseCmd::Action(model, ..) | MouseCmd::Dpi(model, ..) | MouseCmd::Activate(model, ..) => model,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -628,7 +635,7 @@ fn check_update(st: Shared, ctx: Context) {
     // audio::command also sets CREATE_NO_WINDOW on Windows, so no black window flashes
     let mut curl = audio::command("curl");
     curl.args(["-sSI", "--max-time", "10"]).arg(format!("{}/releases/latest", crate::REPO));
-    let Ok(out) = curl.output() else {
+    let Ok(out) = audio::output_with_timeout(curl, Duration::from_secs(15)) else {
         return;
     };
     let headers = String::from_utf8_lossy(&out.stdout);
@@ -795,12 +802,75 @@ fn cant_open(e: &anyhow::Error) -> String {
 
 // ------------------------------------------------------------------ mouse
 
-/// The device path a mouse command must commit to. The State guard is dropped before
-/// returning — never hold it across `not_connected`, which re-locks State (that deadlocks
-/// the worker and blocks the UI and every other worker).
+/// Refuse a remap that would leave `buttons` with no left click. `buttons` must be the
+/// live mappings, not a cached profile: Piper can remove the other left click meanwhile.
 #[cfg(target_os = "linux")]
-fn mouse_cmd_device(st: &Shared) -> Option<zbus::OwnedObjectPath> {
-    lock_state(st).mouse.ok().map(|m| m.path.clone())
+fn refuse_last_left_click(
+    buttons: &[crate::mouse::Button],
+    path: &zbus::OwnedObjectPath,
+    action: &crate::mouse::Action,
+) -> anyhow::Result<()> {
+    use crate::mouse::{Action, only_left_click};
+    let button = buttons
+        .iter()
+        .find(|b| &b.path == path)
+        .ok_or_else(|| anyhow::anyhow!("That mouse button is no longer available."))?;
+    let clicks = buttons.iter().filter(|b| b.action == Action::Button(1)).count();
+    if *action != Action::Button(1) && only_left_click(&button.action, clicks) {
+        anyhow::bail!("That button is now the only left click on this profile.");
+    }
+    Ok(())
+}
+
+/// Profile that currently owns `button`, for the live left-click read.
+#[cfg(target_os = "linux")]
+fn mouse_cmd_profile(st: &Shared, button: &zbus::OwnedObjectPath) -> anyhow::Result<zbus::OwnedObjectPath> {
+    let s = lock_state(st);
+    let m = s
+        .mouse
+        .ok()
+        .ok_or_else(|| anyhow::anyhow!("Mouse is not connected; the command was dropped."))?;
+    m.profiles
+        .iter()
+        .find(|p| p.buttons.iter().any(|b| &b.path == button))
+        .map(|p| p.path.clone())
+        .ok_or_else(|| anyhow::anyhow!("That mouse button is no longer available."))
+}
+
+/// Check the current profile just before writing. Two remaps can both pass the UI's
+/// left-click check while the first is still queued. Release State before I/O or a toast.
+#[cfg(target_os = "linux")]
+fn mouse_cmd_device(st: &Shared, cmd: &MouseCmd) -> anyhow::Result<zbus::OwnedObjectPath> {
+    let s = lock_state(st);
+    let m = s
+        .mouse
+        .ok()
+        .ok_or_else(|| anyhow::anyhow!("Mouse is not connected; the command was dropped."))?;
+    if m.model != mouse_cmd_model(cmd) {
+        anyhow::bail!("That mouse is no longer connected; the command was dropped.");
+    }
+    match cmd {
+        MouseCmd::Action(_, path, _) => {
+            if !m.profiles.iter().any(|p| p.buttons.iter().any(|b| &b.path == path)) {
+                anyhow::bail!("That mouse button is no longer available.");
+            }
+        }
+        MouseCmd::Dpi(_, res, _) => {
+            if !m.profiles.iter().any(|p| p.resolutions.iter().any(|r| r.path == res.path)) {
+                anyhow::bail!("That DPI stage is no longer available.");
+            }
+        }
+        MouseCmd::Activate(_, path, iface) => {
+            if !m
+                .profiles
+                .iter()
+                .any(|p| &p.path == path || p.resolutions.iter().any(|r| &r.path == path))
+            {
+                anyhow::bail!("That mouse {iface} is no longer available.");
+            }
+        }
+    }
+    Ok(m.path.clone())
 }
 
 #[cfg(target_os = "linux")]
@@ -869,19 +939,44 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
 
         match rx.recv_timeout(Duration::from_millis(400)) {
             Ok(cmd) => {
-                // extract the owned path first: the State guard must be dropped before
-                // not_connected re-locks it — a guard held across the match deadlocks
-                // the worker and blocks the UI and every other worker
-                let device = mouse_cmd_device(&st);
-                let Some(device) = device else {
-                    not_connected(&st, &ctx, "Mouse");
-                    continue;
+                let device = match mouse_cmd_device(&st, &cmd) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        toast(&st, &ctx, e.to_string(), true);
+                        continue;
+                    }
                 };
+                match rb.current_device() {
+                    Ok((path, model)) if path == device && model == mouse_cmd_model(&cmd) => {}
+                    Ok(_) => {
+                        toast(&st, &ctx, "That mouse is no longer connected; the command was dropped.", true);
+                        reload = true;
+                        continue;
+                    }
+                    Err(e) => {
+                        toast(&st, &ctx, format!("{e:#}"), true);
+                        reload = true;
+                        continue;
+                    }
+                }
+                if let MouseCmd::Action(_, button, action) = &cmd {
+                    let live = mouse_cmd_profile(&st, button).and_then(|profile| {
+                        rb.profile_buttons(&profile).map_err(|e| anyhow::anyhow!("{e:#}"))
+                    });
+                    match live.and_then(|buttons| refuse_last_left_click(&buttons, button, action)) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            toast(&st, &ctx, e.to_string(), true);
+                            reload = true;
+                            continue;
+                        }
+                    }
+                }
                 update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
                 let r = match &cmd {
-                    MouseCmd::Action(button, action) => rb.set_action(button, action),
-                    MouseCmd::Dpi(res, dpi) => rb.set_dpi(res, *dpi),
-                    MouseCmd::Activate(path, iface) => rb.set_active(path, iface),
+                    MouseCmd::Action(_, button, action) => rb.set_action(button, action),
+                    MouseCmd::Dpi(_, res, dpi) => rb.set_dpi(res, *dpi),
+                    MouseCmd::Activate(_, path, iface) => rb.set_active(path, iface),
                     };
                 let r = r.and_then(|()| rb.commit(&device));
                 let ok = r.is_ok();
@@ -904,7 +999,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 if rebaseline_after_command(&cmd, ok) {
                     // the activated ratbag index pairs the first post-activation HID++ reading
                     let activated = match &cmd {
-                        MouseCmd::Activate(path, _) => lock_state(&st)
+                        MouseCmd::Activate(_, path, _) => lock_state(&st)
                             .mouse
                             .ok()
                             .and_then(|m| m.profiles.iter().find(|p| &p.path == path).map(|p| p.index)),
@@ -991,7 +1086,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
 /// the still-correct `hid_profile` instead of skipping the change.
 #[cfg(target_os = "linux")]
 fn rebaseline_after_command(cmd: &MouseCmd, ok: bool) -> bool {
-    ok && matches!(cmd, MouseCmd::Activate(_, "Profile"))
+    ok && matches!(cmd, MouseCmd::Activate(_, _, "Profile"))
 }
 
 /// Resolve a changed HID++ profile reading to a ratbag profile index, anchored at the
@@ -1224,7 +1319,7 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
     }
     let Dev::Ok(m) = &mut st.mouse else { return };
     match cmd {
-        MouseCmd::Action(path, action) => {
+        MouseCmd::Action(_, path, action) => {
             for p in &mut m.profiles {
                 for b in &mut p.buttons {
                     if b.path == *path {
@@ -1233,7 +1328,7 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
                 }
             }
         }
-        MouseCmd::Dpi(res, dpi) => {
+        MouseCmd::Dpi(_, res, dpi) => {
             for p in &mut m.profiles {
                 for x in &mut p.resolutions {
                     if x.path == res.path {
@@ -1242,7 +1337,7 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
                 }
             }
         }
-        MouseCmd::Activate(_, "Profile") => {
+        MouseCmd::Activate(_, _, "Profile") => {
             // ratbagd follows a UI activation, so its IsActive is the new profile now; drop
             // the HID++ override until the next HID++ reading, because it still points at
             // the profile we just left
@@ -2322,19 +2417,106 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn queued_remaps_cannot_remove_the_last_left_click() {
+        use crate::mouse::{Action, Button, Mouse, Profile};
+        let button = |index| Button {
+            path: format!("/p0/b{index}").try_into().unwrap(),
+            index, action: Action::Button(1), types: vec![],
+        };
+        let buttons = vec![button(0), button(1)];
+        let second = buttons[1].path.clone();
+        // Both pass the editor check while the first write is waiting on ratbagd.
+        let first = MouseCmd::Action("g502".into(), buttons[0].path.clone(), Action::Button(2));
+        let next = MouseCmd::Action("g502".into(), second.clone(), Action::Button(3));
+        let profile = Profile { path: "/p0".try_into().unwrap(), index: 0, active: true, resolutions: vec![], buttons };
+        let mouse = Mouse { path: "/d0".try_into().unwrap(), name: "G502".into(), model: "g502".into(), profiles: vec![profile] };
+        let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(mouse), ..Default::default() }));
+        assert!(mouse_cmd_device(&st, &first).is_ok());
+        assert!(mouse_cmd_device(&st, &next).is_ok());
+        mouse_done(&mut lock_state(&st), &Ok(()), &first);
+        let live = lock_state(&st).mouse.ok().unwrap().profiles[0].buttons.clone();
+        assert!(refuse_last_left_click(&live, &second, &Action::Button(3)).is_err());
+        assert!(st.try_lock().is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_piper_change_that_leaves_one_left_click_is_refused_from_the_live_mappings() {
+        use crate::mouse::{Action, Button};
+        let button = |index, action| Button {
+            path: format!("/p0/b{index}").try_into().unwrap(),
+            index,
+            action,
+            types: vec![],
+        };
+        // Rig Hub still thinks both buttons are left click; Piper already remapped button 1.
+        let cached = vec![button(0, Action::Button(1)), button(1, Action::Button(1))];
+        let live = vec![button(0, Action::Button(1)), button(1, Action::Button(2))];
+        assert!(refuse_last_left_click(&cached, &cached[0].path, &Action::Button(3)).is_ok());
+        assert!(refuse_last_left_click(&live, &live[0].path, &Action::Button(3)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn queued_commands_from_an_unplugged_mouse_are_rejected() {
+        use crate::mouse::{Mouse, Profile, Resolution};
+        let dev0: zbus::OwnedObjectPath = "/org/ratbag/device0".try_into().unwrap();
+        let prof0: zbus::OwnedObjectPath = "/org/ratbag/device0/p0".try_into().unwrap();
+        let res0: zbus::OwnedObjectPath = "/org/ratbag/device0/p0/r0".try_into().unwrap();
+        let old_prof: zbus::OwnedObjectPath = "/org/ratbag/device9/p0".try_into().unwrap();
+        let old_res = Resolution {
+            path: "/org/ratbag/device9/p0/r0".try_into().unwrap(),
+            index: 0, dpi: 800, pair: false, allowed: vec![800, 1600], active: true, default: true,
+        };
+        let cur_res = Resolution { path: res0, ..old_res.clone() };
+        let profile = Profile { path: prof0.clone(), index: 0, active: true, resolutions: vec![cur_res], buttons: vec![] };
+        let mouse = Mouse { path: dev0, name: "G502".into(), model: "g502".into(), profiles: vec![profile] };
+        let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(mouse), ..Default::default() }));
+        assert!(mouse_cmd_device(&st, &MouseCmd::Dpi("g502".into(), old_res, 1600)).is_err());
+        assert!(mouse_cmd_device(&st, &MouseCmd::Activate("g502".into(), old_prof, "Profile")).is_err());
+        assert!(mouse_cmd_device(&st, &MouseCmd::Activate("g502".into(), prof0, "Profile")).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_queued_command_is_refused_when_another_mouse_reused_the_same_paths() {
+        use crate::mouse::{Mouse, Profile, Resolution};
+        let path: zbus::OwnedObjectPath = "/org/freedesktop/ratbag1/device/hidraw0".try_into().unwrap();
+        let prof: zbus::OwnedObjectPath = "/org/freedesktop/ratbag1/device/hidraw0/p0".try_into().unwrap();
+        let res = Resolution {
+            path: "/org/freedesktop/ratbag1/device/hidraw0/p0/r0".try_into().unwrap(),
+            index: 0, dpi: 800, pair: false, allowed: vec![800, 1600], active: true, default: true,
+        };
+        let profile = Profile { path: prof, index: 0, active: true, resolutions: vec![res.clone()], buttons: vec![] };
+        let mouse_b = Mouse { path, name: "Other".into(), model: "usb:1234:0001:0".into(), profiles: vec![profile] };
+        let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(mouse_b), ..Default::default() }));
+        assert!(mouse_cmd_device(&st, &MouseCmd::Dpi("usb:046d:c08b:0".into(), res, 1600)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn extracting_the_mouse_command_device_never_holds_the_state_lock() {
         use crate::mouse::Mouse;
         // with a mouse: the command's commit path; without: None and the caller drops the
         // command with a toast — which re-locks State, so the guard must already be gone
         let dev0: zbus::OwnedObjectPath = "/org/ratbag/device0".try_into().unwrap();
-        let m = Mouse { path: dev0.clone(), name: "G502".into(), model: "g502".into(), profiles: vec![] };
+        let prof0: zbus::OwnedObjectPath = "/org/ratbag/device0/p0".try_into().unwrap();
+        let m = Mouse {
+            path: dev0.clone(),
+            name: "G502".into(),
+            model: "g502".into(),
+            profiles: vec![crate::mouse::Profile {
+                path: prof0.clone(), index: 0, active: true, resolutions: vec![], buttons: vec![],
+            }],
+        };
         let st: Shared = Arc::new(Mutex::new(State::default()));
         st.lock().unwrap().mouse = Dev::Ok(m);
-        assert_eq!(mouse_cmd_device(&st), Some(dev0));
+        let cmd = MouseCmd::Activate("g502".into(), prof0, "Profile");
+        assert_eq!(mouse_cmd_device(&st, &cmd).unwrap(), dev0);
         assert!(st.try_lock().is_ok(), "the State guard must be released after extracting the device path");
         st.lock().unwrap().mouse = Dev::Missing("gone".into());
-        assert_eq!(mouse_cmd_device(&st), None);
-        assert!(st.try_lock().is_ok(), "the guard must be released — not_connected re-locks State and would deadlock");
+        assert!(mouse_cmd_device(&st, &cmd).is_err());
+        assert!(st.try_lock().is_ok(), "the guard must be released — toast re-locks State and would deadlock");
     }
 
     #[cfg(target_os = "linux")]
@@ -2497,15 +2679,15 @@ mod tests {
             default: false,
         };
         // successful UI profile activation: re-baseline (IsActive is the truth again)
-        assert!(rebaseline_after_command(&MouseCmd::Activate(path.clone(), "Profile"), true));
+        assert!(rebaseline_after_command(&MouseCmd::Activate("g502".into(), path.clone(), "Profile"), true));
         // failed activation: keep the sample and the hid_profile override
-        assert!(!rebaseline_after_command(&MouseCmd::Activate(path.clone(), "Profile"), false));
+        assert!(!rebaseline_after_command(&MouseCmd::Activate("g502".into(), path.clone(), "Profile"), false));
         // a resolution activation doesn't change profiles: keep the sample
-        assert!(!rebaseline_after_command(&MouseCmd::Activate(path, "Resolution"), true));
+        assert!(!rebaseline_after_command(&MouseCmd::Activate("g502".into(), path, "Resolution"), true));
         // other commands keep the sample too, so a hardware switch during them is detected
-        assert!(!rebaseline_after_command(&MouseCmd::Dpi(res.clone(), 1600), true));
-        assert!(!rebaseline_after_command(&MouseCmd::Dpi(res, 1600), false));
-        assert!(!rebaseline_after_command(&MouseCmd::Action("/p0/b0".try_into().unwrap(), Action::Button(5)), true));
+        assert!(!rebaseline_after_command(&MouseCmd::Dpi("g502".into(), res.clone(), 1600), true));
+        assert!(!rebaseline_after_command(&MouseCmd::Dpi("g502".into(), res, 1600), false));
+        assert!(!rebaseline_after_command(&MouseCmd::Action("g502".into(), "/p0/b0".try_into().unwrap(), Action::Button(5)), true));
     }
 
     #[cfg(target_os = "linux")]
@@ -2529,7 +2711,7 @@ mod tests {
             ..Default::default()
         };
         // refused action: the button keeps what the mouse still does
-        let act = MouseCmd::Action(btn_path.clone(), Action::Button(5));
+        let act = MouseCmd::Action("g502-hero".into(), btn_path.clone(), Action::Button(5));
         mouse_done(&mut st, &Err(anyhow::anyhow!("commit failed")), &act);
         assert!(st.mouse.ok().unwrap().profiles[0].buttons[0].action == Action::None, "a refused action must not change the button");
         // accepted action: now it changes
@@ -2558,7 +2740,7 @@ mod tests {
             ..Default::default()
         };
         // refused DPI: the stage keeps the value the mouse still runs at
-        let dpi = MouseCmd::Dpi(Resolution { path: res_path, index: 0, dpi: 800, pair: true, allowed: vec![400, 800, 1600], active: true, default: false }, 1600);
+        let dpi = MouseCmd::Dpi("g502-hero".into(), Resolution { path: res_path, index: 0, dpi: 800, pair: true, allowed: vec![400, 800, 1600], active: true, default: false }, 1600);
         mouse_done(&mut st, &Err(anyhow::anyhow!("commit failed")), &dpi);
         assert!(st.mouse.ok().unwrap().profiles[0].resolutions[0].dpi == 800, "a refused DPI must not move the stage");
         // accepted DPI: now it changes

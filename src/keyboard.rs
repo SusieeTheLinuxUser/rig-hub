@@ -4,7 +4,7 @@
 //! the XKB options every Linux desktop ships, switched on in KDE's own `kxkbrc`; KWin applies it.
 //! Rig Hub grabs nothing and no key press goes through it, so a crash can't leave a dead keyboard.
 
-use crate::audio::{PowerDevice, command};
+use crate::audio::{PowerDevice, command, device_output};
 use anyhow::{Context, Result, bail, ensure};
 use std::path::Path;
 use std::process::Command;
@@ -298,9 +298,9 @@ fn kde(tool: &str, dir: &Path, key: &str) -> Command {
     c
 }
 
-fn run(c: &mut Command) -> Result<String> {
+fn run(c: Command, args: &[&str]) -> Result<String> {
     let tool = c.get_program().to_string_lossy().into_owned();
-    let out = c.output().with_context(|| format!("{tool} not found"))?;
+    let out = device_output(c, args)?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr);
         // the writer says nothing at all about a read-only file (e.g. on NixOS)
@@ -313,9 +313,9 @@ fn run(c: &mut Command) -> Result<String> {
 /// ignores its own list and takes the environment's.
 pub fn options(dir: &Path) -> Result<Vec<String>> {
     // for a yes/no value the tool answers with its exit code
-    let own = kde("kreadconfig6", dir, "ResetOldOptions").args(["--type", "bool"]).status().context("kreadconfig6 not found")?;
+    let own = device_output(kde("kreadconfig6", dir, "ResetOldOptions"), &["--type", "bool"])?.status;
     let list = if own.success() {
-        run(&mut kde("kreadconfig6", dir, "Options"))?
+        run(kde("kreadconfig6", dir, "Options"), &[])?
     } else {
         std::env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default()
     };
@@ -328,8 +328,8 @@ fn write(dir: &Path, options: &[String]) -> Result<()> {
     if options.is_empty() {
         list.arg("--delete");
     }
-    run(list.args(["--notify", "--", &options.join(",")]))?;
-    run(kde("kwriteconfig6", dir, "ResetOldOptions").args(["--notify", "true"]))?;
+    run(list, &["--notify", "--", &options.join(",")])?;
+    run(kde("kwriteconfig6", dir, "ResetOldOptions"), &["--notify", "true"])?;
     // the tool can say "done" without writing anything, e.g. in a read-only folder
     ensure!(self::options(dir)? == options, "KDE didn't keep the change. Is ~/.config/kxkbrc read-only?");
     Ok(())
@@ -338,10 +338,19 @@ fn write(dir: &Path, options: &[String]) -> Result<()> {
 /// Make a written change work now. `--notify` does that since Plasma 6.5; before that KWin waits
 /// for this signal, the one KDE's own settings page sends.
 pub fn tell_kwin() -> Result<()> {
-    zbus::block_on(async {
-        let bus = zbus::Connection::session().await?;
-        bus.emit_signal(None::<&str>, "/Layouts", "org.kde.keyboard", "reloadConfig", &()).await
-    })
+    tell_kwin_with(zbus::connection::Builder::session(), std::time::Duration::from_secs(2))
+}
+
+fn tell_kwin_with(builder: zbus::connection::Builder<'_>, timeout: std::time::Duration) -> Result<()> {
+    crate::mouse::zbus_timeout(
+        timeout,
+        async {
+            let bus = builder.method_timeout(timeout).build().await?;
+            bus.emit_signal(None::<&str>, "/Layouts", "org.kde.keyboard", "reloadConfig", &()).await?;
+            Ok(())
+        },
+        "KDE D-Bus notify",
+    )
     .ok()
     .context("Saved, but KDE didn't get the message. It starts to work at your next login.")
 }
@@ -587,6 +596,25 @@ mod tests {
         reset(&dir).unwrap();
         assert_eq!(std::fs::read_to_string(&rc).unwrap(), "[Layout]\nResetOldOptions=true\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tell_kwin_times_out_when_session_bus_stalls() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc::channel;
+        let (client, server) = UnixStream::pair().unwrap();
+        let (tx, rx) = channel();
+        let join = std::thread::spawn(move || {
+            let r = tell_kwin_with(
+                zbus::connection::Builder::unix_stream(client),
+                std::time::Duration::from_millis(100),
+            );
+            let _ = tx.send(r.is_err());
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(1));
+        drop(server);
+        let _ = join.join();
+        assert_eq!(done, Ok(true), "tell_kwin hung instead of timing out");
     }
 }
 
