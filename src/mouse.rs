@@ -374,6 +374,29 @@ impl Ratbag {
         )
     }
 
+    /// Live button mappings for one profile. The cached State can lag Piper, so the
+    /// last-left-click check has to run on these, not on the last UI snapshot.
+    pub fn profile_buttons(&self, profile: &OwnedObjectPath) -> Result<Vec<Button>> {
+        zbus_timeout(self.timeout.saturating_mul(2), self.profile_buttons_async(profile), "ratbagd buttons")
+    }
+
+    async fn profile_buttons_async(&self, profile: &OwnedObjectPath) -> Result<Vec<Button>> {
+        let p = proxy(&self.conn, profile, "Profile").await?;
+        let buttons: Vec<OwnedObjectPath> = get(&p, "Buttons").await?;
+        let mut out = Vec::new();
+        for bp in buttons {
+            let b = proxy(&self.conn, &bp, "Button").await?;
+            let (kind, value): (u32, OwnedValue) = b.get_property("Mapping").await?;
+            out.push(Button {
+                index: get(&b, "Index").await?,
+                action: action_of(kind, &value),
+                types: Vec::new(),
+                path: bp,
+            });
+        }
+        Ok(out)
+    }
+
     /// Path and ratbag model of the mouse ratbagd currently sees. Used to refuse a queued
     /// command after a different mouse reused the same hidraw node.
     pub fn current_device(&self) -> Result<(OwnedObjectPath, String)> {

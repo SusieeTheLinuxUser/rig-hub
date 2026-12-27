@@ -802,11 +802,45 @@ fn cant_open(e: &anyhow::Error) -> String {
 
 // ------------------------------------------------------------------ mouse
 
+/// Refuse a remap that would leave `buttons` with no left click. `buttons` must be the
+/// live mappings, not a cached profile: Piper can remove the other left click meanwhile.
+#[cfg(target_os = "linux")]
+fn refuse_last_left_click(
+    buttons: &[crate::mouse::Button],
+    path: &zbus::OwnedObjectPath,
+    action: &crate::mouse::Action,
+) -> anyhow::Result<()> {
+    use crate::mouse::{Action, only_left_click};
+    let button = buttons
+        .iter()
+        .find(|b| &b.path == path)
+        .ok_or_else(|| anyhow::anyhow!("That mouse button is no longer available."))?;
+    let clicks = buttons.iter().filter(|b| b.action == Action::Button(1)).count();
+    if *action != Action::Button(1) && only_left_click(&button.action, clicks) {
+        anyhow::bail!("That button is now the only left click on this profile.");
+    }
+    Ok(())
+}
+
+/// Profile that currently owns `button`, for the live left-click read.
+#[cfg(target_os = "linux")]
+fn mouse_cmd_profile(st: &Shared, button: &zbus::OwnedObjectPath) -> anyhow::Result<zbus::OwnedObjectPath> {
+    let s = lock_state(st);
+    let m = s
+        .mouse
+        .ok()
+        .ok_or_else(|| anyhow::anyhow!("Mouse is not connected; the command was dropped."))?;
+    m.profiles
+        .iter()
+        .find(|p| p.buttons.iter().any(|b| &b.path == button))
+        .map(|p| p.path.clone())
+        .ok_or_else(|| anyhow::anyhow!("That mouse button is no longer available."))
+}
+
 /// Check the current profile just before writing. Two remaps can both pass the UI's
 /// left-click check while the first is still queued. Release State before I/O or a toast.
 #[cfg(target_os = "linux")]
 fn mouse_cmd_device(st: &Shared, cmd: &MouseCmd) -> anyhow::Result<zbus::OwnedObjectPath> {
-    use crate::mouse::{Action, only_left_click};
     let s = lock_state(st);
     let m = s
         .mouse
@@ -816,15 +850,9 @@ fn mouse_cmd_device(st: &Shared, cmd: &MouseCmd) -> anyhow::Result<zbus::OwnedOb
         anyhow::bail!("That mouse is no longer connected; the command was dropped.");
     }
     match cmd {
-        MouseCmd::Action(_, path, action) => {
-            let (profile, button) = m
-                .profiles
-                .iter()
-                .find_map(|p| p.buttons.iter().find(|b| &b.path == path).map(|b| (p, b)))
-                .ok_or_else(|| anyhow::anyhow!("That mouse button is no longer available."))?;
-            let clicks = profile.buttons.iter().filter(|b| b.action == Action::Button(1)).count();
-            if *action != Action::Button(1) && only_left_click(&button.action, clicks) {
-                anyhow::bail!("That button is now the only left click on this profile.");
+        MouseCmd::Action(_, path, _) => {
+            if !m.profiles.iter().any(|p| p.buttons.iter().any(|b| &b.path == path)) {
+                anyhow::bail!("That mouse button is no longer available.");
             }
         }
         MouseCmd::Dpi(_, res, _) => {
@@ -929,6 +957,19 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                         toast(&st, &ctx, format!("{e:#}"), true);
                         reload = true;
                         continue;
+                    }
+                }
+                if let MouseCmd::Action(_, button, action) = &cmd {
+                    let live = mouse_cmd_profile(&st, button).and_then(|profile| {
+                        rb.profile_buttons(&profile).map_err(|e| anyhow::anyhow!("{e:#}"))
+                    });
+                    match live.and_then(|buttons| refuse_last_left_click(&buttons, button, action)) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            toast(&st, &ctx, e.to_string(), true);
+                            reload = true;
+                            continue;
+                        }
                     }
                 }
                 update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
@@ -2392,8 +2433,26 @@ mod tests {
         assert!(mouse_cmd_device(&st, &first).is_ok());
         assert!(mouse_cmd_device(&st, &next).is_ok());
         mouse_done(&mut lock_state(&st), &Ok(()), &first);
-        assert!(mouse_cmd_device(&st, &next).is_err());
+        let live = lock_state(&st).mouse.ok().unwrap().profiles[0].buttons.clone();
+        assert!(refuse_last_left_click(&live, &buttons[1].path, &Action::Button(3)).is_err());
         assert!(st.try_lock().is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_piper_change_that_leaves_one_left_click_is_refused_from_the_live_mappings() {
+        use crate::mouse::{Action, Button};
+        let button = |index, action| Button {
+            path: format!("/p0/b{index}").try_into().unwrap(),
+            index,
+            action,
+            types: vec![],
+        };
+        // Rig Hub still thinks both buttons are left click; Piper already remapped button 1.
+        let cached = vec![button(0, Action::Button(1)), button(1, Action::Button(1))];
+        let live = vec![button(0, Action::Button(1)), button(1, Action::Button(2))];
+        assert!(refuse_last_left_click(&cached, &cached[0].path, &Action::Button(3)).is_ok());
+        assert!(refuse_last_left_click(&live, &live[0].path, &Action::Button(3)).is_err());
     }
 
     #[cfg(target_os = "linux")]
