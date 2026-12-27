@@ -590,15 +590,19 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
     // can never index past a shorter DPI list or be sent to the new device
     let stored = ui.data(|d| d.get_temp::<u32>(id));
     let due_now = ui.data(|d| d.get_temp::<f64>(due_id));
-    let now0 = ui.input(|i| i.time);
-    // a pending edit whose settle time is long past means the slider was not drawn
-    // (page change, device gone): drop it instead of sending a stale value later
-    if stored.is_some_and(|x| !range.contains(&x)) || due_now.is_some_and(|t| now0 > t + 1.0) {
+    let seen_id = id.with("seen");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let last_frame = ui.data(|d| d.get_temp::<u64>(seen_id));
+    // a slow frame (artwork retry) is still this slider: keep the pending edit.
+    // drop it only when this slider skipped a frame (page, mouse, or profile gone)
+    let skipped = last_frame.is_some_and(|f| frame > f + 1);
+    if stored.is_some_and(|x| !range.contains(&x)) || (due_now.is_some() && skipped) {
         ui.data_mut(|d| {
             d.remove::<u32>(id);
             d.remove::<f64>(due_id);
         });
     }
+    ui.data_mut(|d| d.insert_temp(seen_id, frame));
     let stored = ui.data(|d| d.get_temp::<u32>(id));
     let mut v = stored.filter(|x| range.contains(x)).unwrap_or(current);
     let before = v;
@@ -648,7 +652,7 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
         ui.ctx().request_repaint();
     }
     // last frame of this page: send a pending arrow edit now. A device or profile
-    // change uses a different id, so that slider is not drawn and the edit is dropped.
+    // change skips this slider's frames, so the pending edit is dropped.
     if slider_flush(ui)
         && let Some(pending) = ui.data(|d| d.get_temp::<u32>(id)).filter(|x| range.contains(x))
     {
@@ -3561,6 +3565,42 @@ mod status_tests {
         // profile changed: different id, so the pending edit is dropped
         frame(true, "dpi-g502-1-0", 0.05);
         assert!(sent.borrow().is_empty(), "a profile change must drop the pending arrow edit: {:?}", sent.borrow());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slow_frame_does_not_drop_a_pending_arrow_edit() {
+        let ctx = egui::Context::default();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let slider_id = std::cell::Cell::new(egui::Id::NULL);
+        let time = std::cell::Cell::new(0.0);
+        let frame = |id: &str, dt: f64| {
+            time.set(time.get() + dt);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                time: Some(time.get()),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(raw, |ui| {
+                ui.scope(|ui| {
+                    slider_id.set(ui.scope_id().with(id));
+                    if let Some(v) = live_slider(ui, id, 10, 0..=100, |v| v.to_string()) {
+                        sent.borrow_mut().push(v);
+                    }
+                });
+            });
+            full.textures_delta.clear();
+        };
+        frame("dpi-g502-0-0", 0.1);
+        let id = slider_id.get();
+        let due = time.get() + 0.4;
+        ctx.data_mut(|d| {
+            d.insert_temp(id, 11u32);
+            d.insert_temp(id.with("due"), due);
+        });
+        // artwork retry can block ~3 s; the slider is still this one, so keep the edit
+        frame("dpi-g502-0-0", 3.0);
+        assert_eq!(*sent.borrow(), vec![11], "a slow frame must still send the pending arrow value: {:?}", sent.borrow());
     }
 
     /// Runs hover, press and release at `pos` — building the UI via `f` in every frame,

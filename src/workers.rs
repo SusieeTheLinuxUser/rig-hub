@@ -1004,9 +1004,11 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 // and a failure only surfaces later as a Resync, so this can't be confirmed
                 // here — say "sent", not "saved", and re-read the state once more after a
                 // few seconds to pick up the post-commit values
+                // a timed-out Commit may still have reached the mouse: re-read later
+                let timed_out = r.as_ref().err().is_some_and(helper_timed_out);
                 report(&st, &ctx, r, "Sent to the mouse");
                 reload = true;
-                if ok {
+                if ok || timed_out {
                     recheck_at = Some(Instant::now() + Duration::from_secs(3));
                 }
                 if rebaseline_after_command(&cmd, ok) {
@@ -1674,6 +1676,10 @@ fn set_or_revert(
     update(st, ctx, |s| {
         if r.is_ok() {
             *f.conf(s) = Some(v);
+        } else if r.as_ref().err().is_some_and(helper_timed_out) {
+            // the helper may have applied the value after the deadline; keep the
+            // user's edit and treat it as the reconnect baseline until proven otherwise
+            *f.conf(s) = Some(v);
         } else {
             let c = *f.conf(s);
             revert_if_latest(s, f, seq, v, c);
@@ -1813,6 +1819,11 @@ fn drop_mic_cmd(st: &mut State, cmd: &MicCmd) {
     }
 }
 
+fn helper_timed_out(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut))
+        || format!("{e:#}").contains("timed out")
+}
+
 fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
     let mute = matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap"));
     if mute && r.is_ok() {
@@ -1830,7 +1841,12 @@ fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
     }
     if mute {
         let pending = st.mic_mute_pending.take();
-        if r.is_err() {
+        if let Err(e) = r {
+            // a timeout is not a refusal: amixer may already have flipped the switch.
+            // leave the optimistic value until the next poll reads the mixer.
+            if helper_timed_out(e) {
+                return;
+            }
             // the click already flipped the switch; put back what amixer last confirmed.
             // `!want` is wrong when the click before this one failed too.
             if let Dev::Ok(m) = &mut st.mic
@@ -2932,6 +2948,31 @@ mod tests {
         assert_eq!(st.mic_mute_confirmed, Some(false));
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &unmute);
         assert!(!st.mic.ok().unwrap().gain.as_ref().unwrap().on, "the accepted mute is what amixer confirmed");
+    }
+
+    #[test]
+    fn a_mute_timeout_does_not_restore_the_old_confirmed_state() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: false }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            mic_mute_confirmed: Some(false),
+            mic_mute_seq: 1,
+            mic_mute_pending: Some(true),
+            ..Default::default()
+        };
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = true; // optimistic unmute
+        }
+        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 1 };
+        let timeout = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)).context("amixer");
+        mic_done(&mut st, &Err(timeout), &unmute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a timeout must not show Muted after an unmute that may have landed");
+        assert_eq!(st.mic_mute_pending, None);
+        assert_eq!(st.mic_mute_confirmed, Some(false), "confirmed stays until the next mixer poll");
     }
 
     #[test]

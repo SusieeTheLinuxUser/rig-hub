@@ -52,7 +52,8 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - Two failed mute clicks in a row put the mic back to the last state amixer
   confirmed, so it no longer shows Muted while it is still live. A typed DPI stays
   on the profile and stage where it was typed. An arrow-key slider edit is sent
-  when you leave the page, and dropped if the mouse or profile changed.
+  when you leave the page, and dropped if that slider is gone (mouse or profile
+  changed). A slow frame on the same page keeps the edit.
 - Headset reconnect still re-sends confirmed sidetone and auto-off. A failed LCD
   info read retries while the cooler stays plugged in.
 - The Windows installer (`irm … | iex`) no longer leaves `$ErrorActionPreference` and
