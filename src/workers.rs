@@ -2424,9 +2424,10 @@ mod tests {
             index, action: Action::Button(1), types: vec![],
         };
         let buttons = vec![button(0), button(1)];
+        let second = buttons[1].path.clone();
         // Both pass the editor check while the first write is waiting on ratbagd.
         let first = MouseCmd::Action("g502".into(), buttons[0].path.clone(), Action::Button(2));
-        let next = MouseCmd::Action("g502".into(), buttons[1].path.clone(), Action::Button(3));
+        let next = MouseCmd::Action("g502".into(), second.clone(), Action::Button(3));
         let profile = Profile { path: "/p0".try_into().unwrap(), index: 0, active: true, resolutions: vec![], buttons };
         let mouse = Mouse { path: "/d0".try_into().unwrap(), name: "G502".into(), model: "g502".into(), profiles: vec![profile] };
         let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(mouse), ..Default::default() }));
@@ -2434,7 +2435,7 @@ mod tests {
         assert!(mouse_cmd_device(&st, &next).is_ok());
         mouse_done(&mut lock_state(&st), &Ok(()), &first);
         let live = lock_state(&st).mouse.ok().unwrap().profiles[0].buttons.clone();
-        assert!(refuse_last_left_click(&live, &buttons[1].path, &Action::Button(3)).is_err());
+        assert!(refuse_last_left_click(&live, &second, &Action::Button(3)).is_err());
         assert!(st.try_lock().is_ok());
     }
 
