@@ -35,7 +35,7 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 ### Fixed
 
 - Recording a mouse button key on an ISO keyboard now stores the 102nd key (left of Z)
-  instead of the other backslash, or nothing. A physical key egui cannot name is no
+  instead of the other backslash, or nothing. A physical key Rig Hub has no code for is no
   longer replaced by the logical key.
 - HID++ replies must match the requested function, so a late profile reply cannot be
   taken as the DPI stage (and the other way round).

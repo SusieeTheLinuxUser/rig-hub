@@ -681,6 +681,8 @@ fn sensors(st: Shared, ctx: Context, _: &Receiver<()>) {
 fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
     let mut api = hidapi::HidApi::new().ok();
     let mut kraken: Option<kraken::Kraken> = None;
+    let mut lcd_retry_fails = 0u32;
+    let mut lcd_retry_at: Option<Instant> = None;
     loop {
         if kraken.is_none() {
             let mut why = "No NZXT Kraken Z / Elite / Plus found.".to_string();
@@ -691,11 +693,16 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                     Err(e) => why = cant_open(&e),
                 }
             }
+            let brightness = kraken.as_ref().and_then(|k| k.lcd_info().ok().map(|i| i.0));
+            if kraken.is_some() && brightness.is_none() {
+                lcd_retry_fails = 1;
+                lcd_retry_at = Some(Instant::now() + lcd_info_backoff(lcd_retry_fails));
+            } else {
+                lcd_retry_fails = 0;
+                lcd_retry_at = None;
+            }
             let dev = match &kraken {
-                Some(k) => Dev::Ok(Cooler {
-                    name: k.name,
-                    brightness: k.lcd_info().ok().map(|i| i.0),
-                }),
+                Some(k) => Dev::Ok(Cooler { name: k.name, brightness }),
                 None => Dev::Missing(why),
             };
             update(&st, &ctx, |s| s.cooler = dev);
@@ -711,16 +718,30 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                 };
                 if gone {
                     kraken = None; // reopen (and mark Missing) on the next round
+                    lcd_retry_fails = 0;
+                    lcd_retry_at = None;
                 } else if let Some(k) = &kraken
                     && matches!(&lock_state(&st).cooler, Dev::Ok(c) if c.brightness.is_none())
-                    && let Ok((b, _)) = k.lcd_info()
+                    && lcd_retry_at.is_none_or(|t| Instant::now() >= t)
                 {
-                    // a transient lcd_info failure must not hide the slider until reopen
-                    update(&st, &ctx, |s| {
-                        if let Dev::Ok(c) = &mut s.cooler {
-                            c.brightness = Some(b);
+                    // a transient lcd_info failure must not hide the slider until reopen.
+                    // a hung read can take 12 s, so failed retries wait 30 s, then 60 s:
+                    // otherwise uploads and unplug checks sit behind that wait every idle tick
+                    match k.lcd_info() {
+                        Ok((b, _)) => {
+                            lcd_retry_fails = 0;
+                            lcd_retry_at = None;
+                            update(&st, &ctx, |s| {
+                                if let Dev::Ok(c) = &mut s.cooler {
+                                    c.brightness = Some(b);
+                                }
+                            });
                         }
-                    });
+                        Err(_) => {
+                            lcd_retry_fails = lcd_retry_fails.saturating_add(1);
+                            lcd_retry_at = Some(Instant::now() + lcd_info_backoff(lcd_retry_fails));
+                        }
+                    }
                 }
                 continue;
             }
@@ -779,6 +800,8 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             Err(e) => {
                 toast(&st, &ctx, format!("Cooler: {e:#}"), true);
                 kraken = None; // reopen next round in case it was unplugged
+                lcd_retry_fails = 0;
+                lcd_retry_at = None;
             }
         }
     }
@@ -1298,6 +1321,11 @@ fn on_reading(st: &Shared, ctx: &Context, calib: &mut HidCalib, now: (u16, u8)) 
 /// Wait before reopening HID++ after `fails` read failures in a row: 2, 4, 8, 16, then 30 s.
 fn hidpp_backoff(fails: u32) -> Duration {
     Duration::from_secs((1u64 << fails.clamp(1, 5)).min(30))
+}
+
+/// Wait after `fails` failed background `lcd_info` reads: 30 s, then 60 s.
+fn lcd_info_backoff(fails: u32) -> Duration {
+    Duration::from_secs(if fails <= 1 { 30 } else { 60 })
 }
 
 /// The mouse keeps a change only when ratbagd took it; the UI reads `State`, so it never
@@ -2361,6 +2389,13 @@ mod tests {
         let secs: Vec<u64> = (1..=7).map(|n| hidpp_backoff(n).as_secs()).collect();
         assert_eq!(secs, [2, 4, 8, 16, 30, 30, 30]);
         assert_eq!(hidpp_backoff(u32::MAX).as_secs(), 30);
+    }
+
+    #[test]
+    fn lcd_info_backoff_waits_30s_then_60s() {
+        assert_eq!(lcd_info_backoff(1).as_secs(), 30);
+        assert_eq!(lcd_info_backoff(2).as_secs(), 60);
+        assert_eq!(lcd_info_backoff(9).as_secs(), 60);
     }
 
     #[test]
