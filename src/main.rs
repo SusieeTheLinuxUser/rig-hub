@@ -76,6 +76,10 @@ fn artwork_timeouts_exhausted(timeouts: u8) -> bool {
     timeouts >= ARTWORK_TIMEOUT_LIMIT
 }
 
+fn artwork_attempt_changed(previous: Option<&str>, model: &str) -> bool {
+    previous != Some(model)
+}
+
 /// Use the desktop's own sans font when fontconfig can tell us which one it is.
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -859,6 +863,9 @@ struct App {
     diagram_timeouts: u8,
     /// true after those timeouts, so the page does not claim Piper is missing
     diagram_gave_up: bool,
+    /// model those timeout counts belong to; `diagram` is cleared on a timeout, so it
+    /// cannot be the only record of which mouse the retries were for
+    diagram_attempt_model: Option<String>,
     selected: Option<usize>,
     /// a key recording in progress, bound to the (profile index, button index) where it
     /// started — a HID++ profile change meanwhile must not retarget it
@@ -918,6 +925,7 @@ impl App {
             diagram_retry_at: None,
             diagram_timeouts: 0,
             diagram_gave_up: false,
+            diagram_attempt_model: None,
             selected: None,
             capture: None,
             preview: None,
@@ -940,6 +948,7 @@ impl App {
         self.diagram_retry_at = None;
         self.diagram_timeouts = 0;
         self.diagram_gave_up = false;
+        self.diagram_attempt_model = None;
         self.preview = None;
         self.preview_base = None;
         self.repaint.set(ctx);
@@ -1630,10 +1639,11 @@ impl App {
             if let Some(model) = model
                 && self.diagram.as_ref().is_none_or(|d| d.0 != model)
             {
-                if self.diagram.as_ref().is_some_and(|d| d.0 != model) {
+                if artwork_attempt_changed(self.diagram_attempt_model.as_deref(), &model) {
                     self.diagram_timeouts = 0;
                     self.diagram_gave_up = false;
                     self.diagram_retry_at = None;
+                    self.diagram_attempt_model = Some(model.clone());
                 }
                 if !self.diagram_gave_up && self.diagram_retry_at.is_none_or(|t| Instant::now() >= t) {
                     match diagram::piper_artwork(&model) {
@@ -2881,6 +2891,13 @@ mod status_tests {
         assert!(!artwork_timeouts_exhausted(2));
         assert!(artwork_timeouts_exhausted(3));
         assert!(artwork_timeouts_exhausted(4));
+    }
+
+    #[test]
+    fn artwork_retries_reset_when_the_mouse_model_changes() {
+        assert!(artwork_attempt_changed(None, "usb:046d:c08b:0"));
+        assert!(!artwork_attempt_changed(Some("usb:046d:c08b:0"), "usb:046d:c08b:0"));
+        assert!(artwork_attempt_changed(Some("usb:046d:c08b:0"), "usb:046d:c539:0"));
     }
 
     fn state() -> State {
