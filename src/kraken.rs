@@ -246,7 +246,7 @@ impl Kraken {
                 // failed upload doesn't leave the UI claiming the old image.
                 wiped = true;
             }
-            let mut index = self.prepare_bucket(free.unwrap_or(0) as u8, free.is_none())?;
+            let mut index = prepare_bucket(free.unwrap_or(0) as u8, free.is_none(), &|i| self.delete_bucket(i))?;
 
             let mut header = vec![0x12, 0xFA, 0x01, 0xE8, 0xAB, 0xCD, 0xEF, 0x98, 0x76, 0x54, 0x32, 0x10];
             header.extend([kind, 0, 0, 0]);
@@ -296,17 +296,6 @@ impl Kraken {
         Ok(iface.endpoint::<Bulk, Out>(0x02)?)
     }
 
-    fn prepare_bucket(&self, index: u8, filled: bool) -> Result<u8> {
-        ensure!(index < 16, "no free LCD memory slot");
-        if !self.delete_bucket(index)? {
-            return self.prepare_bucket(index + 1, true);
-        }
-        if filled {
-            return self.prepare_bucket(index, false);
-        }
-        Ok(index)
-    }
-
     fn delete_bucket(&self, index: u8) -> Result<bool> {
         Ok(self.transact(&[0x32, 0x02, index])?[14] == 1)
     }
@@ -325,6 +314,17 @@ impl Kraken {
     fn switch_bucket(&self, index: u8, mode: u8) -> Result<bool> {
         Ok(self.transact(&[0x38, 0x01, mode, index])?[14] == 1)
     }
+}
+
+fn prepare_bucket(index: u8, filled: bool, delete: &impl Fn(u8) -> Result<bool>) -> Result<u8> {
+    ensure!(index < 16, "no free LCD memory slot");
+    // A busy LCD can refuse a delete. The next slot may hold a different
+    // image, so never advance past the slot chosen from the bucket table.
+    ensure_taken(delete(index), "free the selected LCD memory slot")?;
+    if filled {
+        ensure_taken(delete(index), "prepare the selected LCD memory slot")?;
+    }
+    Ok(index)
 }
 
 /// The device answers a command with byte 14 == 1 when it took it (busy/older firmware answer
@@ -638,6 +638,18 @@ mod tests {
         b[17..19].copy_from_slice(&off.to_le_bytes());
         b[19..21].copy_from_slice(&size.to_le_bytes());
         b
+    }
+
+    #[test]
+    fn a_refused_slot_does_not_delete_the_next_stored_image() {
+        // With all 16 slots occupied only slot 0 was selected for replacement.
+        let deletes = std::cell::RefCell::new(Vec::new());
+        let result = prepare_bucket(0, true, &|index| {
+            deletes.borrow_mut().push(index);
+            Ok(index != 0)
+        });
+        assert_eq!(*deletes.borrow(), [0]);
+        assert!(result.is_err());
     }
 
     #[test]

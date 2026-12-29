@@ -912,9 +912,8 @@ struct App {
     /// cannot be the only record of which mouse the retries were for
     diagram_attempt_model: Option<String>,
     selected: Option<usize>,
-    /// a key recording in progress, bound to the (profile index, button index) where it
-    /// started — a HID++ profile change meanwhile must not retarget it
-    capture: Option<(u32, usize)>,
+    /// A recording belongs to one mouse, profile and button.
+    capture: Option<egui::Id>,
     preview: Option<(PathBuf, f32, Option<TextureHandle>)>,
     /// decoded + downscaled once per file version (path + mtime); only the rotation re-runs
     /// when the angle changes
@@ -1309,7 +1308,15 @@ fn save_settings_if_changed(
 ) {
     let pending = {
         let s = lock_state(st);
-        (s.settings != *saved).then(|| s.settings.clone())
+        // A restart seeds reconnect writes from this file. Never turn a queued
+        // slider edit into a confirmed value just because a frame ended.
+        if s.settings == *saved && s.conf_sidetone == saved.sidetone && s.conf_idle == saved.idle_minutes {
+            return;
+        }
+        let mut settings = s.settings.clone();
+        settings.sidetone = s.conf_sidetone;
+        settings.idle_minutes = s.conf_idle;
+        (settings != *saved).then_some(settings)
     };
     let Some(settings) = pending else { return };
     // saved after releasing the State lock: the durable save waits on the disk.
@@ -1966,10 +1973,8 @@ fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, s
 
 // ---------------------------------------------------------------- mouse
 
-/// A key recording applies only to the (profile, button) where it started; if the HID++
-/// reading moved to another profile meanwhile, the press is dropped, not retargeted.
-fn capture_target_matches(capture: Option<(u32, usize)>, profile: u32, button: usize) -> bool {
-    capture == Some((profile, button))
+fn capture_target(model: &str, path: &str, profile: u32, button: u32) -> egui::Id {
+    egui::Id::new((model, path, profile, button))
 }
 
 /// One profile pill in the picker. Clicking the already-shown profile still counts:
@@ -2036,6 +2041,7 @@ impl App {
             Dev::Ok(m) => m,
             Dev::Loading => return loading(ui, p),
             Dev::Missing(why) => {
+                self.capture = None;
                 header(ui, p, "Mouse", "");
                 return missing(ui, p, "No mouse found", why, &[
                     "Rig Hub talks to mice through libratbag. Install it and start the daemon:",
@@ -2117,6 +2123,10 @@ impl App {
         let left_clicks = prof.buttons.iter().filter(|b| b.action == Action::Button(1)).count();
         if let Some(b) = self.selected.and_then(|i| prof.buttons.iter_mut().find(|b| b.index as usize == i)) {
             let mut set = None;
+            let target = capture_target(&model, b.path.as_str(), prof.index, b.index);
+            if self.capture.is_some_and(|id| id != target) {
+                self.capture = None;
+            }
             card(ui, p, &format!("{} · button {}", button_name(&model, b.index), b.index + 1), |ui| {
                 if b.action == Action::Macro || b.types == [MACRO] {
                     ui.label("This button runs a macro. Macros can be edited in Piper for now.");
@@ -2146,19 +2156,14 @@ impl App {
                     if self.capture.is_some() {
                         pill(ui, "Press a key…", p.accent, theme::on(p.accent));
                         if let Some(code) = ui.input(|i| keys::captured(&i.events)) {
-                            // apply only if the editor still targets where recording started;
-                            // a HID++ profile switch meanwhile cancels instead of remapping
-                            // the same button index on the other profile
-                            if capture_target_matches(self.capture, prof.index, b.index as usize) {
-                                set = Some(Action::Key(code));
-                            }
+                            set = Some(Action::Key(code));
                             self.capture = None;
                         }
                         if ui.button("Cancel").clicked() {
                             self.capture = None;
                         }
                     } else if ui.button("⌨ Record a key").clicked() {
-                        self.capture = Some((prof.index, b.index as usize));
+                        self.capture = Some(target);
                     }
                     egui::ComboBox::from_id_salt("special-keys").selected_text("Media & modifier keys").show_ui(ui, |ui| {
                         for (code, name) in keys::uncapturable() {
@@ -2386,7 +2391,7 @@ impl App {
         };
         header(ui, p, "Microphone", "Blue Yeti");
         let send = |control, direction, value: String| {
-            let _ = self.w.mic.send(MicCmd { control, direction, value, seq: 0 });
+            let _ = self.w.mic.send(MicCmd { card: m.card.clone(), control, direction, value, seq: 0 });
         };
 
         if m.gain.is_none() && m.monitor.is_none() && m.speaker.is_none() {
@@ -2405,6 +2410,7 @@ impl App {
                 st.mic_mute_seq += 1;
                 let seq = st.mic_mute_seq;
                 let _ = self.w.mic.send(MicCmd {
+                    card: m.card.clone(),
                     control: "Mic",
                     direction: "capture",
                     value: if live { "nocap" } else { "cap" }.into(),
@@ -2892,14 +2898,15 @@ mod save_tests {
     use super::*;
 
     #[test]
-    fn worker_rollback_during_write_reaches_the_next_save() {
-        let st: Shared = Arc::new(Mutex::new(State::default()));
+    fn worker_confirmation_during_write_reaches_the_next_save() {
+        let st: Shared = Arc::new(Mutex::new(State::new(Settings { sidetone: Some(100), ..Default::default() })));
         let mut saved = Settings { sidetone: Some(64), ..Default::default() };
         let mut failed = false;
-        lock_state(&st).settings.sidetone = Some(100);
         save_settings_if_changed(&st, &mut saved, &mut failed, &|s| {
             assert_eq!(s.sidetone, Some(100));
-            lock_state(&st).settings.sidetone = Some(64);
+            let mut s = lock_state(&st);
+            s.settings.sidetone = Some(64);
+            s.conf_sidetone = Some(64);
             true
         }, &|| None);
 
@@ -3253,15 +3260,18 @@ mod status_tests {
     }
 
     #[test]
+    fn a_key_recording_cannot_move_to_another_mouse() {
+        let start = capture_target("usb:046d:c08b:0", "/mouse0/p0/b4", 0, 4);
+        assert_ne!(start, capture_target("usb:046d:c539:0", "/mouse0/p0/b4", 0, 4));
+        assert_ne!(start, capture_target("usb:046d:c08b:0", "/mouse1/p0/b4", 0, 4));
+    }
+
+    #[test]
     fn a_key_recording_only_applies_to_the_profile_and_button_where_it_started() {
-        // recording button 4 on profile 1 applies there ...
-        assert!(capture_target_matches(Some((1, 4)), 1, 4));
-        // ... but not after a HID++ switch moved the editor to profile 2 ...
-        assert!(!capture_target_matches(Some((1, 4)), 2, 4));
-        // ... and not on another button of the same profile ...
-        assert!(!capture_target_matches(Some((1, 4)), 1, 5));
-        // ... and not when nothing is being recorded
-        assert!(!capture_target_matches(None, 1, 4));
+        let start = capture_target("g502", "/button", 1, 4);
+        assert_eq!(start, capture_target("g502", "/button", 1, 4));
+        assert_ne!(start, capture_target("g502", "/button", 2, 4));
+        assert_ne!(start, capture_target("g502", "/button", 1, 5));
     }
 
     #[cfg(target_os = "linux")]

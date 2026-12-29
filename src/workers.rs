@@ -486,6 +486,8 @@ pub enum HeadsetCmd {
 }
 
 pub struct MicCmd {
+    /// ALSA card selected when the user made the edit.
+    pub card: String,
     pub control: &'static str,
     pub direction: &'static str,
     pub value: String,
@@ -1431,9 +1433,15 @@ fn battery_warn(b: &audio::Battery, warned: bool) -> (bool, bool) {
     }
 }
 
-/// A failed re-send waiting for a bounded retry on later live polls:
-/// (flag, value, name, attempts so far, including the initial reapply).
-type Resend = (&'static str, u32, &'static str, u8);
+/// A reconnect retries an already confirmed value. A timed-out edit still
+/// needs confirmation and must yield to any newer edit, even the same value.
+#[derive(Debug, PartialEq)]
+struct Resend {
+    field: HField,
+    value: u32,
+    edit: Option<u64>,
+    attempts: u8,
+}
 
 /// Retry a failed re-send at most this many times after the initial attempt.
 const RESEND_RETRIES: u8 = 3;
@@ -1458,14 +1466,26 @@ fn retry_round(
     set: &impl Fn(&str, u32) -> anyhow::Result<()>,
 ) -> Vec<Resend> {
     let mut still = Vec::new();
-    for (flag, value, name, attempts) in resend {
-        let r = set(flag, value);
+    for Resend { field, value, edit, attempts } in resend {
+        if let Some(seq) = edit && *field.seq(&mut lock_state(st)) != seq {
+            continue;
+        }
+        let name = field.name();
+        let r = set(field.flag(), value);
+        if r.is_ok() && let Some(seq) = edit {
+            update(st, ctx, |s| {
+                *field.conf(s) = Some(value);
+                if *field.seq(s) == seq {
+                    *field.value(s) = Some(value);
+                }
+            });
+        }
         match retry_decision(attempts, &r) {
             Some(next) => {
                 if let Err(e) = &r {
                     toast(st, ctx, format!("Headset: couldn't re-apply {name} (try {next}): {e:#}"), true);
                 }
-                still.push((flag, value, name, next));
+                still.push(Resend { field, value, edit, attempts: next });
             }
             None => {
                 if let Err(e) = &r {
@@ -1559,10 +1579,7 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                         Dev::Ok(h) => (h.sidetone, h.inactive_time),
                         _ => (false, false),
                     };
-                    resend = reapply_with(&st, &ctx, audio::headset_set, caps)
-                        .into_iter()
-                        .map(|(f, v, n)| (f, v, n, 1))
-                        .collect();
+                    resend = reapply_with(&st, &ctx, audio::headset_set, caps);
                 }
                 // bounded retry of failed re-sends on later live polls while the headset stays
                 // connected; a later detected reconnect restarts the count via came above
@@ -1614,17 +1631,17 @@ fn usable(dev: &Dev<audio::Headset>) -> bool {
     matches!(dev, Dev::Ok(h) if h.battery != audio::Battery::Off)
 }
 
-/// The (flag, value, name) commands to re-send to a headset that just came back: only values
+/// The (field, value) commands to re-send to a headset that just came back: only values
 /// the headset last confirmed (State.conf_*, Some), so a fresh install pushes nothing onto
 /// the headset, and a still-pending edit in Settings is not pushed here — its own queued
 /// command re-sends it.
-fn reapply_list(s: &State) -> Vec<(&'static str, u32, &'static str)> {
+fn reapply_list(s: &State) -> Vec<(HField, u32)> {
     let mut v = Vec::new();
     if let Some(x) = s.conf_sidetone {
-        v.push(("-s", x, "sidetone"));
+        v.push((HField::Sidetone, x));
     }
     if let Some(x) = s.conf_idle {
-        v.push(("-i", x, "auto-off"));
+        v.push((HField::Idle, x));
     }
     v
 }
@@ -1638,18 +1655,19 @@ fn reapply_with(
     ctx: &Context,
     set: impl Fn(&str, u32) -> anyhow::Result<()>,
     caps: (bool, bool),
-) -> Vec<(&'static str, u32, &'static str)> {
+) -> Vec<Resend> {
     let todo = reapply_list(&lock_state(st));
     let (sidetone, idle) = caps;
     let mut failed = Vec::new();
-    for (flag, value, name) in todo {
+    for (field, value) in todo {
         // a headset that cannot do sidetone or auto-off must not get the previous one's values
-        if (flag == "-s" && !sidetone) || (flag == "-i" && !idle) {
+        if (field == HField::Sidetone && !sidetone) || (field == HField::Idle && !idle) {
             continue;
         }
-        if let Err(e) = set(flag, value) {
+        if let Err(e) = set(field.flag(), value) {
+            let name = field.name();
             toast(st, ctx, format!("Headset: couldn't re-apply {name}: {e:#}"), true);
-            failed.push((flag, value, name));
+            failed.push(Resend { field, value, edit: None, attempts: 1 });
         }
     }
     failed
@@ -1657,7 +1675,7 @@ fn reapply_with(
 
 /// One writable headset setting: how to reach its stored value, confirmed value and edit
 /// counter in State.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum HField {
     Sidetone,
     Idle,
@@ -1720,19 +1738,17 @@ fn set_or_revert(
     if r.is_ok() || timed_out {
         // a newer write, even one that timed out, must not leave an older retry queued:
         // that retry would put the previous value back on the headset
-        resend.retain(|(flag, ..)| *flag != f.flag());
+        resend.retain(|retry| retry.field != f);
         if timed_out {
-            resend.push((f.flag(), v, f.name(), 1));
+            resend.push(Resend { field: f, value: v, edit: Some(seq), attempts: 1 });
         }
     }
     update(st, ctx, |s| {
         if r.is_ok() {
             *f.conf(s) = Some(v);
-        } else if timed_out {
-            // the helper may have applied the value after the deadline; keep the
-            // user's edit and treat it as the reconnect baseline until proven otherwise
-            *f.conf(s) = Some(v);
         } else {
+            // A timeout can still succeed on retry. Until then keep the last
+            // accepted value on the slider, on disk and in the reconnect list.
             let c = *f.conf(s);
             revert_if_latest(s, f, seq, v, c);
         }
@@ -1811,17 +1827,30 @@ fn keyboard(st: Shared, ctx: Context, rx: &Receiver<KeyboardCmd>) {
 // -------------------------------------------------------------------- mic
 
 fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
+    mic_with(st, ctx, rx, || {
+        let card = audio::find_card("Yeti").or_else(|| audio::find_card("Blue Microphones"))?;
+        let (monitor, gain) = audio::mixer_get(&card, "Mic");
+        let (speaker, _) = audio::mixer_get(&card, "Speaker");
+        Some(Mic { card, monitor, gain, speaker })
+    }, |card, cmd| audio::mixer_set(card, cmd.control, cmd.direction, &cmd.value));
+}
+
+fn mic_with(
+    st: Shared, ctx: Context, rx: &Receiver<MicCmd>,
+    poll: impl Fn() -> Option<Mic>,
+    set: impl Fn(&str, &MicCmd) -> anyhow::Result<()>,
+) {
     loop {
-        let dev = match audio::find_card("Yeti").or_else(|| audio::find_card("Blue Microphones")) {
-            Some(card) => {
-                let (monitor, gain) = audio::mixer_get(&card, "Mic");
-                let (speaker, _) = audio::mixer_get(&card, "Speaker");
-                Dev::Ok(Mic { card, monitor, gain, speaker })
-            }
+        let dev = match poll() {
+            Some(m) => Dev::Ok(m),
             None => Dev::Missing("No Blue Yeti found.".into()),
         };
         let card = dev.ok().map(|m| m.card.clone());
         update(&st, &ctx, |s| {
+            if s.mic.ok().map(|m| &m.card) != card.as_ref() {
+                s.mic_mute_pending = None;
+                s.mic_mute_confirmed = None;
+            }
             let pending = s.mic_mute_pending;
             s.mic = dev;
             if let Dev::Ok(m) = &s.mic
@@ -1841,14 +1870,14 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(cmd) => {
                 match card {
-                    Some(card) => {
-                        let r = audio::mixer_set(&card, cmd.control, cmd.direction, &cmd.value);
+                    Some(card) if card == cmd.card => {
+                        let r = set(&card, &cmd);
                         update(&st, &ctx, |s| mic_done(s, &r, &cmd));
                         if let Err(e) = r {
                             toast(&st, &ctx, format!("Mic: {e:#}"), true);
                         }
                     }
-                    None => {
+                    _ => {
                         update(&st, &ctx, |s| drop_mic_cmd(s, &cmd));
                         not_connected(&st, &ctx, "Mic");
                     }
@@ -2171,10 +2200,51 @@ mod tests {
         assert!(reapply_list(&State::default()).is_empty());
         // confirmed values are re-sent, in a stable order
         let s = State::new(Settings { sidetone: Some(64), idle_minutes: Some(30), ..Default::default() });
-        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+        assert_eq!(reapply_list(&s), vec![(HField::Sidetone, 64), (HField::Idle, 30)]);
         // only one of them confirmed
         let s = State::new(Settings { idle_minutes: Some(0), ..Default::default() });
-        assert_eq!(reapply_list(&s), vec![("-i", 0, "auto-off")]);
+        assert_eq!(reapply_list(&s), vec![(HField::Idle, 0)]);
+    }
+
+    #[test]
+    fn a_restart_during_a_headset_edit_replays_only_accepted_values() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-pending-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut saved = Settings { sidetone: Some(64), ..Default::default() };
+        let st = Arc::new(Mutex::new(State::new(saved.clone())));
+        {
+            let mut s = lock_state(&st);
+            s.settings.sidetone = Some(100);
+            s.settings.idle_minutes = Some(5);
+            s.settings.theme = "Nord".into();
+        }
+        crate::save_settings_if_changed(&st, &mut saved, &mut false, &|s| s.save_at(&path), &|| None);
+        let restarted = State::new(Settings::load_from(&path));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(restarted.settings.theme, "Nord");
+        assert_eq!(reapply_list(&restarted), vec![(HField::Sidetone, 64)]);
+        assert_eq!(lock_state(&st).settings.sidetone, Some(100));
+    }
+
+    #[test]
+    fn a_timeout_followed_by_refused_retries_does_not_confirm_the_edit() {
+        let mut state = State::new(Settings { idle_minutes: Some(30), ..Default::default() });
+        state.settings.idle_minutes = Some(5);
+        state.idle_seq = 1;
+        let st = Arc::new(Mutex::new(state));
+        let ctx = Context::default();
+        let mut pending = Vec::new();
+        set_or_revert(&st, &ctx, HField::Idle, 1, 5, &mut pending, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+        });
+        for _ in 0..RESEND_RETRIES {
+            pending = retry_round(&st, &ctx, pending, &|_, _| anyhow::bail!("refused"));
+        }
+        let s = lock_state(&st);
+        assert!(pending.is_empty());
+        assert_eq!(s.settings.idle_minutes, Some(30));
+        assert_eq!(reapply_list(&s), vec![(HField::Idle, 30)]);
     }
 
     #[test]
@@ -2186,7 +2256,7 @@ mod tests {
         // leave the stored value different from what the headset actually has.)
         let mut s = State::new(Settings { sidetone: Some(64), ..Default::default() });
         s.settings.sidetone = Some(100); // pending edit, not confirmed
-        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone")]);
+        assert_eq!(reapply_list(&s), vec![(HField::Sidetone, 64)]);
         // never confirmed: push nothing even though a pending edit exists
         let mut s = State::default();
         s.settings.sidetone = Some(100);
@@ -2242,8 +2312,8 @@ mod tests {
         assert!(t.text.contains("sidetone") && t.text.contains("auto-off"), "{}", t.text);
         // ... and both are returned for the bounded retry on later polls
         assert_eq!(failed.len(), 2);
-        assert!(failed.iter().any(|(f, ..)| *f == "-s"));
-        assert!(failed.iter().any(|(f, ..)| *f == "-i"));
+        assert!(failed.iter().any(|r| r.field == HField::Sidetone));
+        assert!(failed.iter().any(|r| r.field == HField::Idle));
     }
 
     #[test]
@@ -2271,28 +2341,28 @@ mod tests {
             // sidetone recovers on the first retry; auto-off only on the second
             if flag == "-s" || (flag == "-i" && k >= 3) { Ok(()) } else { Err(anyhow::anyhow!("not ready")) }
         };
-        let pending = vec![("-s", 64, "sidetone", 1), ("-i", 30, "auto-off", 1)];
+        let pending = vec![Resend { field: HField::Sidetone, value: 64, edit: None, attempts: 1 }, Resend { field: HField::Idle, value: 30, edit: None, attempts: 1 }];
         // later poll 1: sidetone recovers, auto-off still fails and keeps its attempt count
         let still = retry_round(&st, &ctx, pending, &set);
-        assert_eq!(still, vec![("-i", 30, "auto-off", 2)]);
+        assert_eq!(still, vec![Resend { field: HField::Idle, value: 30, edit: None, attempts: 2 }]);
         // an intervening successful command for sidetone cancels its (already gone) retry
         // and confirms the new value
-        let mut resend: Vec<Resend> = vec![("-s", 64, "sidetone", 2)];
+        let mut resend: Vec<Resend> = vec![Resend { field: HField::Sidetone, value: 64, edit: None, attempts: 2 }];
         set_or_revert(&st, &ctx, HField::Sidetone, 1, 100, &mut resend, |_, _| Ok(()));
         assert!(resend.is_empty(), "a newer successful write cancels the field's retry");
         assert_eq!(lock_state(&st).conf_sidetone, Some(100));
         // a timed-out newer edit must replace the old retry, or the next poll would send 64
-        let mut resend: Vec<Resend> = vec![("-s", 64, "sidetone", 2)];
+        let mut resend: Vec<Resend> = vec![Resend { field: HField::Sidetone, value: 64, edit: None, attempts: 2 }];
         let timeout = |_: &str, _: u32| Err(anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)));
         set_or_revert(&st, &ctx, HField::Sidetone, 2, 100, &mut resend, timeout);
-        assert_eq!(resend, vec![("-s", 100, "sidetone", 1)], "a timed-out edit replaces the old retry");
+        assert_eq!(resend, vec![Resend { field: HField::Sidetone, value: 100, edit: Some(2), attempts: 1 }], "a timed-out edit replaces the old retry");
         assert_eq!(lock_state(&st).conf_sidetone, Some(100));
         // later poll 2: auto-off recovers, nothing left pending
         let still = retry_round(&st, &ctx, still, &set);
         assert!(still.is_empty(), "auto-off recovers on a later poll");
         // if everything keeps failing, the cap ends the retries
         let never = |_: &str, _: u32| Err(anyhow::anyhow!("nope"));
-        let mut pend = vec![("-s", 64, "sidetone", 1)];
+        let mut pend = vec![Resend { field: HField::Sidetone, value: 64, edit: None, attempts: 1 }];
         for _ in 0..RESEND_RETRIES {
             pend = retry_round(&st, &ctx, std::mem::take(&mut pend), &never);
         }
@@ -2337,14 +2407,14 @@ mod tests {
         s.settings.sidetone = Some(100);
         s.sidetone_seq += 1;
         // the startup reapply of the restarted worker sends the confirmed 64, not 100
-        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+        assert_eq!(reapply_list(&s), vec![(HField::Sidetone, 64), (HField::Idle, 30)]);
         // the queued command for 100 then fails: it is the newest edit, so the stored value
         // reverts to the confirmed 64 — not to itself, which would make every later
         // reconnect retry a value the headset rejected
         let (seq, c) = (s.sidetone_seq, s.conf_sidetone);
         revert_if_latest(&mut s, HField::Sidetone, seq, 100, c);
         assert_eq!(s.settings.sidetone, Some(64), "a rejected value must not survive as confirmed");
-        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+        assert_eq!(reapply_list(&s), vec![(HField::Sidetone, 64), (HField::Idle, 30)]);
     }
 
     #[test]
@@ -2938,6 +3008,32 @@ mod tests {
     }
 
     #[test]
+    fn queued_mute_does_not_follow_a_replacement_card() {
+        let mic = |card: &str| Mic {
+            card: card.into(), monitor: None, speaker: None,
+            gain: Some(audio::Level { value: 60, max: 100, on: true }),
+        };
+        let st: Shared = Arc::new(Mutex::new(State {
+            mic: Dev::Ok(mic("Yeti")), mic_mute_pending: Some(false), mic_mute_seq: 1,
+            ..Default::default()
+        }));
+        let (tx, rx) = channel();
+        let mute = MicCmd { card: "Yeti".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        tx.send(mute).unwrap();
+        drop(tx);
+        let writes = std::cell::RefCell::new(Vec::new());
+        mic_with(st.clone(), Context::default(), &rx, || Some(mic("Yeti_1")), |card, _| {
+            writes.borrow_mut().push(card.to_string());
+            Ok(())
+        });
+        assert!(writes.borrow().is_empty(), "sent mute to {:?}", writes.borrow());
+        let s = lock_state(&st);
+        assert!(s.mic.ok().unwrap().gain.as_ref().unwrap().on);
+        assert_eq!(s.mic_mute_pending, None);
+        assert!(s.toast.as_ref().unwrap().error);
+    }
+
+    #[test]
     fn mic_mute_sticks_only_when_amixer_takes_it() {
         let mut st = State {
             mic: Dev::Ok(Mic {
@@ -2949,14 +3045,14 @@ mod tests {
             ..Default::default()
         };
         // refused mute: the switch stays where the mic has it
-        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 0 };
+        let mute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused mute must not flip the switch");
         // accepted mute: now it flips
         mic_done(&mut st, &Ok(()), &mute);
         assert!(!st.mic.ok().unwrap().gain.as_ref().unwrap().on);
         // and back the other way
-        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 0 };
+        let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 0 };
         mic_done(&mut st, &Ok(()), &unmute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
         // the click already showed muted; a refused write must put Live back
@@ -2996,8 +3092,8 @@ mod tests {
         if let Dev::Ok(m) = &mut st.mic {
             m.gain.as_mut().unwrap().on = true;
         }
-        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
-        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
+        let mute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
         assert_eq!(st.mic_mute_pending, Some(true), "the newer click must stay pending");
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &unmute);
@@ -3019,8 +3115,8 @@ mod tests {
         if let Dev::Ok(m) = &mut st.mic {
             m.gain.as_mut().unwrap().on = true;
         }
-        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 3 };
-        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 4 };
+        let mute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 3 };
+        let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 4 };
         mic_done(&mut st, &Ok(()), &mute);
         assert_eq!(st.mic_mute_confirmed, Some(false));
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &unmute);
@@ -3044,7 +3140,7 @@ mod tests {
         if let Dev::Ok(m) = &mut st.mic {
             m.gain.as_mut().unwrap().on = true; // optimistic unmute
         }
-        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 1 };
+        let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 1 };
         let timeout = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)).context("amixer");
         mic_done(&mut st, &Err(timeout), &unmute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a timeout must not show Muted after an unmute that may have landed");
@@ -3065,11 +3161,11 @@ mod tests {
             mic_mute_pending: Some(true),
             ..Default::default()
         };
-        let older = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        let older = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
         mic_done(&mut st, &Ok(()), &older);
         assert_eq!(st.mic_mute_pending, Some(true), "the newer click must stay pending");
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "the older mute must not flip the switch back");
-        let newer = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
+        let newer = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
         mic_done(&mut st, &Ok(()), &newer);
         assert_eq!(st.mic_mute_pending, None);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
@@ -3082,10 +3178,10 @@ mod tests {
             mic_mute_pending: Some(false),
             ..Default::default()
         };
-        let older = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        let older = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
         drop_mic_cmd(&mut st, &older);
         assert_eq!(st.mic_mute_pending, Some(false), "an older dropped click must not clear a newer pending one");
-        let newest = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 2 };
+        let newest = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 2 };
         drop_mic_cmd(&mut st, &newest);
         assert_eq!(st.mic_mute_pending, None, "the dropped latest click must not keep overriding later polls");
     }
@@ -3102,19 +3198,19 @@ mod tests {
             ..Default::default()
         };
         // refused gain: the slider keeps what the mic still runs at
-        let gain = MicCmd { control: "Mic", direction: "capture", value: "80".into(), seq: 0 };
+        let gain = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "80".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &gain);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 60, "a refused gain must not move the slider");
         // accepted gain: now it moves
         mic_done(&mut st, &Ok(()), &gain);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 80);
         // monitor and headphone jack volume: same rule
-        let mon = MicCmd { control: "Mic", direction: "playback", value: "40".into(), seq: 0 };
+        let mon = MicCmd { card: "2".into(), control: "Mic", direction: "playback", value: "40".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mon);
         assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 0);
         mic_done(&mut st, &Ok(()), &mon);
         assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 40);
-        let spk = MicCmd { control: "Speaker", direction: "playback", value: "25".into(), seq: 0 };
+        let spk = MicCmd { card: "2".into(), control: "Speaker", direction: "playback", value: "25".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &spk);
         assert!(st.mic.ok().unwrap().speaker.as_ref().unwrap().value == 10);
         mic_done(&mut st, &Ok(()), &spk);
