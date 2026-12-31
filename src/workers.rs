@@ -139,6 +139,12 @@ impl Settings {
         field!(other_headsets);
         field!(sidetone);
         field!(idle_minutes);
+        // A damaged model name is not a legacy file. Its values cannot
+        // safely be assigned to whichever headset is detected next.
+        if map.get("headset_name").is_some_and(|v| !v.is_null() && !v.is_string()) {
+            s.sidetone = None;
+            s.idle_minutes = None;
+        }
         (s.in_range(), dropped)
     }
 
@@ -3567,16 +3573,27 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_headset_name_does_not_make_saved_settings_portable() {
+        let map = serde_json::from_str(r#"{"theme":"Nord","headset_name":5,"sidetone":120,"idle_minutes":0}"#).unwrap();
+        let (settings, dropped) = Settings::parse_fields(map);
+        assert!(dropped);
+        assert_eq!(settings.theme, "Nord");
+        assert!(reapply_list(&State::new(settings)).is_empty());
+    }
+
+    #[test]
     fn every_field_wrong_means_defaults_and_a_bad_copy() {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-fields-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
-        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x"}"#;
+        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","headset_name":5,"other_headsets":1,"sidetone":-1,"idle_minutes":"x"}"#;
         std::fs::write(&p, bad).unwrap();
         let s = Settings::load_from(&p);
         assert!(s == Settings::default(), "no good field is left, so all defaults");
         // this file names every field; a new Settings field must also join load_from's field! list
-        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), 8);
+        let fields = serde_json::to_value(Settings::default()).unwrap();
+        let broken: serde_json::Value = serde_json::from_str(bad).unwrap();
+        assert!(fields.as_object().unwrap().keys().all(|key| broken.get(key).is_some()));
         assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), bad);
         let _ = std::fs::remove_dir_all(&dir);
     }
