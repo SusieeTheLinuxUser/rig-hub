@@ -1982,7 +1982,7 @@ fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, s
 // ---------------------------------------------------------------- mouse
 
 fn capture_target(model: &str, path: &str, profile: u32, button: u32) -> egui::Id {
-    egui::Id::new((model, path, profile, button))
+    egui::Id::unique((model, path, profile, button))
 }
 
 /// One profile pill in the picker. Clicking the already-shown profile still counts:
