@@ -1343,8 +1343,7 @@ fn save_settings_if_changed(
     }
     if save(&merged) {
         // External device edits stay on disk. They have not been applied to the hardware.
-        merged.sidetone = settings.sidetone;
-        merged.idle_minutes = settings.idle_minutes;
+        merged.copy_headsets(&settings);
         merged.lcd_angle = settings.lcd_angle;
         merged.lcd_image.clone_from(&settings.lcd_image);
         *saved = merged;
@@ -2369,7 +2368,7 @@ impl App {
                     st.sidetone_seq += 1;
                     let seq = st.sidetone_seq;
                     s.sidetone = Some(v);
-                    let _ = self.w.headset.send(HeadsetCmd::Sidetone(seq, v));
+                    let _ = self.w.headset.send(HeadsetCmd::Sidetone(h.name.clone(), seq, v));
                 }
             });
         }
@@ -2381,7 +2380,7 @@ impl App {
                     st.idle_seq += 1;
                     let seq = st.idle_seq;
                     s.idle_minutes = Some(v);
-                    let _ = self.w.headset.send(HeadsetCmd::Idle(seq, v));
+                    let _ = self.w.headset.send(HeadsetCmd::Idle(h.name.clone(), seq, v));
                 }
             });
         }

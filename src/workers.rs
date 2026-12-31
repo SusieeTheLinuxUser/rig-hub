@@ -12,6 +12,12 @@ use std::time::{Duration, Instant};
 // --------------------------------------------------------------- settings
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HeadsetValues {
+    sidetone: Option<u32>,
+    idle_minutes: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: String,
@@ -23,6 +29,8 @@ pub struct Settings {
     // headsetcontrol can't read these back, so we remember what was set. None = the user
     // never set it: the headset worker re-sends these on reconnect, and a fresh install
     // must not push default values onto the headset unasked
+    pub headset_name: Option<String>,
+    pub other_headsets: std::collections::BTreeMap<String, HeadsetValues>,
     pub sidetone: Option<u32>,
     pub idle_minutes: Option<u32>,
 }
@@ -40,6 +48,8 @@ impl Default for Settings {
             notify_battery: true,
             lcd_image: None,
             lcd_angle: 0.0,
+            headset_name: None,
+            other_headsets: Default::default(),
             sidetone: None,
             idle_minutes: None,
         }
@@ -125,6 +135,8 @@ impl Settings {
         field!(notify_battery);
         field!(lcd_image);
         field!(lcd_angle);
+        field!(headset_name);
+        field!(other_headsets);
         field!(sidetone);
         field!(idle_minutes);
         (s.in_range(), dropped)
@@ -145,8 +157,24 @@ impl Settings {
         field!(notify_battery);
         field!(lcd_image);
         field!(lcd_angle);
-        field!(sidetone);
-        field!(idle_minutes);
+        // Never combine one model's fields with another model's name.
+        if incoming.headset_name != baseline.headset_name
+            || (self.headset_name != incoming.headset_name
+                && (incoming.sidetone != baseline.sidetone || incoming.idle_minutes != baseline.idle_minutes))
+        {
+            self.copy_headsets(incoming);
+        } else {
+            field!(other_headsets);
+            field!(sidetone);
+            field!(idle_minutes);
+        }
+    }
+
+    pub fn copy_headsets(&mut self, from: &Self) {
+        self.headset_name.clone_from(&from.headset_name);
+        self.other_headsets.clone_from(&from.other_headsets);
+        self.sidetone = from.sidetone;
+        self.idle_minutes = from.idle_minutes;
     }
 
     /// Values loaded from the file only fill the UI; only a user change is ever sent to
@@ -155,6 +183,10 @@ impl Settings {
     /// values that `reapply` re-sends on a reconnect, so a clamped 500 would push the
     /// loudest sidetone onto the headset without the user touching anything.
     fn in_range(mut self) -> Self {
+        for values in self.other_headsets.values_mut() {
+            values.sidetone = values.sidetone.filter(|v| *v <= 128);
+            values.idle_minutes = values.idle_minutes.filter(|v| *v <= 90);
+        }
         self.sidetone = self.sidetone.filter(|v| *v <= 128);
         self.idle_minutes = self.idle_minutes.filter(|v| *v <= 90);
         self
@@ -354,6 +386,31 @@ pub struct State {
 pub type Shared = Arc<Mutex<State>>;
 
 impl State {
+    /// Legacy files have no model. Keep their existing reconnect behavior
+    /// once, then remember the name reported by HeadsetControl.
+    fn select_headset(&mut self, name: &str) -> bool {
+        let settings = &mut self.settings;
+        if settings.headset_name.as_deref() == Some(name) {
+            return false;
+        }
+        if let Some(previous) = settings.headset_name.replace(name.to_owned()) {
+            if self.conf_sidetone.is_some() || self.conf_idle.is_some() {
+                settings.other_headsets.insert(previous, HeadsetValues {
+                    sidetone: self.conf_sidetone,
+                    idle_minutes: self.conf_idle,
+                });
+            }
+            let values = settings.other_headsets.remove(name);
+            self.conf_sidetone = values.as_ref().and_then(|v| v.sidetone);
+            self.conf_idle = values.and_then(|v| v.idle_minutes);
+            settings.sidetone = self.conf_sidetone;
+            settings.idle_minutes = self.conf_idle;
+            self.sidetone_seq += 1;
+            self.idle_seq += 1;
+        }
+        true
+    }
+
     /// The initial State: the confirmed headset values are seeded from the loaded Settings
     /// exactly once, here at startup. From then on the headset worker owns them (it updates
     /// them on every accepted write), so a worker restart re-reads the confirmed values —
@@ -479,10 +536,10 @@ pub enum KeyboardCmd {
 /// The new value. If the headset rejects it, the worker puts the last value the headset
 /// confirmed back into settings.
 pub enum HeadsetCmd {
-    /// (edit seq, value): the seq is the field's counter in State at save time, so a rejected
+    /// (model, edit seq, value): the seq is the field's counter in State at save time, so a rejected
     /// write reverts the stored value only when no newer edit superseded it
-    Sidetone(u64, u32),
-    Idle(u64, u32),
+    Sidetone(String, u64, u32),
+    Idle(String, u64, u32),
 }
 
 pub struct MicCmd {
@@ -1520,6 +1577,15 @@ fn recv_tick(rx: &Receiver<HeadsetCmd>, next_poll: Instant, now: Instant) -> Tic
     }
 }
 
+fn write_headset(
+    expected: &str, live: Option<&audio::Headset>, flag: &str, value: u32,
+    set: impl Fn(&str, u32) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(live.is_some_and(|h| h.name == expected && h.battery != audio::Battery::Off),
+        "The selected headset is no longer connected.");
+    set(flag, value)
+}
+
 fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = false;
     let mut was_ok = false;
@@ -1538,11 +1604,21 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut next_poll = Instant::now();
     loop {
         match recv_tick(rx, next_poll, Instant::now()) {
-            Tick::Command(HeadsetCmd::Sidetone(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Sidetone, seq, v, &mut resend, audio::headset_set);
-            }
-            Tick::Command(HeadsetCmd::Idle(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Idle, seq, v, &mut resend, audio::headset_set);
+            Tick::Command(cmd) => {
+                let (name, field, seq, value) = match cmd {
+                    HeadsetCmd::Sidetone(name, seq, v) => (name, HField::Sidetone, seq, v),
+                    HeadsetCmd::Idle(name, seq, v) => (name, HField::Idle, seq, v),
+                };
+                if lock_state(&st).settings.headset_name.as_deref() != Some(name.as_str()) {
+                    not_connected(&st, &ctx, "Headset");
+                    continue;
+                }
+                set_or_revert(&st, &ctx, field, seq, value, &mut resend, |flag, v| {
+                    // The last poll can be five seconds old. A failed identity
+                    // check is a refusal, never a timed-out write to retry.
+                    let live = audio::headset().map_err(|e| anyhow::anyhow!("Could not check the headset: {e:#}"))?;
+                    write_headset(&name, live.as_ref(), flag, v, audio::headset_set)
+                });
             }
             Tick::Disconnected => return,
             Tick::Poll => {
@@ -1571,15 +1647,20 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 // it last confirmed (None = never confirmed, push nothing)
                 // retries are deferred to later polls: the poll that just detected the (re)connect
                 // must not fire them again immediately — the headset may not take writes yet
-                let came = came_back(was_ok, was_off, &dev);
-                if came {
-                    // State.headset is still the previous poll (Loading at startup): use the
-                    // headset that just became usable, or reapply skips every confirmed value
-                    let caps = match &dev {
-                        Dev::Ok(h) => (h.sidetone, h.inactive_time),
-                        _ => (false, false),
-                    };
-                    resend = reapply_with(&st, &ctx, audio::headset_set, caps);
+                let mut changed = false;
+                if let Dev::Ok(h) = &dev {
+                    update(&st, &ctx, |s| {
+                        changed = s.select_headset(&h.name);
+                        s.headset = Dev::Ok(h.clone());
+                    });
+                }
+                if changed {
+                    resend.clear();
+                    warned = false;
+                }
+                let came = came_back(was_ok, was_off, &dev) || (changed && usable(&dev));
+                if came && let Dev::Ok(h) = &dev {
+                    resend = reapply_with(&st, &ctx, audio::headset_set, (h.sidetone, h.inactive_time));
                 }
                 // bounded retry of failed re-sends on later live polls while the headset stays
                 // connected; a later detected reconnect restarts the count via came above
@@ -1649,7 +1730,7 @@ fn reapply_list(s: &State) -> Vec<(HField, u32)> {
 /// The todo list is computed under the lock and the lock released before any device I/O:
 /// holding it across the loop would stall the UI during each write and deadlock the worker
 /// on the first failed re-send, when `toast` locks the same mutex. Returns the failed entries.
-/// `caps` is the headset that just became usable, not `State.headset` (still the previous poll).
+/// `caps` comes from the headset that just became usable.
 fn reapply_with(
     st: &Shared,
     ctx: &Context,
@@ -2207,6 +2288,42 @@ mod tests {
     }
 
     #[test]
+    fn switching_headsets_keeps_confirmed_values_with_their_model() {
+        let mut s = State::new(Settings { sidetone: Some(64), idle_minutes: Some(30), ..Default::default() });
+        s.select_headset("A");
+        s.settings.sidetone = Some(120); // queued, never acknowledged
+        assert!(s.select_headset("B"));
+        assert!(reapply_list(&s).is_empty());
+        assert_eq!((s.settings.sidetone, s.settings.idle_minutes), (None, None));
+        s.conf_idle = Some(10);
+        s.settings.idle_minutes = Some(10);
+        let mut restarted = State::new(serde_json::from_str(&serde_json::to_string(&s.settings).unwrap()).unwrap());
+        restarted.select_headset("A");
+        assert_eq!(reapply_list(&restarted), vec![(HField::Sidetone, 64), (HField::Idle, 30)]);
+        restarted.select_headset("B");
+        assert_eq!(reapply_list(&restarted), vec![(HField::Idle, 10)]);
+    }
+
+    #[test]
+    fn a_saved_second_headset_cannot_replay_out_of_range_values() {
+        let map = serde_json::from_str(r#"{"headset_name":"A","other_headsets":{"B":{"sidetone":500,"idle_minutes":91}}}"#).unwrap();
+        let mut s = State::new(Settings::parse_fields(map).0);
+        s.select_headset("B");
+        assert!(reapply_list(&s).is_empty());
+    }
+
+    #[test]
+    fn a_queued_headset_write_checks_the_live_model() {
+        let live = audio::parse_headset(r#"{"devices":[{"product":"B","capabilities":["CAP_SIDETONE"]}]}"#).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let set = |_: &str, _: u32| { calls.set(calls.get() + 1); Ok(()) };
+        assert!(write_headset("A", live.as_ref(), "-s", 120, set).is_err());
+        assert_eq!(calls.get(), 0);
+        assert!(write_headset("B", live.as_ref(), "-s", 32, set).is_ok());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
     fn a_restart_during_a_headset_edit_replays_only_accepted_values() {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-pending-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2225,6 +2342,20 @@ mod tests {
         assert_eq!(restarted.settings.theme, "Nord");
         assert_eq!(reapply_list(&restarted), vec![(HField::Sidetone, 64)]);
         assert_eq!(lock_state(&st).settings.sidetone, Some(100));
+    }
+
+    #[test]
+    fn only_a_current_successful_retry_can_confirm_a_timed_out_edit() {
+        let st = Arc::new(Mutex::new(State::new(Settings { sidetone: Some(12), ..Default::default() })));
+        let ctx = Context::default();
+        let retry = || vec![Resend { field: HField::Sidetone, value: 64, edit: Some(1), attempts: 1 }];
+        lock_state(&st).sidetone_seq = 2;
+        assert!(retry_round(&st, &ctx, retry(), &|_, _| panic!("stale write")).is_empty());
+        assert_eq!(lock_state(&st).conf_sidetone, Some(12));
+        lock_state(&st).sidetone_seq = 1;
+        assert!(retry_round(&st, &ctx, retry(), &|_, _| Ok(())).is_empty());
+        let s = lock_state(&st);
+        assert_eq!((s.conf_sidetone, s.settings.sidetone), (Some(64), Some(64)));
     }
 
     #[test]
@@ -2376,11 +2507,11 @@ mod tests {
         let next_poll = start + Duration::from_millis(300);
         // a queued command wakes the receive immediately, long before the deadline: it is
         // handled as a command, not as a poll
-        tx.send(HeadsetCmd::Sidetone(7, 42)).unwrap();
+        tx.send(HeadsetCmd::Sidetone("HS80".into(), 7, 42)).unwrap();
         let t = Instant::now();
         match recv_tick(&rx, next_poll, t) {
-            Tick::Command(HeadsetCmd::Sidetone(seq, v)) => assert_eq!((seq, v), (7, 42)),
-            Tick::Command(HeadsetCmd::Idle(_, _)) => panic!("wrong command variant"),
+            Tick::Command(HeadsetCmd::Sidetone(_, seq, v)) => assert_eq!((seq, v), (7, 42)),
+            Tick::Command(HeadsetCmd::Idle(..)) => panic!("wrong command variant"),
             Tick::Poll => panic!("a queued command must not trigger a poll"),
             Tick::Disconnected => panic!("the sender is alive"),
         }
@@ -3650,6 +3781,7 @@ mod prop_tests {
                     lcd_angle,
                     sidetone,
                     idle_minutes,
+                    ..Default::default()
                 },
             )
     }
