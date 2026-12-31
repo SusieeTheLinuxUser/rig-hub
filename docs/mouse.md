@@ -8,7 +8,7 @@ HID++ is Logitech's own USB protocol. Rig Hub reads the live DPI stage and profi
 
 - ratbagd's `IsActive` stays on the old profile after a press of the mouse's profile button. So the worker turns each HID++ profile change into a ratbag profile index (`mouse::resolve_profile_change`) and stores it in `State::hid_profile`.
 - It uses the difference between two HID++ readings, so it doesn't matter whether HID++ counts from 0 or 1. The start point is the index resolved last time, never the stale `IsActive`.
-- The pair (HID++ sample, resolved profile) survives failed HID++ reads and failed ratbagd reloads. It is dropped only when the mouse's device path changes, or after a successful profile activation in the UI. The first reading after an activation is paired through the learned numbering base or the activated index, never `IsActive`.
+- The pair (HID++ sample, resolved profile) survives failed HID++ reads and failed ratbagd reloads. It is dropped only when the mouse's device path or model changes (which also reopens HID++ and clears the live stage), or after a successful profile activation in the UI. The first reading after an activation is paired through the learned numbering base or the activated index, never `IsActive`.
 - Known gap: a switch between the first ratbagd load and the first HID++ reading isn't seen. The readouts keep ratbagd's profile until the next change.
 - All DPI readouts pick the profile with `Mouse::profile_for`, which falls back to `IsActive` when `hid_profile` is `None`.
 - Clicking a profile number always sends the activation, also for the one already shown. That is how ratbagd is brought back in line after a switch on the mouse.

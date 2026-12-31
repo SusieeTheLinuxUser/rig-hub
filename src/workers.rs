@@ -987,7 +987,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
 
     // Mark the mouse missing without touching the calibration pair (the load-Err branch goes
     // through on_reload_failed, which keeps it too): it is device-scoped and invalidated only
-    // when a reload succeeds with a different device path.
+    // when a reload succeeds with a different device path or model.
     let missing = |msg: String| update(&st, &ctx, |s| {
         s.mouse = Dev::Missing(msg);
         s.dpi_stage = None; // the next mouse may not report one
@@ -1022,7 +1022,10 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             match rb.load() {
                 Ok(m) => {
                     // a different mouse invalidates the (sample, resolved profile) pair
-                    on_reload_ok(&st, &ctx, &mut calib, &m.path);
+                    if on_reload_ok(&st, &ctx, &mut calib, &m.path, &m.model) {
+                        hidpp = None;
+                        hidpp_read_fails = 0;
+                    }
                     if hidpp.is_none() {
                         // the device list is a snapshot: a mouse plugged in since isn't on it
                         hidpp = api.as_mut().and_then(|api| {
@@ -1225,8 +1228,8 @@ enum HidEvent {
     ReadFailed,
     /// a ratbagd reload failed
     ReloadFailed,
-    /// ratbagd reloaded, reporting this device path
-    Reloaded(zbus::OwnedObjectPath),
+    /// ratbagd reloaded, reporting this device path and model
+    Reloaded(zbus::OwnedObjectPath, String),
     /// a successful UI profile activation (ratbagd's IsActive is the truth again), carrying
     /// the activated ratbag profile index when known
     Rebaselined(Option<u32>),
@@ -1247,7 +1250,7 @@ enum CalibAction {
 /// it belongs to, and the ratbag profile index the sample resolved to (mirrored into
 /// State.hid_profile for the UI). Transient failures — a failed HID++ read, a failed
 /// ratbagd reload — keep the pair; only a reload that succeeds with a different device
-/// path, or a successful UI profile activation, invalidates it. Keeping the pair means the
+/// path or model, or a successful UI profile activation, invalidates it. Keeping the pair means the
 /// first recovered reading is still compared against the old sample, so a hardware switch
 /// that happened while the device was unreadable resolves as a delta anchored at the
 /// previously resolved index — not as a fresh baseline anchored at ratbagd's stale IsActive.
@@ -1255,7 +1258,7 @@ enum CalibAction {
 #[derive(Default)]
 struct HidCalib {
     sample: Option<(u16, u8)>,
-    device: Option<zbus::OwnedObjectPath>,
+    device: Option<(zbus::OwnedObjectPath, String)>,
     resolved: Option<u32>,
     /// the learned HID++ numbering base (hid reading minus resolved index), kept across UI
     /// activations so the first reading after a re-baseline can be paired without ratbagd's
@@ -1275,12 +1278,12 @@ impl HidCalib {
         match ev {
             // transient failures: the complete transition is "keep the pair, no action"
             HidEvent::ReadFailed | HidEvent::ReloadFailed => CalibAction::None,
-            HidEvent::Reloaded(path) => {
+            HidEvent::Reloaded(path, model) => {
                 // a different device invalidates the whole calibration — even with no sample
                 // yet (e.g. right after a re-baseline), so a replacement mouse can't inherit
                 // the old device's numbering base
-                let has_calib = self.sample.is_some() || self.base.is_some() || self.awaiting_pair;
-                let discard = has_calib && self.device.as_ref() != Some(&path);
+                let device = (path, model);
+                let discard = self.device.as_ref().map_or(self.resolved.is_some(), |old| old != &device);
                 if discard {
                     self.sample = None;
                     self.resolved = None;
@@ -1288,7 +1291,7 @@ impl HidCalib {
                     self.awaiting_pair = false;
                     self.pending_activated = None;
                 }
-                self.device = Some(path);
+                self.device = Some(device);
                 if discard { CalibAction::ClearHidProfile } else { CalibAction::None }
             }
             HidEvent::Rebaselined(activated) => {
@@ -1365,11 +1368,19 @@ fn mirror_calib_action(st: &Shared, ctx: &Context, action: CalibAction) {
 // The mouse worker's calibration branches, extracted so tests can drive the exact branch —
 // calibration pair AND the State updates — through failure and recovery.
 
-/// The ratbagd-reload-Ok branch: a different device path invalidates the pair and clears
-/// State.hid_profile.
+/// A live handle can still answer for the old mouse after ratbagd
+/// switches devices. Return true when the worker must reopen HID++.
 #[cfg(target_os = "linux")]
-fn on_reload_ok(st: &Shared, ctx: &Context, calib: &mut HidCalib, path: &zbus::OwnedObjectPath) {
-    mirror_calib_action(st, ctx, calib.apply(None, HidEvent::Reloaded(path.clone())));
+fn on_reload_ok(st: &Shared, ctx: &Context, calib: &mut HidCalib, path: &zbus::OwnedObjectPath, model: &str) -> bool {
+    let action = calib.apply(None, HidEvent::Reloaded(path.clone(), model.to_owned()));
+    if matches!(action, CalibAction::ClearHidProfile) {
+        update(st, ctx, |s| {
+            s.hid_profile = None;
+            s.dpi_stage = None;
+        });
+        return true;
+    }
+    false
 }
 
 /// The ratbagd-reload-Err branch: mark the mouse missing, but keep the calibration pair and
@@ -2911,6 +2922,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn replacing_a_mouse_reopens_hidpp_and_clears_the_live_stage() {
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let ctx = Context::default();
+        let mut calib = HidCalib::default();
+        let path = "/org/ratbag/device0".try_into().unwrap();
+        on_reload_ok(&st, &ctx, &mut calib, &path, "first");
+        on_reading(&st, &ctx, &mut calib, (2, 4));
+        assert!(!on_reload_ok(&st, &ctx, &mut calib, &path, "first"));
+        assert_eq!(lock_state(&st).dpi_stage, Some(4));
+        assert!(on_reload_ok(&st, &ctx, &mut calib, &path, "second"));
+        assert_eq!(lock_state(&st).dpi_stage, None);
+        assert_eq!(calib.sample, None);
+        let other = "/org/ratbag/device1".try_into().unwrap();
+        assert!(on_reload_ok(&st, &ctx, &mut calib, &other, "second"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn hidpp_calibration_and_state_survive_read_and_reload_failures() {
         use crate::mouse::{Mouse, Profile};
         // profiles 0..=2, ratbagd's IsActive stale at 0; HID++ numbers profiles 1-based
@@ -2937,7 +2966,7 @@ mod tests {
         let pair = |c: &HidCalib| (c.sample, c.resolved);
         let hid = |st: &Shared| lock_state(st).hid_profile;
         // reload Ok with device0: no sample yet, nothing invalidated
-        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        on_reload_ok(&st, &ctx, &mut calib, &dev0, "g502-hero");
         update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
         assert_eq!(hid(&st), None);
         // first reading is the baseline; switch 1 -> 2 anchors at stale IsActive 0 -> index 1
@@ -2955,7 +2984,7 @@ mod tests {
         assert_eq!(pair(&calib), (Some((2, 0)), Some(1)), "the reload-failure branch must keep the pair");
         assert_eq!(hid(&st), Some(1), "missing() must not clear State.hid_profile");
         // the same device reloads: pair and State survive; the recovered reading is no change
-        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        on_reload_ok(&st, &ctx, &mut calib, &dev0, "g502-hero");
         update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
         assert_eq!(hid(&st), Some(1));
         assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (false, false));
@@ -2966,7 +2995,7 @@ mod tests {
         assert_eq!(hid(&st), Some(2));
         // a different device reloads: the WHOLE calibration is invalidated, State cleared —
         // even with no sample yet, so a replacement mouse can't inherit the old base
-        on_reload_ok(&st, &ctx, &mut calib, &dev1);
+        on_reload_ok(&st, &ctx, &mut calib, &dev1, "g502-hero");
         assert_eq!(pair(&calib), (None, None));
         assert_eq!(hid(&st), None);
         assert_eq!(calib.base, None);
@@ -2981,11 +3010,11 @@ mod tests {
         assert_eq!(hid(&st), None);
         assert_eq!(calib.base, Some(1), "the numbering base survives the activation");
         // ... but a device change right after the activation clears it too (no sample yet)
-        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        on_reload_ok(&st, &ctx, &mut calib, &dev0, "g502-hero");
         assert_eq!(calib.base, None, "a different device must not inherit the old base");
         assert_eq!(hid(&st), None);
         // reload the same device, learn the base again, then activate
-        on_reload_ok(&st, &ctx, &mut calib, &dev1);
+        on_reload_ok(&st, &ctx, &mut calib, &dev1, "g502-hero");
         update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
         assert_eq!(on_reading(&st, &ctx, &mut calib, (1, 0)), (false, false));
         assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (true, false));
@@ -3027,7 +3056,7 @@ mod tests {
         let ctx = Context::default();
         let mut calib = HidCalib::default();
         let hid = |st: &Shared| lock_state(st).hid_profile;
-        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        on_reload_ok(&st, &ctx, &mut calib, &dev0, "g502-hero");
         update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
         // baseline reading, then a UI activation of index 1 (raw 2 on this device)
         assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (false, false));
@@ -3043,9 +3072,9 @@ mod tests {
         assert_eq!(hid(&st), Some(2));
         // with neither a base nor an activated index, the baseline stays unresolved and no
         // base is stored (a device change discards the learned base first)
-        on_reload_ok(&st, &ctx, &mut calib, &dev1);
+        on_reload_ok(&st, &ctx, &mut calib, &dev1, "g502-hero");
         assert_eq!(calib.base, None, "the device change discarded the base");
-        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        on_reload_ok(&st, &ctx, &mut calib, &dev0, "g502-hero");
         update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
         on_rebaselined(&st, &ctx, &mut calib, None);
         assert_eq!(calib.base, None);
