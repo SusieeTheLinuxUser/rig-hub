@@ -30,7 +30,7 @@ headsetcontrol can't read these back, so Rig Hub remembers what the headset last
 ## HS80 MAX: charging and boom mute
 
 - HeadsetControl gives the percent only. Charging is one GET of Bragi property 0x10, mute a GET of 0xa6, on the same open. (Bragi is Corsair's USB protocol.) HeadsetControl must be 4.0.0 or newer; older ones don't find the receiver, so these reads never run.
-- **Replies don't name the property**, so never leave a second answer in the queue: "charging" then reads as "mic muted". `hs80_get` drains the queue, sends once, skips reports that don't parse for 500 ms, and only then sends one more time.
+- **Replies don't name the property**, so never leave a second answer in the queue: "charging" then reads as "mic muted". `hs80_get` drains the queue, sends once, skips reports that don't parse for 500 ms, and only then sends one more time. If the queue cannot be drained, the read stops. A failed or retried charge GET skips mute for that poll because a late second charge reply can look like a muted mic.
 - Mute accepts only byte 4 = 0 or 1 with a high byte of 0. Anything else stays hidden.
 - It opens usage page 0xFF42, usage 0x0001. If hidapi reports no usage page at all, it falls back to USB interface 4 without checking the usage, so those reads aren't verified as the right collection. Never write to a collection with another usage.
 - The reads must not send the software-mode switch (`02 08 01 03 00 02`): it takes the headset over and pops the audio.
