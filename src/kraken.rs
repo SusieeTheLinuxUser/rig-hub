@@ -239,8 +239,7 @@ impl Kraken {
             let buckets: Vec<[u8; REPORT]> = (0..16u8)
                 .map(|i| self.transact(&[0x30, 0x04, i]))
                 .collect::<Result<_>>()?;
-            let free = buckets.iter().position(|b| b[15..].iter().all(|&x| x == 0));
-            let mut index = prepare_bucket(free.unwrap_or(0) as u8, free.is_none(), &mut wiped, &|i| self.delete_bucket(i))?;
+            let mut index = prepare_bucket(&buckets, &mut wiped, |i| self.delete_bucket(i))?;
 
             let mut header = vec![0x12, 0xFA, 0x01, 0xE8, 0xAB, 0xCD, 0xEF, 0x98, 0x76, 0x54, 0x32, 0x10];
             header.extend([kind, 0, 0, 0]);
@@ -276,8 +275,7 @@ impl Kraken {
             ensure_taken(self.switch_bucket(index, 0x04), "switch to the new image")?;
             Ok(())
         })();
-        // the full-memory path deleted the oldest stored image before the failing step
-        let r = r.map_err(|e| if wiped { e.context("the LCD memory was full") } else { e });
+        let r = r.map_err(|e| if wiped { e.context("no usable free LCD space was available") } else { e });
         Upload { r, wiped }
     }
 
@@ -310,19 +308,29 @@ impl Kraken {
     }
 }
 
-fn prepare_bucket(index: u8, filled: bool, wiped: &mut bool, delete: &impl Fn(u8) -> Result<bool>) -> Result<u8> {
-    ensure!(index < 16, "no free LCD memory slot");
-    // A busy LCD can refuse a delete. The next slot may hold a different
-    // image, so never advance past the slot chosen from the bucket table.
-    let result = delete(index);
-    // A definite refusal leaves the previous image intact. On a lost reply
-    // the delete may have landed, even if the second step never runs.
-    *wiped = filled && !matches!(result, Ok(false));
-    ensure_taken(result, "free the selected LCD memory slot")?;
-    if filled {
-        ensure_taken(delete(index), "prepare the selected LCD memory slot")?;
+fn prepare_bucket(buckets: &[[u8; REPORT]], wiped: &mut bool, mut delete: impl FnMut(u8) -> Result<bool>) -> Result<u8> {
+    // Only a definite refusal permits another attempt. Exhaust empty
+    // slots before sacrificing a stored image, even if they are not adjacent.
+    for filled in [false, true] {
+        for (index, bucket) in buckets.iter().take(16).enumerate() {
+            if bucket[15..].iter().any(|&x| x != 0) != filled {
+                continue;
+            }
+            let index = index as u8;
+            let result = delete(index);
+            if matches!(result, Ok(false)) {
+                continue;
+            }
+            // A lost reply may mean the deletion already happened.
+            *wiped = filled;
+            result?;
+            if filled {
+                ensure_taken(delete(index), "prepare the selected LCD memory slot")?;
+            }
+            return Ok(index);
+        }
     }
-    Ok(index)
+    bail!("Kraken refused every LCD memory slot")
 }
 
 /// The device answers a command with byte 14 == 1 when it took it (busy/older firmware answer
@@ -633,20 +641,85 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_slot_does_not_delete_the_next_stored_image() {
-        // With all 16 slots occupied only slot 0 was selected for replacement.
-        let deletes = std::cell::RefCell::new(Vec::new());
+    fn full_lcd_skips_a_refused_slot_and_reuses_only_the_next_one() {
+        let buckets: Vec<_> = (0..16).map(|i| bucket(i * 100, 100)).collect();
+        let mut calls = Vec::new();
         let mut wiped = false;
-        let result = prepare_bucket(0, true, &mut wiped, &|index| {
-            deletes.borrow_mut().push(index);
-            Ok(index != 0)
-        });
-        assert_eq!(*deletes.borrow(), [0]);
-        assert!(!wiped);
-        let replies = std::cell::Cell::new(true);
-        assert!(prepare_bucket(0, true, &mut wiped, &|_| Ok(replies.replace(false))).is_err());
+        let index = prepare_bucket(&buckets, &mut wiped, |i| {
+            calls.push(i);
+            Ok(i != 0)
+        }).unwrap();
+        assert_eq!(calls, [0, 1, 1]);
         assert!(wiped);
+        assert_eq!(index, 1);
+        assert_eq!(memory_offset(&buckets, index as usize, 100), Some(100u16.to_le_bytes()));
+    }
+
+    #[test]
+    fn refused_empty_slots_are_tried_before_any_stored_image() {
+        let mut buckets = [bucket(0, 100); 16];
+        buckets[2] = [0; REPORT];
+        buckets[8] = [0; REPORT];
+        let mut calls = Vec::new();
+        let mut wiped = false;
+        let index = prepare_bucket(&buckets, &mut wiped, |i| {
+            calls.push(i);
+            Ok(i != 2)
+        }).unwrap();
+        assert_eq!(index, 8);
+        assert_eq!(calls, [2, 8]);
+        assert!(!wiped);
+
+        calls.clear();
+        let index = prepare_bucket(&buckets, &mut wiped, |i| {
+            calls.push(i);
+            Ok(i == 0)
+        }).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(calls, [2, 8, 0, 0]);
+        assert!(wiped);
+    }
+
+    #[test]
+    fn a_lost_delete_reply_stops_the_search() {
+        for filled in [false, true] {
+            let buckets = [bucket(0, if filled { 100 } else { 0 }); 16];
+            let mut wiped = false;
+            let mut calls = Vec::new();
+            let err = prepare_bucket(&buckets, &mut wiped, |i| {
+                calls.push(i);
+                bail!("lost reply")
+            }).unwrap_err();
+            assert_eq!(err.to_string(), "lost reply");
+            assert_eq!(calls, [0]);
+            assert_eq!(wiped, filled);
+        }
+    }
+
+    #[test]
+    fn all_slots_refused_leaves_the_lcd_intact() {
+        let mut calls = Vec::new();
+        let mut wiped = false;
+        let err = prepare_bucket(&[bucket(0, 100); 16], &mut wiped, |i| {
+            calls.push(i);
+            Ok(false)
+        }).unwrap_err();
+        assert_eq!(calls, (0..16).collect::<Vec<_>>());
+        assert!(!wiped);
+        assert!(err.to_string().contains("refused every LCD memory slot"));
+    }
+
+    #[test]
+    fn refused_second_delete_never_replaces_another_image() {
+        let mut calls = Vec::new();
+        let mut wiped = false;
+        let result = prepare_bucket(&[bucket(0, 100); 16], &mut wiped, |i| {
+            calls.push(i);
+            Ok(calls.len() == 1)
+        });
         assert!(result.is_err());
+        assert_eq!(calls, [0, 0]);
+        assert!(wiped);
     }
 
     #[test]
