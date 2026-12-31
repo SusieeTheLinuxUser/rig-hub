@@ -400,14 +400,10 @@ pub struct State {
     /// everything else with a battery, from UPower
     pub batteries: Vec<audio::PowerDevice>,
     pub mic: Dev<Mic>,
-    /// optimistic mute the UI already showed; polls must not overwrite it until amixer finishes
+    /// Desired capture switch while a click is pending. The mixer owns gain.on.
     pub mic_mute_pending: Option<bool>,
     /// newest mute click; an older mic_done must not clear mic_mute_pending
     pub mic_mute_seq: u64,
-    /// last capture-switch value amixer confirmed (poll or accepted write). A refused mute
-    /// goes back here, not to `!want` of the last click: two failed clicks would otherwise
-    /// leave the UI showing Muted while the mic is still live.
-    pub mic_mute_confirmed: Option<bool>,
     pub busy: Option<&'static str>,
     /// an LCD image/rotation upload is queued or running. Set by the UI when it sends one,
     /// cleared by the cooler worker in the same update that stores the result, so rotation
@@ -1621,13 +1617,20 @@ fn recv_tick(rx: &Receiver<HeadsetCmd>, next_poll: Instant, now: Instant) -> Tic
     }
 }
 
+enum HeadsetFailure {
+    Check(anyhow::Error),
+    Write(anyhow::Error),
+}
+
 fn write_headset(
-    expected: &str, live: Option<&audio::Headset>, flag: &str, value: u32,
+    expected: &str, live: anyhow::Result<Option<audio::Headset>>, flag: &str, value: u32,
     set: impl Fn(&str, u32) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(live.is_some_and(|h| h.name == expected && h.battery != audio::Battery::Off),
-        "The selected headset is no longer connected.");
-    set(flag, value)
+) -> Result<(), HeadsetFailure> {
+    let live = live.map_err(|e| HeadsetFailure::Check(e.context("Could not check the headset")))?;
+    if !live.is_some_and(|h| h.name == expected && h.battery != audio::Battery::Off) {
+        return Err(HeadsetFailure::Check(anyhow::anyhow!("The selected headset is no longer connected.")));
+    }
+    set(flag, value).map_err(HeadsetFailure::Write)
 }
 
 fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
@@ -1660,8 +1663,7 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 set_or_revert(&st, &ctx, field, seq, value, &mut resend, |flag, v| {
                     // The last poll can be five seconds old. A failed identity
                     // check is a refusal, never a timed-out write to retry.
-                    let live = audio::headset().map_err(|e| anyhow::anyhow!("Could not check the headset: {e:#}"))?;
-                    write_headset(&name, live.as_ref(), flag, v, audio::headset_set)
+                    write_headset(&name, audio::headset(), flag, v, audio::headset_set)
                 });
             }
             Tick::Disconnected => return,
@@ -1856,10 +1858,16 @@ fn set_or_revert(
     seq: u64,
     v: u32,
     resend: &mut Vec<Resend>,
-    set: impl Fn(&str, u32) -> anyhow::Result<()>,
+    set: impl Fn(&str, u32) -> Result<(), HeadsetFailure>,
 ) {
-    let r = set(f.flag(), v);
-    let timed_out = r.as_ref().err().is_some_and(helper_timed_out);
+    let (r, timed_out) = match set(f.flag(), v) {
+        Ok(()) => (Ok(()), false),
+        Err(HeadsetFailure::Check(e)) => (Err(e), false),
+        Err(HeadsetFailure::Write(e)) => {
+            let timeout = e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+            (Err(e), timeout)
+        }
+    };
     if r.is_ok() || timed_out {
         // a newer write, even one that timed out, must not leave an older retry queued:
         // that retry would put the previous value back on the headset
@@ -1974,21 +1982,8 @@ fn mic_with(
         update(&st, &ctx, |s| {
             if s.mic.ok().map(|m| &m.card) != card.as_ref() {
                 s.mic_mute_pending = None;
-                s.mic_mute_confirmed = None;
             }
-            let pending = s.mic_mute_pending;
             s.mic = dev;
-            if let Dev::Ok(m) = &s.mic
-                && let Some(g) = &m.gain
-            {
-                s.mic_mute_confirmed = Some(g.on);
-            }
-            if let Some(want) = pending
-                && let Dev::Ok(m) = &mut s.mic
-                && let Some(g) = &mut m.gain
-            {
-                g.on = want;
-            }
         });
 
         // short poll: the mute button on the mic flips the capture switch
@@ -2003,7 +1998,7 @@ fn mic_with(
                         }
                     }
                     _ => {
-                        update(&st, &ctx, |s| drop_mic_cmd(s, &cmd));
+                        update(&st, &ctx, |s| finish_mic_cmd(s, &cmd));
                         not_connected(&st, &ctx, "Mic");
                     }
                 }
@@ -2014,11 +2009,8 @@ fn mic_with(
     }
 }
 
-/// The Yeti's controls change in `State` only when amixer took the value; the UI reads
-/// `State`, so it never shows a switch or level the mic refused.
-/// A mute click whose command never reached amixer must not keep overriding later polls.
-/// An older dropped click must not clear a newer pending one.
-fn drop_mic_cmd(st: &mut State, cmd: &MicCmd) {
+/// A dropped or completed click must not clear a newer request.
+fn finish_mic_cmd(st: &mut State, cmd: &MicCmd) {
     let mute = matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap"));
     if mute && cmd.seq == st.mic_mute_seq {
         st.mic_mute_pending = None;
@@ -2031,42 +2023,16 @@ fn helper_timed_out(e: &anyhow::Error) -> bool {
 }
 
 fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
-    let mute = matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap"));
-    if mute && r.is_ok() {
-        st.mic_mute_confirmed = Some(cmd.value == "cap");
-    }
-    if mute && cmd.seq != st.mic_mute_seq {
-        // an older click finished after a newer one: keep showing the newer intent
-        if let Some(want) = st.mic_mute_pending
+    // Clear only the matching request. Even an older successful command
+    // updates the confirmed switch in case the next request fails.
+    finish_mic_cmd(st, cmd);
+    if let Err(e) = r {
+        if cmd.seq != 0 && helper_timed_out(e)
             && let Dev::Ok(m) = &mut st.mic
-            && let Some(g) = &mut m.gain
         {
-            g.on = want;
+            // The switch may have changed. Hide it until the immediate repoll.
+            m.gain = None;
         }
-        return;
-    }
-    if mute {
-        let pending = st.mic_mute_pending.take();
-        if let Err(e) = r {
-            // a timeout is not a refusal: amixer may already have flipped the switch.
-            // leave the optimistic value until the next poll reads the mixer.
-            if helper_timed_out(e) {
-                return;
-            }
-            // the click already flipped the switch; put back what amixer last confirmed.
-            // `!want` is wrong when the click before this one failed too.
-            if let Dev::Ok(m) = &mut st.mic
-                && let Some(g) = &mut m.gain
-            {
-                if let Some(c) = st.mic_mute_confirmed {
-                    g.on = c;
-                } else if let Some(want) = pending {
-                    g.on = !want;
-                }
-            }
-            return;
-        }
-    } else if r.is_err() {
         return;
     }
     let Dev::Ok(m) = &mut st.mic else { return };
@@ -2374,10 +2340,25 @@ mod tests {
         let live = audio::parse_headset(r#"{"devices":[{"product":"B","capabilities":["CAP_SIDETONE"]}]}"#).unwrap();
         let calls = std::cell::Cell::new(0);
         let set = |_: &str, _: u32| { calls.set(calls.get() + 1); Ok(()) };
-        assert!(write_headset("A", live.as_ref(), "-s", 120, set).is_err());
+        assert!(write_headset("A", Ok(live.clone()), "-s", 120, set).is_err());
         assert_eq!(calls.get(), 0);
-        assert!(write_headset("B", live.as_ref(), "-s", 32, set).is_ok());
+        assert!(write_headset("B", Ok(live), "-s", 32, set).is_ok());
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_timed_out_identity_check_never_queues_a_headset_write() {
+        let mut state = State::new(Settings { sidetone: Some(12), ..Default::default() });
+        state.sidetone_seq = 1;
+        state.settings.sidetone = Some(64);
+        let st = Arc::new(Mutex::new(state));
+        let mut resend = Vec::new();
+        set_or_revert(&st, &Context::default(), HField::Sidetone, 1, 64, &mut resend, |flag, value| {
+            let check = Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "identity timed out").into());
+            write_headset("A", check, flag, value, |_, _| panic!("unexpected write"))
+        });
+        assert!(resend.is_empty());
+        assert_eq!(lock_state(&st).settings.sidetone, Some(12));
     }
 
     #[test]
@@ -2424,7 +2405,7 @@ mod tests {
         let ctx = Context::default();
         let mut pending = Vec::new();
         set_or_revert(&st, &ctx, HField::Idle, 1, 5, &mut pending, |_, _| {
-            Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+            Err(HeadsetFailure::Write(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
         });
         for _ in 0..RESEND_RETRIES {
             pending = retry_round(&st, &ctx, pending, &|_, _| anyhow::bail!("refused"));
@@ -2541,7 +2522,7 @@ mod tests {
         assert_eq!(lock_state(&st).conf_sidetone, Some(100));
         // a timed-out newer edit must replace the old retry, or the next poll would send 64
         let mut resend: Vec<Resend> = vec![Resend { field: HField::Sidetone, value: 64, edit: None, attempts: 2 }];
-        let timeout = |_: &str, _: u32| Err(anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)));
+        let timeout = |_: &str, _: u32| Err(HeadsetFailure::Write(std::io::Error::from(std::io::ErrorKind::TimedOut).into()));
         set_or_revert(&st, &ctx, HField::Sidetone, 2, 100, &mut resend, timeout);
         assert_eq!(resend, vec![Resend { field: HField::Sidetone, value: 100, edit: Some(2), attempts: 1 }], "a timed-out edit replaces the old retry");
         assert_eq!(lock_state(&st).conf_sidetone, Some(100));
@@ -3214,6 +3195,37 @@ mod tests {
     }
 
     #[test]
+    fn mute_queued_behind_gain_stays_pending_until_amixer_accepts_it() {
+        let live = std::cell::Cell::new(true);
+        let poll = || Some(Mic {
+            card: "Yeti".into(), monitor: None, speaker: None,
+            gain: Some(audio::Level { value: 60, max: 100, on: live.get() }),
+        });
+        let st = Arc::new(Mutex::new(State {
+            mic: Dev::Ok(poll().unwrap()), mic_mute_pending: Some(false), mic_mute_seq: 1,
+            ..Default::default()
+        }));
+        let (tx, rx) = channel();
+        for (seq, value) in [(0, "60"), (1, "nocap")] {
+            tx.send(MicCmd { card: "Yeti".into(), control: "Mic", direction: "capture", value: value.into(), seq }).unwrap();
+        }
+        drop(tx);
+        mic_with(st.clone(), Context::default(), &rx, poll, |_, cmd| {
+            let s = lock_state(&st);
+            let on = s.mic.ok().unwrap().gain.as_ref().unwrap().on;
+            assert!(on);
+            assert_eq!(crate::mic_status(on, s.mic_mute_pending), "Muting…");
+            if cmd.value == "nocap" {
+                live.set(false);
+            }
+            Ok(())
+        });
+        let s = lock_state(&st);
+        let on = s.mic.ok().unwrap().gain.as_ref().unwrap().on;
+        assert_eq!(crate::mic_status(on, s.mic_mute_pending), "Muted");
+    }
+
+    #[test]
     fn queued_mute_does_not_follow_a_replacement_card() {
         let mic = |card: &str| Mic {
             card: card.into(), monitor: None, speaker: None,
@@ -3261,16 +3273,9 @@ mod tests {
         let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 0 };
         mic_done(&mut st, &Ok(()), &unmute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
-        // the click already showed muted; a refused write must put Live back
-        st.mic_mute_confirmed = Some(true);
         st.mic_mute_pending = Some(false);
-        if let Dev::Ok(m) = &mut st.mic
-            && let Some(g) = &mut m.gain
-        {
-            g.on = false;
-        }
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
-        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused optimistic mute must not stay muted");
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused mute must stay live");
         assert_eq!(st.mic_mute_pending, None);
     }
 
@@ -3283,21 +3288,12 @@ mod tests {
                 gain: Some(audio::Level { value: 60, max: 100, on: true }),
                 speaker: Some(audio::Level { value: 10, max: 100, on: true }),
             }),
-            mic_mute_confirmed: Some(true),
             ..Default::default()
         };
         // live, then mute, then unmute, both writes fail: `!want` of the last click
         // would show Muted while the mic is still live
-        st.mic_mute_seq = 1;
-        st.mic_mute_pending = Some(false);
-        if let Dev::Ok(m) = &mut st.mic {
-            m.gain.as_mut().unwrap().on = false;
-        }
         st.mic_mute_seq = 2;
         st.mic_mute_pending = Some(true);
-        if let Dev::Ok(m) = &mut st.mic {
-            m.gain.as_mut().unwrap().on = true;
-        }
         let mute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
         let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
@@ -3307,24 +3303,11 @@ mod tests {
         assert_eq!(st.mic_mute_pending, None);
 
         // first click taken, second refused: hardware is muted, so show Muted
-        st.mic_mute_confirmed = Some(true);
-        if let Dev::Ok(m) = &mut st.mic {
-            m.gain.as_mut().unwrap().on = true;
-        }
-        st.mic_mute_seq = 3;
-        st.mic_mute_pending = Some(false);
-        if let Dev::Ok(m) = &mut st.mic {
-            m.gain.as_mut().unwrap().on = false;
-        }
         st.mic_mute_seq = 4;
         st.mic_mute_pending = Some(true);
-        if let Dev::Ok(m) = &mut st.mic {
-            m.gain.as_mut().unwrap().on = true;
-        }
         let mute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 3 };
         let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 4 };
         mic_done(&mut st, &Ok(()), &mute);
-        assert_eq!(st.mic_mute_confirmed, Some(false));
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &unmute);
         assert!(!st.mic.ok().unwrap().gain.as_ref().unwrap().on, "the accepted mute is what amixer confirmed");
     }
@@ -3338,20 +3321,15 @@ mod tests {
                 gain: Some(audio::Level { value: 60, max: 100, on: false }),
                 speaker: Some(audio::Level { value: 10, max: 100, on: true }),
             }),
-            mic_mute_confirmed: Some(false),
             mic_mute_seq: 1,
             mic_mute_pending: Some(true),
             ..Default::default()
         };
-        if let Dev::Ok(m) = &mut st.mic {
-            m.gain.as_mut().unwrap().on = true; // optimistic unmute
-        }
         let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 1 };
         let timeout = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)).context("amixer");
         mic_done(&mut st, &Err(timeout), &unmute);
-        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a timeout must not show Muted after an unmute that may have landed");
+        assert!(st.mic.ok().unwrap().gain.is_none(), "a timed-out switch is unknown until the next poll");
         assert_eq!(st.mic_mute_pending, None);
-        assert_eq!(st.mic_mute_confirmed, Some(false), "confirmed stays until the next mixer poll");
     }
 
     #[test]
@@ -3370,7 +3348,9 @@ mod tests {
         let older = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
         mic_done(&mut st, &Ok(()), &older);
         assert_eq!(st.mic_mute_pending, Some(true), "the newer click must stay pending");
-        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "the older mute must not flip the switch back");
+        let on = st.mic.ok().unwrap().gain.as_ref().unwrap().on;
+        assert!(!on, "amixer accepted the older mute");
+        assert_eq!(crate::mic_status(on, st.mic_mute_pending), "Unmuting…");
         let newer = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
         mic_done(&mut st, &Ok(()), &newer);
         assert_eq!(st.mic_mute_pending, None);
@@ -3385,10 +3365,10 @@ mod tests {
             ..Default::default()
         };
         let older = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
-        drop_mic_cmd(&mut st, &older);
+        finish_mic_cmd(&mut st, &older);
         assert_eq!(st.mic_mute_pending, Some(false), "an older dropped click must not clear a newer pending one");
         let newest = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 2 };
-        drop_mic_cmd(&mut st, &newest);
+        finish_mic_cmd(&mut st, &newest);
         assert_eq!(st.mic_mute_pending, None, "the dropped latest click must not keep overriding later polls");
     }
 

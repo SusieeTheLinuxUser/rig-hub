@@ -856,6 +856,15 @@ fn temp_color(p: &Palette, t: f32, warm: f32, hot: f32) -> Color32 {
     if t >= hot { p.bad } else if t >= warm { p.warn } else { p.good }
 }
 
+fn mic_status(live: bool, pending: Option<bool>) -> &'static str {
+    match pending {
+        Some(false) => "Muting…",
+        Some(true) => "Unmuting…",
+        None if live => "Live",
+        None => "Muted",
+    }
+}
+
 /// (big value, small note, level) for a headset battery reading.
 /// "Mic muted" when the HS80 boom read is known-up. Unmuted and unknown stay blank.
 fn mic_muted_label(ui: &mut Ui, p: &Palette, muted: Option<bool>) {
@@ -1568,7 +1577,8 @@ impl App {
             if device_card(&mut cols[i], p, "Microphone", dot(&st.mic, p), |ui| match &st.mic {
                 Dev::Ok(m) => match &m.gain {
                     Some(g) => {
-                        let (text, c) = if g.on { ("Live", p.good) } else { ("Muted", p.bad) };
+                        let text = mic_status(g.on, st.mic_mute_pending);
+                        let c = if st.mic_mute_pending.is_some() { p.accent } else if g.on { p.good } else { p.bad };
                         big_number(ui, p, text, "", c);
                         ui.label(RichText::new(format!("Gain {}%", percent(g.value, g.max))).color(p.sub));
                     }
@@ -1985,6 +1995,11 @@ fn capture_target(model: &str, path: &str, profile: u32, button: u32) -> egui::I
     egui::Id::unique((model, path, profile, button))
 }
 
+#[cfg(target_os = "linux")]
+fn remap_menu(target: egui::Id, menu: &str) -> egui::ComboBox<'_> {
+    egui::ComboBox::from_id_salt((target, menu))
+}
+
 /// One profile pill in the picker. Clicking the already-shown profile still counts:
 /// after a HID++ hardware switch, re-activating the shown profile is how ratbagd is
 /// made to agree with it.
@@ -2147,7 +2162,7 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Does").color(p.sub));
-                    egui::ComboBox::from_id_salt("action").width(240.0).selected_text(b.action.label()).show_ui(ui, |ui| {
+                    remap_menu(target, "action").width(240.0).selected_text(b.action.label()).show_ui(ui, |ui| {
                         for a in Action::choices(&b.types, max_button) {
                             if ui.selectable_label(a == b.action, a.label()).clicked() {
                                 set = Some(a);
@@ -2173,7 +2188,7 @@ impl App {
                     } else if ui.button("⌨ Record a key").clicked() {
                         self.capture = Some(target);
                     }
-                    egui::ComboBox::from_id_salt("special-keys").selected_text("Media & modifier keys").show_ui(ui, |ui| {
+                    remap_menu(target, "special-keys").selected_text("Media & modifier keys").show_ui(ui, |ui| {
                         for (code, name) in keys::uncapturable() {
                             if ui.selectable_label(b.action == Action::Key(code), name).clicked() {
                                 set = Some(Action::Key(code));
@@ -2407,25 +2422,32 @@ impl App {
         }
 
         if let Some(g) = &mut m.gain {
-            let live = g.on;
-            let (text, fill) = if live { ("🎤  Live", p.good) } else { ("🔇  Muted", p.bad) };
+            let pending = st.mic_mute_pending;
+            let text = mic_status(g.on, pending);
+            let (icon, fill) = if pending.is_some() { ("🎤", p.accent) } else if g.on { ("🎤", p.good) } else { ("🔇", p.bad) };
+            let text = format!("{icon}  {text}");
             let btn = egui::Button::new(RichText::new(text).font(bold(18.0)).color(theme::on(fill)))
                 .fill(fill)
                 .corner_radius(14)
                 .min_size(vec2(200.0, 56.0));
             if ui.add(btn).on_hover_text("Same as the mute button on the mic").clicked() {
-                // flip now so a second click before amixer returns toggles back
+                // A second click reverses the request, even before amixer responds.
+                let want = !pending.unwrap_or(g.on);
                 st.mic_mute_seq += 1;
                 let seq = st.mic_mute_seq;
-                let _ = self.w.mic.send(MicCmd {
+                if self.w.mic.send(MicCmd {
                     card: m.card.clone(),
                     control: "Mic",
                     direction: "capture",
-                    value: if live { "nocap" } else { "cap" }.into(),
+                    value: if want { "cap" } else { "nocap" }.into(),
                     seq,
-                });
-                g.on = !live;
-                st.mic_mute_pending = Some(g.on);
+                }).is_ok() {
+                    st.mic_mute_pending = Some(want);
+                } else {
+                    st.mic_mute_pending = None;
+                    set_toast(st, "Mic command could not be sent.", true);
+                    return;
+                }
             }
             ui.add_space(6.0);
             card(ui, p, "Input gain", |ui| {
@@ -3661,6 +3683,23 @@ mod status_tests {
             run_frame(ctx, events, |ui| clicked = f(ui));
         }
         clicked
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_remap_menus_do_not_follow_a_profile_switch() {
+        for menu in ["action", "special-keys"] {
+            let ctx = egui::Context::default();
+            let show = |ui: &mut Ui, profile| {
+                let target = capture_target("g502", "/button", profile, 4);
+                remap_menu(target, menu).selected_text(menu).show_ui(ui, |ui| { ui.label("Choice"); })
+            };
+            let mut pos = egui::Pos2::ZERO;
+            run_frame(&ctx, vec![], |ui| pos = show(ui, 0).response.rect.center());
+            click_reports(&ctx, pos, |ui| show(ui, 0).response.clicked());
+            run_frame(&ctx, vec![], |ui| assert!(show(ui, 0).inner.is_some(), "{menu} should open"));
+            run_frame(&ctx, vec![], |ui| assert!(show(ui, 1).inner.is_none(), "{menu} followed the switch"));
+        }
     }
 
     #[cfg(target_os = "linux")]
