@@ -577,6 +577,15 @@ fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, hint: &str) -> b
     changed
 }
 
+/// Scope both egui's number editor and our pending arrow/drag value to
+/// the device and control. A replacement can appear in the very next frame.
+fn device_slider(
+    ui: &mut Ui, device: &str, control: &str, current: u32,
+    range: std::ops::RangeInclusive<u32>, fmt: impl Fn(u32) -> String,
+) -> Option<u32> {
+    ui.push_id((device, control), |ui| live_slider(ui, control, current, range, fmt)).inner
+}
+
 /// Slider that only reports a value when the user lets go, so devices
 /// aren't spammed with every intermediate value while dragging. Clamping is
 /// left to edits only, so an out-of-range current value (e.g. from a hand-
@@ -1662,7 +1671,7 @@ impl App {
                     ui.label(RichText::new("Brightness").color(p.sub));
                     match c.brightness {
                         Some(b) => {
-                            if let Some(v) = live_slider(ui, "brightness", b as u32, 0..=100, |v| format!("{v}%")) {
+                            if let Some(v) = device_slider(ui, c.name, "brightness", b as u32, 0..=100, |v| format!("{v}%")) {
                                 // the worker moves the slider once the cooler has taken the value
                                 let _ = self.w.cooler.send(CoolerCmd::Brightness(v as u8));
                             }
@@ -2196,7 +2205,7 @@ impl App {
                         // live_slider's id is only for our pending edit. egui's number box
                         // keeps its text on the Slider widget id, so scope that to mouse +
                         // profile + stage: a typed 2500 must not follow a profile switch.
-                        ui.push_id((model.as_str(), prof_index, i), |ui| {
+                        ui.push_id((model.as_str(), r.path.as_str(), prof_index, r.index), |ui| {
                             live_slider(ui, &format!("dpi-{}-{}-{i}", model, prof_index), at, 0..=allowed.len() as u32 - 1, move |n| format!("{} DPI", allowed[n as usize]))
                                 .map(|n| r.allowed[n as usize])
                         })
@@ -2354,7 +2363,7 @@ impl App {
                 ui.label(RichText::new("Hear your own voice in the headset while you talk.").color(p.sub));
                 // None (never set) shows the headset's own default; setting it records Some(v)
                 let cur = s.sidetone.unwrap_or(workers::DEFAULT_SIDETONE);
-                if let Some(v) = live_slider(ui, "sidetone", cur, 0..=128, |v| if v == 0 { "off".into() } else { format!("{}%", v * 100 / 128) }) {
+                if let Some(v) = device_slider(ui, &h.name, "sidetone", cur, 0..=128, |v| if v == 0 { "off".into() } else { format!("{}%", v * 100 / 128) }) {
                     // the worker reverts to the last confirmed value if the headset rejects
                     // it — but only while this is still the newest edit (the seq)
                     st.sidetone_seq += 1;
@@ -2368,7 +2377,7 @@ impl App {
             card(ui, p, "Auto power-off", |ui| {
                 ui.label(RichText::new("Turn the headset off after this long without sound.").color(p.sub));
                 let cur = s.idle_minutes.unwrap_or(workers::DEFAULT_IDLE_MINUTES);
-                if let Some(v) = live_slider(ui, "idle", cur, 0..=90, |v| if v == 0 { "never".into() } else { format!("{v} min") }) {
+                if let Some(v) = device_slider(ui, &h.name, "idle", cur, 0..=90, |v| if v == 0 { "never".into() } else { format!("{v} min") }) {
                     st.idle_seq += 1;
                     let seq = st.idle_seq;
                     s.idle_minutes = Some(v);
@@ -2423,7 +2432,7 @@ impl App {
             card(ui, p, "Input gain", |ui| {
                 ui.label(RichText::new("How loud you are to others.").color(p.sub));
                 let max = g.max;
-                if let Some(v) = live_slider(ui, "gain", g.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
+                if let Some(v) = device_slider(ui, &m.card, "gain", g.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
                     // the worker moves the slider once amixer has taken the value
                     send("Mic", "capture", v.to_string());
                 }
@@ -2433,7 +2442,7 @@ impl App {
             card(ui, p, "Monitoring", |ui| {
                 ui.label(RichText::new("Hear yourself through the headphone jack on the mic.").color(p.sub));
                 let max = l.max;
-                if let Some(v) = live_slider(ui, "monitor", l.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
+                if let Some(v) = device_slider(ui, &m.card, "monitor", l.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
                     // the worker moves the slider once amixer has taken the value
                     send("Mic", "playback", v.to_string());
                 }
@@ -2442,7 +2451,7 @@ impl App {
         if let Some(l) = &mut m.speaker {
             card(ui, p, "Headphone jack volume", |ui| {
                 let max = l.max;
-                if let Some(v) = live_slider(ui, "speaker", l.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
+                if let Some(v) = device_slider(ui, &m.card, "speaker", l.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
                     // the worker moves the slider once amixer has taken the value
                     send("Speaker", "playback", v.to_string());
                 }
@@ -3359,6 +3368,21 @@ mod status_tests {
             let r = ui.scope(|ui| live_slider(ui, "x", current, range.clone(), &fmt));
             (r.response.rect, r.inner)
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_typed_volume_cannot_follow_a_replacement_mic() {
+        let mut card = "Yeti";
+        let sent = type_into_slider("90", |ui| {
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                card = "Yeti_1";
+            }
+            let r = ui.scope(|ui| device_slider(ui, card, "speaker", 10, 0..=100, |v| format!("{v}%")));
+            (r.response.rect, r.inner)
+        });
+        assert_eq!(card, "Yeti_1");
+        assert!(sent.is_empty(), "sent {sent:?} to the replacement");
     }
 
     #[cfg(target_os = "linux")]
