@@ -157,16 +157,49 @@ impl Settings {
         field!(notify_battery);
         field!(lcd_image);
         field!(lcd_angle);
-        // Never combine one model's fields with another model's name.
-        if incoming.headset_name != baseline.headset_name
-            || (self.headset_name != incoming.headset_name
-                && (incoming.sidetone != baseline.sidetone || incoming.idle_minutes != baseline.idle_minutes))
+        // A second instance may be editing a different headset. Compare
+        // values for the same model before deciding which fields changed.
+        if incoming.headset_name == baseline.headset_name
+            && incoming.other_headsets == baseline.other_headsets
+            && incoming.sidetone == baseline.sidetone && incoming.idle_minutes == baseline.idle_minutes
         {
-            self.copy_headsets(incoming);
-        } else {
-            field!(other_headsets);
-            field!(sidetone);
-            field!(idle_minutes);
+            return;
+        }
+        let mut before = baseline.clone();
+        if let Some(name) = &incoming.headset_name {
+            self.select_model(name);
+            before.select_model(name);
+        } else if self.headset_name.is_some() {
+            // An unbound legacy edit cannot safely replace a named model.
+            return;
+        }
+        if incoming.sidetone != before.sidetone {
+            self.sidetone = incoming.sidetone;
+        }
+        if incoming.idle_minutes != before.idle_minutes {
+            self.idle_minutes = incoming.idle_minutes;
+        }
+        for (name, values) in &incoming.other_headsets {
+            if before.other_headsets.get(name) != Some(values) {
+                self.other_headsets.insert(name.clone(), values.clone());
+            }
+        }
+    }
+
+    fn select_model(&mut self, name: &str) {
+        if self.headset_name.as_deref() == Some(name) {
+            return;
+        }
+        if let Some(previous) = self.headset_name.replace(name.to_owned()) {
+            if self.sidetone.is_some() || self.idle_minutes.is_some() {
+                self.other_headsets.insert(previous, HeadsetValues {
+                    sidetone: self.sidetone,
+                    idle_minutes: self.idle_minutes,
+                });
+            }
+            let values = self.other_headsets.remove(name);
+            self.sidetone = values.as_ref().and_then(|v| v.sidetone);
+            self.idle_minutes = values.and_then(|v| v.idle_minutes);
         }
     }
 
@@ -393,21 +426,15 @@ impl State {
         if settings.headset_name.as_deref() == Some(name) {
             return false;
         }
-        if let Some(previous) = settings.headset_name.replace(name.to_owned()) {
-            if self.conf_sidetone.is_some() || self.conf_idle.is_some() {
-                settings.other_headsets.insert(previous, HeadsetValues {
-                    sidetone: self.conf_sidetone,
-                    idle_minutes: self.conf_idle,
-                });
-            }
-            let values = settings.other_headsets.remove(name);
-            self.conf_sidetone = values.as_ref().and_then(|v| v.sidetone);
-            self.conf_idle = values.and_then(|v| v.idle_minutes);
+        if settings.headset_name.is_some() {
             settings.sidetone = self.conf_sidetone;
             settings.idle_minutes = self.conf_idle;
             self.sidetone_seq += 1;
             self.idle_seq += 1;
         }
+        settings.select_model(name);
+        self.conf_sidetone = settings.sidetone;
+        self.conf_idle = settings.idle_minutes;
         true
     }
 
@@ -2313,6 +2340,19 @@ mod tests {
         assert_eq!(reapply_list(&restarted), vec![(HField::Sidetone, 64), (HField::Idle, 30)]);
         restarted.select_headset("B");
         assert_eq!(reapply_list(&restarted), vec![(HField::Idle, 10)]);
+    }
+
+    #[test]
+    fn saving_one_headset_preserves_another_instances_model() {
+        let baseline = Settings { headset_name: Some("A".into()), sidetone: Some(12), ..Default::default() };
+        let mut disk = baseline.clone();
+        disk.headset_name = Some("B".into());
+        disk.sidetone = Some(42);
+        let incoming = Settings { sidetone: Some(24), ..baseline.clone() };
+        disk.apply_changes(&baseline, &incoming);
+        assert_eq!(disk.headset_name.as_deref(), Some("A"));
+        assert_eq!(disk.sidetone, Some(24));
+        assert_eq!(disk.other_headsets.get("B").and_then(|v| v.sidetone), Some(42));
     }
 
     #[test]
