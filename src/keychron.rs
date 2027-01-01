@@ -444,7 +444,7 @@ impl Panel {
             ui.add_space(8.0);
             let mut e = Env { p, live, tx };
             if stop {
-                self.stop(&mut e);
+                self.stop(&mut e, !here);
             }
             match self.tab {
                 Tab::Keys => self.keys(ui, &mut e),
@@ -844,7 +844,7 @@ impl Panel {
         ui.add_space(8.0);
 
         if self.recording.is_some_and(|r| r.0 != slot) {
-            self.stop(e);
+            self.stop(e, false);
         }
         let Some(mut steps) = via::parse_macro(&e.live.cfg.macros[slot]) else {
             ui.label("Another program made this macro in a way Rig Hub can't show.");
@@ -916,9 +916,12 @@ impl Panel {
     }
 
     /// End a recording. A macro that never lets go of a key would leave it stuck down.
-    fn stop(&mut self, e: &mut Env) {
+    fn stop(&mut self, e: &mut Env, left: bool) {
         let Some((slot, _)) = self.recording.take() else { return };
         if let Some(mut steps) = e.live.cfg.macros.get(slot).and_then(|m| via::parse_macro(m)) {
+            if left {
+                cut_open(&mut steps);
+            }
             close_keys(&mut steps);
             self.edit(e, "macro", |c| c.macros[slot] = via::encode_macro(&steps));
         }
@@ -1186,6 +1189,13 @@ fn open_keys(steps: &[Step]) -> Vec<u8> {
     open
 }
 
+/// Left the window with Alt+Tab: cut that off again, from the first key that is still down.
+fn cut_open(steps: &mut Vec<Step>) {
+    let open = open_keys(steps);
+    let first = open.iter().filter_map(|k| steps.iter().rposition(|s| *s == Step::Down(*k))).min();
+    steps.truncate(first.unwrap_or(steps.len()));
+}
+
 /// Let go of every key that is still down at the end.
 fn close_keys(steps: &mut Vec<Step>) {
     for k in open_keys(steps).into_iter().rev() {
@@ -1343,6 +1353,16 @@ mod tests {
         assert_eq!(steps, [Step::Down(224), Step::Wait(48), Step::Down(6)]);
         close_keys(&mut steps);
         assert_eq!(steps[3..], [Step::Up(6), Step::Up(224)]);
+    }
+
+    #[test]
+    fn the_alt_tab_that_left_the_window_is_cut_off() {
+        let ab = [Step::Tap(4), Step::Down(225), Step::Tap(5), Step::Up(225)];
+        for way_out in [&[][..], &[Step::Down(226)], &[Step::Down(226), Step::Tap(43)], &[Step::Down(226), Step::Down(43)]] {
+            let mut steps = [&ab[..], way_out].concat();
+            cut_open(&mut steps);
+            assert_eq!(steps, ab, "{way_out:?}");
+        }
     }
 
     #[test]
