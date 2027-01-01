@@ -41,6 +41,7 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--version`
 - `dev` is the default branch. Branch from `origin/dev` and open PRs into `dev` (`gh pr create --base dev`).
 - `main` is prod. A release is a PR from `dev` into `main`, merged with a merge commit.
 - The ruleset "Protect dev and prod" covers both: no deletion, no force push, PRs only, and the three CI `test (…)` jobs must pass.
+- Reviews: OpenBot (`openbotgit[bot]`, its "## Change review" comment) must say OK TO MERGE for the latest commit ("on hold" is not a review); comment `@openbotgit` after each later push. Wait for CodeRabbit too while it has reviews left. When it is out (limit reached, rate limited, crashed, or it skipped the PR), OpenBot's review is enough: don't wait for CodeRabbit to come back.
 - Delete a feature branch once its PR is merged (`gh pr merge --delete-branch`). Never pass `--delete-branch` on a release PR: its head branch is `dev`.
 
 ## Releases
