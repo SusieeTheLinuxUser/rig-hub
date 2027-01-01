@@ -4,7 +4,7 @@
 use crate::keycodes::{self as kc, Entry, cap, describe};
 use crate::theme::{self, Palette, bold};
 use crate::via::{self, Config, Effect, Live, Step};
-use crate::workers::{self, Dev, KeychronCmd as Cmd, Shared, State, lock_state, set_toast};
+use crate::workers::{self, Dev, KcFirmware, KeychronCmd as Cmd, Shared, State, UpdateCheck, lock_state, set_toast};
 use crate::{Bar, card, live_slider, modal, pill, save_bar, toggle};
 use eframe::egui::{self, Align2, Color32, Event, Rect, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use std::collections::HashSet;
@@ -197,6 +197,8 @@ pub struct Panel {
     slot: usize,
     /// (macro, when the last key moved) while recording
     recording: Option<(usize, Option<Instant>)>,
+    /// steps the macro had when the recording started
+    had: usize,
     pauses: bool,
     text: String,
     held: HashSet<usize>,
@@ -211,7 +213,33 @@ pub struct Panel {
     sure: Option<Big>,
     /// "these keys would be gone" is open
     warn: bool,
+    /// the firmware guide is open: the warnings that are ticked, and whether the steps are shown
+    guide: Option<([bool; RISKS.len()], bool)>,
+    /// the firmware version that was last looked up
+    looked_up: Option<String>,
 }
+
+const CABLE: &str = "Only works with the USB cable plugged in. What you save stays in the keyboard, so it also works over Bluetooth and the receiver.";
+
+/// Each one has to be ticked before the guide shows how.
+const RISKS: [(&str, &str); 4] = [
+    ("It can break your keyboard.", "If an update is interrupted or the file is wrong, the keyboard can stop working. Sometimes nothing brings it back."),
+    ("Don't do it without a reason.", "Keychron says the same: if everything works, don't flash the firmware."),
+    ("You can lose your keys, lights and macros.", "Save them to a file first. The first step has a button for that."),
+    ("It is at your own risk.", "You do the update yourself, with Keychron's tool on Keychron's site. Rig Hub and the people who make it take no responsibility for a broken keyboard, lost settings or anything else that goes wrong."),
+];
+/// What Keychron's own page says (keychron.com/pages/how-to-factory-reset-or-use-the-launcher-web-app-to-flash-firmware-for-your-keyboard).
+const STEPS: [&str; 8] = [
+    "Save your settings to a file with the button below. Use the mouse for the rest: the keyboard doesn't type during the update. On a laptop, plug in the charger.",
+    "Set the switch on the back of the keyboard to Cable. Plug the cable straight into the PC, not into a hub.",
+    "Open launcher.keychron.com in Chrome, Edge, Vivaldi or another browser based on Chromium. Firefox can't do it. Click Connect and choose your keyboard.",
+    "Click Firmware Update on the left. Check that it names your keyboard and a newer version, then go on with Next.",
+    "Pull the cable out. Hold Esc, plug the cable back in while you hold it, then let go. The keyboard stays dark and doesn't type: that is right.",
+    "Click Match Device and choose the entry that starts with STM32, WB or DFU in FS Mode.",
+    "Click Flash Firmware and wait until it says it is done. Until then: don't touch the cable, don't close the browser, don't let the PC sleep.",
+    "Pull the cable out and plug it in again. Look at your keys here. If they are gone: More, Load from a file, then Save.",
+];
+const DFU_RULE: &str = r#"sudo mkdir -p /run/udev/rules.d && echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="df11", TAG+="uaccess"' | sudo tee /run/udev/rules.d/71-rig-hub-dfu.rules && sudo udevadm control --reload-rules"#;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hold {
@@ -242,6 +270,7 @@ impl Default for Panel {
             zone: 1,
             slot: 0,
             recording: None,
+            had: 0,
             pauses: false,
             text: String::new(),
             held: HashSet::new(),
@@ -252,6 +281,8 @@ impl Default for Panel {
             last_edit: None,
             sure: None,
             warn: false,
+            guide: None,
+            looked_up: None,
         }
     }
 }
@@ -356,7 +387,13 @@ impl Panel {
         // have come and gone between two frames
         let here = ui.input(|i| i.focused && !i.events.iter().any(|e| matches!(e, Event::WindowFocused(_))));
         let watch = (self.tab == Tab::Test || (self.tab == Tab::Macros && self.recording.is_some())) && here;
-        let State { keychron, kc_watch, kc_events, .. } = st;
+        // also while the keyboard is gone: it is, in the middle of an update
+        self.guide(ui.ctx(), p, st.keychron.ok(), shared, ctx);
+        let keychrons: Vec<_> = st.keyboards.ok().into_iter().flatten().filter(|k| k.name.to_lowercase().contains("keychron")).collect();
+        let keychron_seen = !keychrons.is_empty();
+        // on the cable and still not ours. A V6 Max that was just plugged in takes a moment
+        let other_model = keychrons.iter().any(|k| k.connected && k.link == "USB" && !k.name.contains("V6 Max"));
+        let State { keychron, kc_watch, kc_events, kc_firmware, .. } = st;
         let live = match keychron {
             Dev::Ok(live) => live,
             Dev::Loading => return,
@@ -366,11 +403,30 @@ impl Panel {
                 self.recording = None;
                 if !why.is_empty() {
                     card(ui, p, "Keychron", |ui| ui.label(RichText::new(why.as_str()).color(p.sub)));
+                } else if other_model {
+                    card(ui, p, "Keychron", |ui| {
+                        ui.label(RichText::new("Rig Hub can't change this Keychron yet").font(bold(15.0)));
+                        ui.label(RichText::new("Supported so far: V6 Max (ANSI, with knob).").color(p.sub));
+                    });
+                } else if keychron_seen {
+                    card(ui, p, "Keychron", |ui| {
+                        ui.label(RichText::new("🔌  Plug the keyboard in with its USB cable to change it").font(bold(15.0)).color(p.warn));
+                        ui.label(RichText::new(CABLE).color(p.sub));
+                        ui.label(RichText::new("Set the switch on its back to Cable. Supported so far: V6 Max (ANSI, with knob).").color(p.sub));
+                    });
                 }
                 return;
             }
         };
-        if self.asked_switch.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+        // the daily check can be from before the keyboard was plugged in or updated
+        if self.looked_up.as_ref() != Some(&live.firmware) {
+            self.looked_up = Some(live.firmware.clone());
+            if kc_firmware.as_ref().map(|f| f.have) != via::version(&live.firmware) {
+                look_up(shared, ctx);
+            }
+        }
+        // not during the guide: the launcher talks to the keyboard then
+        if self.guide.is_none() && self.asked_switch.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
             self.asked_switch = Some(Instant::now());
             let _ = tx.send(Cmd::Watch);
         }
@@ -411,12 +467,20 @@ impl Panel {
         }
 
         // leaving ends a recording: the keys of Alt+Tab would stay down in it
-        let mut stop = !here;
+        // so does the sidebar's firmware note, which opens another tab
+        let mut stop = !here || (self.recording.is_some() && self.tab != Tab::Macros);
         card(ui, p, "", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&live.board.name).font(bold(17.0)));
                 ui.label(RichText::new(format!("connected  ·  firmware {}", live.firmware)).color(p.sub));
+                if let Some(v) = kc_firmware.as_ref().and_then(|f| f.newer())
+                    && ui.small_button(RichText::new(format!("⬆  {v} is out")).color(p.accent)).clicked()
+                {
+                    self.tab = Tab::More;
+                    stop = true;
+                }
             });
+            ui.label(RichText::new(format!("🔌  {CABLE}")).small().color(p.sub));
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for (tab, name) in [(Tab::Keys, "Keys"), (Tab::Lights, "Lights"), (Tab::Macros, "Macros"), (Tab::Test, "Key test"), (Tab::More, "More")] {
@@ -444,14 +508,14 @@ impl Panel {
             ui.add_space(8.0);
             let mut e = Env { p, live, tx };
             if stop {
-                self.stop(&mut e);
+                self.stop(&mut e, !here);
             }
             match self.tab {
                 Tab::Keys => self.keys(ui, &mut e),
                 Tab::Lights => self.lights(ui, &mut e),
                 Tab::Macros => self.macros(ui, &mut e, &events),
                 Tab::Test => self.test(ui, &e),
-                Tab::More => self.more(ui, &mut e, shared, ctx),
+                Tab::More => self.more(ui, &mut e, kc_firmware.as_ref(), shared, ctx),
             }
         });
     }
@@ -844,7 +908,7 @@ impl Panel {
         ui.add_space(8.0);
 
         if self.recording.is_some_and(|r| r.0 != slot) {
-            self.stop(e);
+            self.stop(e, false);
         }
         let Some(mut steps) = via::parse_macro(&e.live.cfg.macros[slot]) else {
             ui.label("Another program made this macro in a way Rig Hub can't show.");
@@ -880,6 +944,9 @@ impl Panel {
         }
         if let Some(i) = gone {
             steps.remove(i);
+            if i < self.had {
+                self.had -= 1;
+            }
         }
         if steps.is_empty() {
             ui.label(RichText::new("Empty. Record some keys, or add text.").color(p.sub));
@@ -896,6 +963,7 @@ impl Panel {
             }
             if ui.button("Record keys").clicked() {
                 self.recording = Some((slot, None));
+                self.had = steps.len();
             }
             ui.checkbox(&mut self.pauses, "with pauses");
             if ui.button("Add a pause").clicked() {
@@ -916,9 +984,12 @@ impl Panel {
     }
 
     /// End a recording. A macro that never lets go of a key would leave it stuck down.
-    fn stop(&mut self, e: &mut Env) {
+    fn stop(&mut self, e: &mut Env, left: bool) {
         let Some((slot, _)) = self.recording.take() else { return };
         if let Some(mut steps) = e.live.cfg.macros.get(slot).and_then(|m| via::parse_macro(m)) {
+            if left {
+                cut_open(&mut steps, self.had);
+            }
             close_keys(&mut steps);
             self.edit(e, "macro", |c| c.macros[slot] = via::encode_macro(&steps));
         }
@@ -951,8 +1022,27 @@ impl Panel {
 
     // ---------------------------------------------------------------- more
 
-    fn more(&mut self, ui: &mut Ui, e: &mut Env, shared: &Shared, ctx: &workers::Context) {
+    fn more(&mut self, ui: &mut Ui, e: &mut Env, firmware: Option<&KcFirmware>, shared: &Shared, ctx: &workers::Context) {
         let p = e.p;
+        title(ui, "Firmware");
+        let (text, color) = match firmware {
+            Some(f) if f.newer().is_some() => (format!("Version {} is out. You have {}.", f.newer().unwrap_or_default(), e.live.firmware), p.accent),
+            Some(f) if f.check == UpdateCheck::Done => (format!("{} is the newest version.", e.live.firmware), p.good),
+            Some(f) if f.check == UpdateCheck::Running => ("Looking for a newer version…".into(), p.sub),
+            _ => (format!("You have {}. Couldn't look for a newer one.", e.live.firmware), p.warn),
+        };
+        ui.label(RichText::new(text).color(color));
+        ui.label(RichText::new("Rig Hub looks on Keychron's site once a day. It never installs anything by itself.").small().color(p.sub));
+        ui.horizontal_wrapped(|ui| {
+            let running = firmware.is_some_and(|f| f.check == UpdateCheck::Running);
+            if ui.add_enabled(!running, egui::Button::new("Look again")).clicked() {
+                look_up(shared, ctx);
+            }
+            if ui.button("How to update…").clicked() {
+                self.guide = Some(Default::default());
+            }
+        });
+
         if let Some(snap) = e.live.cfg.snap.clone() {
             title(ui, "Snap click");
             ui.label(RichText::new("Two keys that fight, like A and D in a shooter. Some games ban this (Counter-Strike 2 does), so check first.").small().color(p.sub));
@@ -1058,13 +1148,69 @@ impl Panel {
                 }
             });
         }
+    }
 
-        title(ui, "Firmware");
-        ui.label(RichText::new("Updates stay on Keychron's site: an update that breaks off can leave the keyboard dead, and their page knows which file fits.").small().color(p.sub));
-        if ui.button("Open launcher.keychron.com").clicked() {
-            crate::open_url("https://launcher.keychron.com/");
+    /// From the note in the sidebar.
+    pub fn show_firmware(&mut self) {
+        self.tab = Tab::More;
+    }
+
+    /// The warnings, and after all of them are ticked how to update the firmware.
+    fn guide(&mut self, ctx: &egui::Context, p: &Palette, live: Option<&Live>, shared: &Shared, wctx: &workers::Context) {
+        let Some((read, steps)) = &mut self.guide else { return };
+        let mut close = false;
+        modal(ctx, p, "keychron-firmware", "Updating the keyboard's firmware", |ui| {
+            let height = (ui.ctx().content_rect().height() - 220.0).max(120.0);
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                if !*steps {
+                    ui.label(RichText::new("Read and tick every warning first.").color(p.sub));
+                    for ((title, text), read) in RISKS.iter().zip(read.iter_mut()) {
+                        ui.add_space(6.0);
+                        ui.checkbox(read, RichText::new(format!("⚠  {title}")).font(bold(14.0)).color(p.warn));
+                        ui.label(*text);
+                    }
+                    return;
+                }
+                ui.label(RichText::new("⚠  At your own risk. Read all steps once before you start.").color(p.warn));
+                for (i, step) in STEPS.iter().enumerate() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("Step {}", i + 1)).font(bold(13.5)).color(p.accent));
+                    ui.label(*step);
+                    if i == 0 && ui.add_enabled(live.is_some(), egui::Button::new("Save to a file…")).on_disabled_hover_text("The keyboard is not connected.").clicked() && let Some(live) = live {
+                        export(live.cfg.clone(), shared.clone(), wctx.clone());
+                    }
+                    if i == 2 && ui.button("Open launcher.keychron.com").clicked() {
+                        crate::open_url("https://launcher.keychron.com/");
+                    }
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("If it goes wrong").font(bold(13.5)).color(p.warn));
+                ui.label("It broke off, or the keyboard stays dead: start again at step 5. If Esc does nothing, pull off the space bar's cap and hold the small button left of its switch instead of Esc.");
+                ui.add_space(4.0);
+                ui.label("Match Device shows nothing on Linux: the browser has no permission yet. Unplug the keyboard and plug it in without Esc, so it types again. Run this command in a terminal, then start again at step 5. It lasts until you restart the PC. Or use a Windows PC or a Mac.");
+                ui.label(RichText::new(DFU_RULE).monospace().small());
+                if ui.small_button("Copy the command").clicked() {
+                    ui.ctx().copy_text(DFU_RULE.into());
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                close = ui.button("Close").clicked();
+                if !*steps && ui.add_enabled(!read.contains(&false), egui::Button::new("I understand, show me the steps")).on_disabled_hover_text("Tick every warning first.").clicked() {
+                    *steps = true;
+                }
+            });
+        });
+        if close {
+            self.guide = None;
         }
     }
+}
+
+/// Curl can take seconds, so on its own thread.
+fn look_up(shared: &Shared, ctx: &workers::Context) {
+    let (shared, ctx) = (shared.clone(), ctx.clone());
+    std::thread::spawn(move || workers::check_firmware(&shared, &ctx));
 }
 
 // ------------------------------------------------------------------- files
@@ -1186,6 +1332,14 @@ fn open_keys(steps: &[Step]) -> Vec<u8> {
     open
 }
 
+/// Left the window with Alt+Tab: cut that off again, from the first key that is still down.
+/// The first `had` steps were there before the recording and stay.
+fn cut_open(steps: &mut Vec<Step>, had: usize) {
+    let new = steps.get(had..).unwrap_or_default();
+    let first = open_keys(new).iter().filter_map(|k| new.iter().rposition(|s| *s == Step::Down(*k))).min();
+    steps.truncate(first.map_or(steps.len(), |i| had + i));
+}
+
 /// Let go of every key that is still down at the end.
 fn close_keys(steps: &mut Vec<Step>) {
     for k in open_keys(steps).into_iter().rev() {
@@ -1227,7 +1381,7 @@ fn shown(text: &str) -> String {
         }
         out += word;
     }
-    out.replace('\n', "⏎").replace('\t', "⇥")
+    out.replace('\n', "¶").replace('\t', "»")
 }
 
 fn key_cap(live: &Live, key: usize) -> String {
@@ -1346,6 +1500,20 @@ mod tests {
     }
 
     #[test]
+    fn the_alt_tab_that_left_the_window_is_cut_off() {
+        let ab = [Step::Tap(4), Step::Down(225), Step::Tap(5), Step::Up(225)];
+        for way_out in [&[][..], &[Step::Down(226)], &[Step::Down(226), Step::Tap(43)], &[Step::Down(226), Step::Down(43)]] {
+            let mut steps = [&ab[..], way_out].concat();
+            cut_open(&mut steps, 0);
+            assert_eq!(steps, ab, "{way_out:?}");
+        }
+        // a key that was open before the recording stays
+        let mut steps = vec![Step::Down(224), Step::Tap(6), Step::Tap(4), Step::Down(226)];
+        cut_open(&mut steps, 2);
+        assert_eq!(steps, [Step::Down(224), Step::Tap(6), Step::Tap(4)]);
+    }
+
+    #[test]
     fn a_recording_knows_the_mac_keys() {
         assert_eq!([0x7E00, 0x7E01, 0x7E02, 0x7E03, 0x04, 0x01, 0x5223].map(plain), [Some(0xE2), Some(0xE6), Some(0xE3), Some(0xE7), Some(4), None, None]);
     }
@@ -1356,9 +1524,11 @@ mod tests {
         let ctx = egui::Context::default();
         crate::setup_fonts(&ctx);
         let st: Shared = Default::default();
-        lock_state(&st).keychron = Dev::Ok(via::tests::a_live_v6());
+        let live = via::tests::a_live_v6();
+        let looked_up = Some(live.firmware.clone()); // no internet in a test
+        lock_state(&st).keychron = Dev::Ok(live);
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut page = Panel { tab: Tab::Macros, recording: Some((0, None)), ..Default::default() };
+        let mut page = Panel { tab: Tab::Macros, recording: Some((0, None)), looked_up, ..Default::default() };
         let mut draw = |focused: bool, events: Vec<Event>, keys: &[usize]| {
             let mut s = lock_state(&st);
             s.kc_events.extend(keys.iter().flat_map(|k| [(Instant::now(), *k, true), (Instant::now(), *k, false)]));
@@ -1396,7 +1566,7 @@ mod tests {
         assert_eq!(new_macros(&c(&[b"b", b"\x01\x09", b"c"]), &now).unwrap(), ["M1", "M3"]);
         assert!(new_macros(&c(&[b"", b"\x01\x09", b""]), &now).unwrap().is_empty());
         assert!(new_macros(&c(&[b"curl x\n\x01\x09", b"", b""]), &now).unwrap_err().to_string().contains("M1"));
-        assert_eq!(shown(&format!("a b{}rm\n  ", " ".repeat(400))), "a b[400 spaces]rm⏎  ");
+        assert_eq!(shown(&format!("a b{}rm\n  ", " ".repeat(400))), "a b[400 spaces]rm¶  ");
     }
 
     #[test]

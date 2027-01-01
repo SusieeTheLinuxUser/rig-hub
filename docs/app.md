@@ -7,6 +7,7 @@ Code: `src/main.rs`, `src/theme.rs`, `plasmoid/`, and `State` / `Settings` in `s
 - The left nav (`nav`, `nav_item`) picks a `Page`. Status dots come from `dot(&Dev, p)`.
 - The Overview only shows things; every setting stays on the device pages. It has one `device_card` per device, in 1 or 2 columns. To add a device: one more `device_card` call there, plus a page.
 - Shared widgets: `card`, `gauge` (`frac` `None` = unknown), `big_number`, `pill`, `toggle`, `live_slider`, `battery_text` / `battery_color`, `temp_color` / `temp_frac`.
+- Signs and emoji in texts must be in egui's own fonts, or they show as an empty box. The test `no_empty_boxes` checks all of `src/`.
 - Colors come only from the `Palette` in `theme.rs`. `theme::apply` sets corners, spacing and hover fills for all six themes.
 
 ## Sliders

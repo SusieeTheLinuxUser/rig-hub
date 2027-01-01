@@ -24,6 +24,12 @@ mod mouse;
 #[cfg(target_os = "linux")]
 mod mouse_ui;
 #[cfg(target_os = "linux")]
+mod lights;
+#[cfg(target_os = "linux")]
+mod lights_ui;
+#[cfg(target_os = "linux")]
+mod openrgb;
+#[cfg(target_os = "linux")]
 mod sound;
 mod theme;
 mod workers;
@@ -353,6 +359,27 @@ impl StatusRow {
     }
 }
 
+/// KDE's key changes next to a Keychron's own are two ways to do the same. So only with another
+/// keyboard, or while one of them is on: it changes the Keychron too and has to be found.
+#[cfg(target_os = "linux")]
+fn kde_keys_needed(st: &State) -> bool {
+    !matches!(st.keychron, Dev::Ok(_))
+        || matches!(&st.xkb, Dev::Ok(o) if o.iter().any(|o| keyboard::ours(o)))
+        // a second Keychron counts too: only one of them has our card. A Keychron's own receiver is no keyboard
+        || matches!(&st.keyboards, Dev::Ok(all) if all.iter().filter(|k| k.connected && !k.is_keychron_receiver()).count() > 1)
+}
+
+/// A square picture cut to a circle. Cut, not covered up: what lies around it stays as it is.
+fn round_picture(tex: egui::TextureId, c: Pos2, r: f32) -> egui::Mesh {
+    const N: u32 = 128;
+    let mut mesh = egui::Mesh::with_texture(tex);
+    let mut add = |d: egui::Vec2| mesh.vertices.push(egui::epaint::Vertex { pos: c + d * r, uv: (d * 0.5 + vec2(0.5, 0.5)).to_pos2(), color: Color32::WHITE });
+    add(egui::Vec2::ZERO);
+    (0..N).for_each(|i| add(egui::Vec2::angled(i as f32 / N as f32 * std::f32::consts::TAU)));
+    (0..N).for_each(|i| mesh.add_triangle(0, 1 + i, 1 + (i + 1) % N));
+    mesh
+}
+
 /// Every reading there is, shown or not.
 fn status_rows(st: &State) -> Vec<StatusRow> {
     let row = |key: &str, label: &str, value: String, battery| StatusRow { key: key.into(), label: label.into(), value, battery };
@@ -380,7 +407,7 @@ fn status_rows(st: &State) -> Vec<StatusRow> {
     let or_dash = |v: Option<String>| v.unwrap_or_else(|| "–".into());
     // an unreadable hwmon file is unknown ("–"), not a fake 0.0 °C / 0 rpm
     rows.push(row("liquid", "💧 Liquid", or_dash(status.and_then(|s| s.liquid_c).map(|t| format!("{t:.1} °C"))), false));
-    rows.push(row("cpu", "🌡 CPU", or_dash(st.cpu_c.map(|c| format!("{c:.0} °C"))), false));
+    rows.push(row("cpu", "🖥 CPU", or_dash(st.cpu_c.map(|c| format!("{c:.0} °C"))), false));
     rows.push(row("pump", "🌀 Pump", or_dash(status.and_then(|s| s.pump_rpm).map(|r| format!("{r} rpm"))), false));
     rows.push(row("fans", "🌀 Fans", or_dash(status.and_then(|s| s.fan_rpm).map(|r| format!("{r} rpm"))), false));
     rows.push(row("mouse", "🖱 Mouse", or_dash(current_dpi(st).map(|d| format!("{d} DPI"))), false));
@@ -1024,6 +1051,7 @@ enum Page {
     Cooler,
     Mouse,
     Keyboard,
+    Lights,
     Headset,
     Mic,
     Settings,
@@ -1061,6 +1089,8 @@ struct App {
     /// the Keychron part of the Keyboard page
     #[cfg(target_os = "linux")]
     keychron: keychron::Panel,
+    #[cfg(target_os = "linux")]
+    lights: lights_ui::Panel,
     /// read from the autostart folder when the Settings page opens
     #[cfg(target_os = "linux")]
     autostart: Option<bool>,
@@ -1121,6 +1151,8 @@ impl App {
             eq_name: String::new(),
             #[cfg(target_os = "linux")]
             keychron: Default::default(),
+            #[cfg(target_os = "linux")]
+            lights: Default::default(),
             #[cfg(target_os = "linux")]
             autostart: None,
             #[cfg(unix)]
@@ -1400,7 +1432,11 @@ impl eframe::App for App {
                 ctx.request_screenshot(move |img| {
                     let rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
                     match image::save_buffer(&path, &rgba, img.width() as u32, img.height() as u32, image::ColorType::Rgba8) {
-                        Ok(()) => std::process::exit(0),
+                        Ok(()) => {
+                            #[cfg(target_os = "linux")]
+                            lights::end_child();
+                            std::process::exit(0)
+                        }
                         Err(e) => {
                             eprintln!("screenshot: {e}");
                             std::process::exit(1);
@@ -1454,6 +1490,10 @@ impl eframe::App for App {
                     Page::Keyboard => self.keyboard(ui, &p, &mut st),
                     #[cfg(not(target_os = "linux"))]
                     Page::Keyboard => missing(ui, &p, "Linux only for now", "Reading and remapping keyboards is only built for Linux.", &[]),
+                    #[cfg(target_os = "linux")]
+                    Page::Lights => self.lights.show(ui, &p, &mut st, &self.w.lights),
+                    #[cfg(not(target_os = "linux"))]
+                    Page::Lights => missing(ui, &p, "Linux only for now", "The lights page is only built for Linux.", &[]),
                     Page::Headset => self.headset(ui, &p, &mut st),
                     Page::Mic => self.mic(ui, &p, &mut st),
                     Page::Settings => self.settings(ui, &p, &mut st),
@@ -1473,6 +1513,10 @@ impl eframe::App for App {
 
         // Saved after the State lock is released: the durable save waits on the disk.
         drop(st);
+        // a color or slider being dragged changes every frame; saving waits until it is let go
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
         save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
         set_slider_flush(&ctx, false);
         if let Some(page) = self.pending_page.take() {
@@ -1608,6 +1652,10 @@ impl App {
         #[cfg(not(target_os = "linux"))]
         let keyboard_dot = mouse_dot;
         #[cfg(target_os = "linux")]
+        let lights_dot = lights_ui::dot(st, p);
+        #[cfg(not(target_os = "linux"))]
+        let lights_dot = mouse_dot;
+        #[cfg(target_os = "linux")]
         let mouse_edited = self.mouse.unsaved();
         #[cfg(not(target_os = "linux"))]
         let mouse_edited = false;
@@ -1620,6 +1668,7 @@ impl App {
             (Page::Cooler, "❄", "Cooler", Some(dot(&st.cooler, p))),
             (Page::Mouse, "🖱", "Mouse", Some(mouse_dot)),
             (Page::Keyboard, "⌨", "Keyboard", Some(keyboard_dot)),
+            (Page::Lights, "💡", "Lights", Some(lights_dot)),
             (Page::Headset, "🎧", "Headset", Some(dot(&st.headset, p))),
             (Page::Mic, "🎤", "Microphone", Some(dot(&st.mic, p))),
             (Page::Settings, "⚙", "Settings", None),
@@ -1643,6 +1692,14 @@ impl App {
                 && ui.small_button(format!("⬆  Rig Hub {latest} is out")).on_hover_text("Opens the release page").clicked()
             {
                 open_url(&format!("{REPO}/releases/latest"));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(v) = st.kc_firmware.as_ref().and_then(|f| f.newer())
+                && ui.small_button(format!("⬆  Keyboard firmware {v}")).on_hover_text("Shows what it is and how to update").clicked()
+            {
+                self.page = Page::Keyboard;
+                self.mouse.stop_recording();
+                self.keychron.show_firmware();
             }
             if let Some(h) = st.headset.ok() {
                 let text = match h.battery {
@@ -2025,9 +2082,7 @@ impl App {
                 }
                 match &self.preview.as_ref().unwrap().2 {
                     Some(tex) => {
-                        painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                        // mask the square corners down to the round screen
-                        painter.circle_stroke(c, r * 1.21, Stroke::new(r * 0.42, p.surface));
+                        painter.add(round_picture(tex.id(), c, r));
                     }
                     None => {
                         painter.text(c, Align2::CENTER_CENTER, "can't open file", FontId::proportional(14.0), p.bad);
@@ -2244,7 +2299,9 @@ impl App {
         });
 
         self.keychron.show(ui, p, st, &self.st, &self.w.keychron, &self.repaint);
-        self.change_keys(ui, p, st);
+        if kde_keys_needed(st) {
+            self.change_keys(ui, p, st);
+        }
         self.keychron.bar(ui, p, st, &self.w.keychron);
     }
 
@@ -2714,7 +2771,7 @@ impl App {
                 }
             }
             toggle(ui, p, &mut s.close_to_tray, "Keep running in the tray when closed", "Your batteries stay one click away in the system tray.");
-            toggle(ui, p, &mut s.notify_dpi, "Notify when DPI changes", "Pop up the new DPI when you press the DPI buttons on your mouse.");
+            toggle(ui, p, &mut s.notify_dpi, "Show the DPI when it changes", "On the screen for a moment, also over games.");
             toggle(ui, p, &mut s.notify_battery, "Warn when headset battery is low", "At 15%, and again at 5%.");
         });
         #[cfg(target_os = "linux")]
@@ -2773,7 +2830,7 @@ impl App {
 // -------------------------------------------------------------------- main
 
 /// What `rig-hub` prints for bad flags. Keep in sync with `parse_args` below.
-const USAGE: &str = "usage: rig-hub [--page overview|cooler|mouse|keyboard|headset|mic|settings] [--screenshot <file>] [--tray] [--version]";
+const USAGE: &str = "usage: rig-hub [--page overview|cooler|mouse|keyboard|lights|headset|mic|settings] [--screenshot <file>] [--tray] [--version]";
 
 /// What the command line asks for: run (with an optional start page, screenshot file and
 /// "start in the tray"),
@@ -2793,6 +2850,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Cli {
                     Some("cooler") => Page::Cooler,
                     Some("mouse") => Page::Mouse,
                     Some("keyboard") => Page::Keyboard,
+                    Some("lights") => Page::Lights,
                     Some("headset") => Page::Headset,
                     Some("mic") => Page::Mic,
                     Some("settings") => Page::Settings,
@@ -2888,6 +2946,30 @@ fn main() -> eframe::Result {
                 None => return Ok(()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod glyph_tests {
+    /// Every sign in our texts must be in egui's own fonts, or it shows as an empty box.
+    #[test]
+    fn no_empty_boxes() {
+        let mut missing = std::collections::BTreeSet::new();
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap().replace("\r\n", "\n"); // git on Windows
+            // up to the tests; a lone #[cfg(test)] inside a function doesn't end it
+            let shown = ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub mod "].iter().fold(text.as_str(), |t, end| t.split(end).next().unwrap());
+            for line in shown.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for c in line.split(" // ").next().unwrap().chars().filter(|c| !c.is_ascii()) {
+                    if !ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), c)) {
+                        missing.insert((c, line.trim().to_string()));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
     }
 }
 
@@ -3358,7 +3440,7 @@ mod status_tests {
         assert!(values.contains(&("🎧 Headset".into(), "42%".into())));
         assert!(values.contains(&("🔋 G305".into(), "57% ⚡".into())));
         assert!(values.contains(&("💧 Liquid".into(), "31.2 °C".into())));
-        assert!(values.contains(&("🌡 CPU".into(), "63 °C".into())));
+        assert!(values.contains(&("🖥 CPU".into(), "63 °C".into())));
         assert!(values.contains(&("🌀 Pump".into(), "2100 rpm".into())));
         assert!(values.contains(&("🌀 Fans".into(), "900 rpm".into())));
     }
@@ -3369,25 +3451,25 @@ mod status_tests {
         let mut st = state();
         assert_eq!(labels(&st), ["🎧 Headset", "🔋 G305"]);
         st.settings.tray_rows = [("cpu".into(), true), ("battery:G305".into(), false)].into();
-        assert_eq!(labels(&st), ["🎧 Headset", "🌡 CPU"]);
+        assert_eq!(labels(&st), ["🎧 Headset", "🖥 CPU"]);
         // of two of the same model, only the one that was switched off goes
         let pad = |serial: &str| audio::PowerDevice { name: "Pad".into(), level: "50%".into(), charging: false, serial: serial.into() };
         st.batteries = vec![pad("a"), pad("b")];
         st.settings.tray_rows.insert("battery:a".into(), false);
-        assert_eq!(labels(&st), ["🎧 Headset", "🔋 Pad", "🌡 CPU"]);
+        assert_eq!(labels(&st), ["🎧 Headset", "🔋 Pad", "🖥 CPU"]);
         st.batteries.clear();
         // no headset, or one without a battery: nothing to say about it
         st.headset = Dev::Missing("gone".into());
-        assert_eq!(labels(&st), ["🌡 CPU"]);
+        assert_eq!(labels(&st), ["🖥 CPU"]);
         st.headset = Dev::Ok(audio::Headset { battery: audio::Battery::Absent, ..Default::default() });
-        assert_eq!(labels(&st), ["🌡 CPU"]);
+        assert_eq!(labels(&st), ["🖥 CPU"]);
     }
 
     #[test]
     fn rows_fall_back_to_dashes_when_nothing_is_read() {
         let rows = status_rows(&State::default());
         let values: Vec<&str> = rows.iter().map(|r| (r.label.as_str(), r.value.as_str()))
-            .filter(|(l, _)| *l == "💧 Liquid" || *l == "🌡 CPU" || *l == "🌀 Pump" || *l == "🌀 Fans" || *l == "🖱 Mouse")
+            .filter(|(l, _)| *l == "💧 Liquid" || *l == "🖥 CPU" || *l == "🌀 Pump" || *l == "🌀 Fans" || *l == "🖱 Mouse")
             .map(|(_, v)| v)
             .collect();
         assert_eq!(values, ["–", "–", "–", "–", "–"]);

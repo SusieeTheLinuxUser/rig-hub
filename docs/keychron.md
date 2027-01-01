@@ -19,7 +19,14 @@ It speaks VIA, the protocol Keychron's own launcher uses: 32-byte questions on a
 
 - Never send 0x0A, 0x0B, 0xAA or 0xAB: firmware update mode, erase, factory commands.
 - Never write a code `keycodes::dangerous` names, not even from an imported file: pressing it starts the update mode or wipes the keyboard.
-- No firmware updates: one that breaks off can leave the keyboard dead. The page links to Keychron's site.
+- No firmware updates: one that breaks off can leave the keyboard dead. See below.
+
+## Firmware check and guide
+
+- `workers::check_firmware` asks `launcher.keychron.com/vapi/v2/product/<VID and PID as one number>`, the same place as Keychron's launcher, at startup, once a day, and when the page sees another version. It isn't documented, so anything unexpected reads as "couldn't look".
+- The version on the keyboard comes from USB (`bcdDevice`), so the check never talks to the keyboard.
+- The user does the update, on Keychron's site. The guide shows the steps only after every warning is ticked, stays open while the keyboard is unplugged, and stops the 2 s question so it doesn't get in the launcher's way.
+- The steps are Keychron's. The Linux permission is QMK's rule for STM32 chips in update mode. Nobody has done an update with the guide yet.
 
 ## What the firmware does differently (1.1.2)
 

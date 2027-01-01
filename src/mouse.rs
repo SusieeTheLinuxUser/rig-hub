@@ -219,6 +219,19 @@ pub struct Mouse {
 }
 
 impl Mouse {
+    /// (profile, stage) the mouse is on, when ratbagd believes in another one. Its next commit
+    /// would put the mouse back on that one.
+    pub fn stage_to_tell(&self, hid: Option<u32>, stage: Option<u8>) -> Option<(&OwnedObjectPath, &OwnedObjectPath)> {
+        let (p, stage) = (self.profile_for(hid)?, stage?);
+        let r = p.resolutions.iter().find(|r| r.index == u32::from(stage))?;
+        (!p.active || !r.active).then_some((&p.path, &r.path))
+    }
+
+    /// The number the mouse itself uses for a stage of the profile in use. None: a stage of another profile.
+    pub fn stage_index(&self, hid: Option<u32>, stage: &OwnedObjectPath) -> Option<u8> {
+        self.profile_for(hid)?.resolutions.iter().find(|r| r.path == *stage)?.index.try_into().ok()
+    }
+
     pub fn active(&self) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.active)
     }
@@ -560,7 +573,7 @@ impl Ratbag {
     /// signal. ratbagd does one thing at a time, so it answers the next question after the write,
     /// and a `Resync` comes in before that answer.
     pub fn commit(&self, device: &OwnedObjectPath) -> Result<bool> {
-        let mut resync = zbus_timeout(
+        let (mut resync, reply) = zbus_timeout(
             self.timeout,
             async {
                 let rule = zbus::MatchRule::builder()
@@ -570,8 +583,8 @@ impl Ratbag {
                     .path(device.as_ref())
                     .build()?;
                 let resync = zbus::MessageStream::for_match_rule(rule, &self.conn, None).await?;
-                proxy(&self.conn, device, "Device").await?.call::<_, _, u32>("Commit", &()).await?;
-                Ok(resync)
+                let reply = proxy(&self.conn, device, "Device").await?.call_method("Commit", &()).await?;
+                Ok((resync, reply))
             },
             "ratbagd commit",
         )?;
@@ -581,8 +594,10 @@ impl Ratbag {
             "ratbagd write",
         )
         .is_ok();
-        let failed = zbus::block_on(futures_lite::future::poll_once(futures_lite::StreamExt::next(&mut resync)));
-        ensure!(!matches!(failed, Some(Some(Ok(_)))), "The mouse didn't take the change.");
+        while let Some(Some(Ok(signal))) = zbus::block_on(futures_lite::future::poll_once(futures_lite::StreamExt::next(&mut resync))) {
+            // any program can send one, only ratbagd's counts
+            ensure!(signal.header().sender() != reply.header().sender(), "The mouse didn't take the change.");
+        }
         Ok(answered)
     }
 }
@@ -646,6 +661,18 @@ impl HidppDpi {
     pub fn stage(&self) -> Result<u8> {
         Ok(self.request(self.feature, 0x0B, &[])?[4])
     }
+
+    /// Switch to a stage at once, like the mouse's own DPI buttons. Nothing is written to its memory.
+    pub fn set_stage(&self, index: u8) -> Result<()> {
+        self.request(self.feature, 0x0C, &[index]).map(|_| ())
+    }
+
+    /// Wait until the mouse says by itself that its profile or stage changed. A failed read counts
+    /// as a change: the next question finds out what is wrong.
+    pub fn changed(&self, wait: Duration) -> bool {
+        let mut buf = [0u8; 20];
+        self.dev.read_timeout(&mut buf, wait.as_millis() as i32).map_or(true, |n| news(&buf[..n], self.feature))
+    }
 }
 
 impl HidppDpi {
@@ -680,6 +707,11 @@ fn reply(r: &[u8], feature: u8, func: u8) -> Option<std::result::Result<(), u8>>
         0x8F | 0xFF => (r.len() >= 6 && r[3] == feature && r[4] == ours).then(|| Err(r[5])),
         f => (f == feature && r[3] == ours).then_some(Ok(())),
     }
+}
+
+/// A report nobody asked for (software id 0) from `feature`.
+fn news(r: &[u8], feature: u8) -> bool {
+    matches!(r, [0x10 | 0x11, 0xFF, f, id, ..] if *f == feature && id & 0x0F == 0)
 }
 
 /// The closest value ratbagd takes: it drops one it doesn't list, without an error.
@@ -840,6 +872,43 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "switches the DPI of a real G502 HERO and back"]
+    fn the_real_stage_switches_at_once() {
+        let m = HidppDpi::open(&HidApi::new().unwrap(), "usb:046d:c08b:0").unwrap();
+        let old = m.stage().unwrap();
+        let other = u8::from(old == 0);
+        for to in [other, old] {
+            let t = Instant::now();
+            m.set_stage(to).unwrap();
+            println!("stage {to}: {} ms, says so by itself: {}", t.elapsed().as_millis(), m.changed(Duration::from_millis(300)));
+            assert_eq!(m.stage().unwrap(), to);
+        }
+    }
+
+    #[test]
+    fn ratbagd_hears_about_a_stage_it_missed() {
+        let m = mouse(vec![prof(0, true, &[400, 800])]);
+        let on = m.profiles[0].resolutions.iter().find(|r| r.active).map(|r| r.index as u8);
+        for i in 0..2 {
+            assert_eq!(m.stage_to_tell(None, Some(i)).is_some(), on != Some(i));
+        }
+        assert_eq!(m.stage_to_tell(None, None), None);
+        // the right stage, but of a profile ratbagd doesn't think is in use
+        let m = mouse(vec![prof(0, true, &[400, 800]), prof(1, false, &[400, 800])]);
+        let on = m.profiles[1].resolutions.iter().find(|r| r.active).map_or(0, |r| r.index as u8);
+        assert!(m.stage_to_tell(Some(1), Some(on)).is_some());
+        assert_eq!(m.stage_to_tell(None, Some(9)), None);
+    }
+
+    #[test]
+    fn only_news_from_the_right_feature_counts() {
+        assert!(news(&[0x11, 0xFF, 0x0C, 0x10, 2], 0x0C));
+        assert!(!news(&[0x11, 0xFF, 0x0C, 0xBA, 2], 0x0C), "an answer to our question");
+        assert!(!news(&[0x11, 0xFF, 0x0D, 0x10, 2], 0x0C));
+        assert!(!news(&[], 0x0C));
+    }
+
+    #[test]
     fn hidpp_replies() {
         // getCurrentDpiIndex on feature 0x0E answered: stage 2
         assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA, 0x02, 0, 0], 0x0E, 0x0B), Some(Ok(())));
@@ -847,6 +916,8 @@ mod tests {
         assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xBA, 0x02, 0], 0x0E, 0x0B), Some(Err(0x02)));
         // HID++ 1.0 error, e.g. a receiver whose mouse is asleep (ERR_RESOURCE_ERROR)
         assert_eq!(reply(&[0x10, 0xFF, 0x8F, 0x0E, 0xBA, 0x09, 0], 0x0E, 0x0B), Some(Err(0x09)));
+        // the answer to another question, e.g. which profile is on
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0x4A, 0x00, 1, 0], 0x0E, 0x0B), None);
         // another app's request (different software id) or another feature: not ours
         assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xB1, 0x02, 0, 0], 0x0E, 0x0B), None);
         assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x05, 0xBA, 0x02, 0], 0x0E, 0x0B), None);
