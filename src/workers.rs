@@ -543,6 +543,8 @@ const TRIAL: Duration = Duration::from_secs(15);
 pub struct MouseTrial {
     model: String,
     undo: crate::mouse::Edits,
+    /// what was saved, to send again when it is kept after a failed undo
+    kept: crate::mouse::Edits,
     pub until: Instant,
     /// undoing failed this often
     fails: u32,
@@ -1024,7 +1026,10 @@ fn save_mouse(
         Ok(_) => Ok(before),
         Err(e) if undoing => Err(e),
         Err(e) => {
+            // ratbagd drops a DPI it doesn't list without a word, and would write the new one
+            let moved = before.settle_dpi(&m);
             let back = set(&before).and_then(|()| if committed { rb.commit(device).map(|_| ()) } else { Ok(()) });
+            let e = moved.iter().fold(e, |e, (old, near)| anyhow::anyhow!("{e:#} {old} DPI can't be set again, so it may be {near} now."));
             Err(if back.is_ok() { e } else { anyhow::anyhow!("{e:#} Putting the old settings back failed too: unplug the mouse and plug it in again.") })
         }
     }
@@ -1138,6 +1143,8 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             Ok(cmd) => {
                 let trial = lock_state(&st).mouse_trial.clone();
                 let (model, part) = match (&cmd, &trial) {
+                    // after a failed undo ratbagd has the old buttons and would write them with the next save
+                    (MouseCmd::Keep, Some(t)) if t.fails > 0 => (t.model.clone(), None),
                     (MouseCmd::Keep, _) => {
                         update(&st, &ctx, |s| s.mouse_trial = None);
                         continue;
@@ -1156,6 +1163,9 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     Ok(path) => path,
                     Err(e) => {
                         toast(&st, &ctx, e.to_string(), true);
+                        if matches!(cmd, MouseCmd::Keep) {
+                            update(&st, &ctx, |s| s.mouse_trial = None);
+                        }
                         continue;
                     }
                 };
@@ -1164,8 +1174,10 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     r => {
                         let why = r.err().map_or("That mouse is no longer connected; the command was dropped.".into(), |e| format!("{e:#}"));
                         toast(&st, &ctx, why, true);
-                        if undoing {
-                            update(&st, &ctx, undo_failed);
+                        match cmd {
+                            MouseCmd::Undo => update(&st, &ctx, undo_failed),
+                            MouseCmd::Keep => update(&st, &ctx, |s| s.mouse_trial = None),
+                            _ => {}
                         }
                         reload = true;
                         continue;
@@ -1175,6 +1187,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 let mut edits = match (&cmd, trial) {
                     (MouseCmd::Save(_, edits, _), _) => Some(edits.clone()),
                     (MouseCmd::Undo, Some(t)) => Some(t.undo),
+                    (MouseCmd::Keep, Some(t)) => Some(t.kept),
                     _ => None,
                 };
                 let moved = edits.as_mut().and_then(|e| Some(e.settle_dpi(lock_state(&st).mouse.ok()?))).unwrap_or_default();
@@ -1533,8 +1546,11 @@ fn hidpp_backoff(fails: u32) -> Duration {
 #[cfg(target_os = "linux")]
 fn mouse_done(st: &mut State, before: Option<&crate::mouse::Edits>, cmd: &MouseCmd, edits: Option<&crate::mouse::Edits>) {
     let Some(before) = before else {
-        if matches!(cmd, MouseCmd::Undo) {
-            undo_failed(st);
+        match cmd {
+            MouseCmd::Undo => undo_failed(st),
+            // the question is answered, even when the kept buttons couldn't be sent again
+            MouseCmd::Keep => st.mouse_trial = None,
+            _ => {}
         }
         return;
     };
@@ -1543,21 +1559,22 @@ fn mouse_done(st: &mut State, before: Option<&crate::mouse::Edits>, cmd: &MouseC
     }
     match cmd {
         MouseCmd::Save(model, _, true) => {
-            let mut undo = before.clone();
+            let (mut undo, mut kept) = (before.clone(), edits.cloned().unwrap_or_default());
             // a second risky save before the first was kept: go back to before the first
             if let Some(t) = st.mouse_trial.take().filter(|t| t.model == *model) {
                 undo.buttons.extend(t.undo.buttons);
                 undo.dpi.extend(t.undo.dpi);
+                kept = crate::mouse::Edits { buttons: t.kept.buttons.into_iter().chain(kept.buttons).collect(), dpi: t.kept.dpi.into_iter().chain(kept.dpi).collect() };
             }
-            st.mouse_trial = Some(MouseTrial { model: model.clone(), undo, until: Instant::now() + TRIAL, fails: 0 });
+            st.mouse_trial = Some(MouseTrial { model: model.clone(), undo, kept, until: Instant::now() + TRIAL, fails: 0 });
         }
-        MouseCmd::Undo => st.mouse_trial = None,
+        MouseCmd::Undo | MouseCmd::Keep => st.mouse_trial = None,
         // ratbagd follows a UI activation, so its IsActive is the new profile now; drop
         // the HID++ override until the next HID++ reading, because it still points at
         // the profile we just left
         MouseCmd::Activate(_, _, "Profile") => st.hid_profile = None,
         // a resolution activation doesn't change the profile
-        MouseCmd::Activate(..) | MouseCmd::Save(..) | MouseCmd::Keep | MouseCmd::Done(_) => {}
+        MouseCmd::Activate(..) | MouseCmd::Save(..) | MouseCmd::Done(_) => {}
     }
 }
 
@@ -3166,6 +3183,7 @@ mod tests {
         mouse_done(&mut lock_state(&st), Some(&edits(2, 1)), &save(true), Some(&edits(2, 1)));
         let until = lock_state(&st).mouse_trial.as_ref().unwrap().until;
         assert!(lock_state(&st).mouse_trial.as_ref().unwrap().undo == edits(1, 2));
+        assert!(lock_state(&st).mouse_trial.as_ref().unwrap().kept == edits(2, 1));
         assert!(trial_over(&st, until - Duration::from_secs(1)).is_none());
         assert!(matches!(trial_over(&st, until), Some(MouseCmd::Undo)));
         // unplugged: wait for it
@@ -3181,6 +3199,11 @@ mod tests {
         }
         assert!(trial_over(&st, Instant::now() + Duration::from_secs(50)).is_none());
         assert!(trial_over(&st, Instant::now() + Duration::from_secs(61)).is_some());
+        // "keep it" ends it, even if the mouse refuses that too
+        let trial = lock_state(&st).mouse_trial.clone();
+        mouse_done(&mut lock_state(&st), None, &MouseCmd::Keep, Some(&edits(2, 1)));
+        assert!(lock_state(&st).mouse_trial.is_none());
+        lock_state(&st).mouse_trial = trial;
         mouse_done(&mut lock_state(&st), Some(&edits(2, 1)), &MouseCmd::Undo, Some(&edits(1, 2)));
         assert_eq!(action(&st, 0), Action::Button(1));
         assert!(lock_state(&st).mouse_trial.is_none());
