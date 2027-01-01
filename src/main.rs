@@ -2817,7 +2817,7 @@ mod glyph_tests {
         let ctx = egui::Context::default();
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
-            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap().replace("\r\n", "\n"); // git on Windows
             // up to the tests; a lone #[cfg(test)] inside a function doesn't end it
             let shown = ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub mod "].iter().fold(text.as_str(), |t, end| t.split(end).next().unwrap());
             for line in shown.lines().filter(|l| !l.trim_start().starts_with("//")) {
