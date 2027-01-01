@@ -183,12 +183,12 @@ impl Panel {
                 let active = stage.map_or(r.active, |s| s as u32 == r.index);
                 let key = (prof.index, r.index);
                 let now = self.draft.1.dpi.get(&key).copied().unwrap_or(r.dpi);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let (fill, fg) = if active { (p.accent, theme::on(p.accent)) } else { (p.surface2, p.sub) };
                     pill(ui, &format!("{}", i + 1), fill, fg);
                     if r.allowed.len() > 1 {
-                        let at = dpi_slider_index(&r.allowed, now) as u32;
-                        let allowed = &r.allowed;
+                        let allowed = mouse::dpi_steps(&r.allowed, r.dpi);
+                        let at = dpi_slider_index(&allowed, now) as u32;
                         // the id carries the profile, so a pending keyboard edit can never land on another profile
                         let new = live_slider(ui, &format!("dpi{}-{i}", prof.index), at, 0..=allowed.len() as u32 - 1, |n| format!("{} DPI", allowed[n as usize]));
                         if let Some(dpi) = new.map(|n| allowed[n as usize]) {
@@ -223,8 +223,9 @@ impl Panel {
     }
 
     fn buttons(&mut self, ui: &mut Ui, p: &Palette, model: &str, prof: &mouse::Profile) {
-        // a recording started on another profile is over
-        self.recording = self.recording.filter(|r| r.0 == prof.index);
+        // a recording is over on another profile, and behind an open list or the question:
+        // the key pressed there (Esc, mostly) isn't meant for the button
+        self.recording = self.recording.filter(|r| r.0 == prof.index && !self.sure && !egui::Popup::is_any_open(ui.ctx()));
         if let Some(key) = self.recording {
             // the press is for us, not for a button of this window
             ui.ctx().memory_mut(|m| {
@@ -237,17 +238,17 @@ impl Panel {
                 self.recording = None;
             }
         }
-        ui.horizontal(|ui| match self.recording {
-            Some(_) => {
+        if self.recording.is_some() {
+            ui.horizontal(|ui| {
                 ui.label(RichText::new("Press the key you want on that button…").color(p.accent));
                 if ui.button("Cancel").clicked() {
                     self.recording = None;
                 }
-            }
-            None => {
-                ui.label(RichText::new("Click a button to change what it does. Nothing is sent to the mouse until you save.").color(p.sub));
-            }
-        });
+            });
+        } else {
+            // not in a row: text in one doesn't wrap and would push the card past a small window
+            ui.label(RichText::new("Click a button to change what it does. Nothing is sent to the mouse until you save.").color(p.sub));
+        }
         ui.add_space(8.0);
 
         let Self { picture, lit, recording, draft, .. } = self;

@@ -645,9 +645,28 @@ fn reply(r: &[u8], feature: u8) -> Option<std::result::Result<(), u8>> {
     }
 }
 
+/// The steps a DPI slider offers: what ratbagd allows, and what the mouse has now. The mouse can
+/// be on a value ratbagd doesn't list (a G502 HERO on 6400), and the next one up would be a lie.
+pub fn dpi_steps(allowed: &[u32], now: u32) -> Vec<u32> {
+    let mut steps = allowed.to_vec();
+    if !steps.contains(&now) {
+        // ratbagd's list isn't always sorted
+        steps.push(now);
+        steps.sort_unstable();
+    }
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dpi_slider_knows_the_value_the_mouse_has() {
+        assert_eq!(dpi_steps(&[6300, 6500], 6400), [6300, 6400, 6500]);
+        assert_eq!(dpi_steps(&[100, 200], 200), [100, 200]);
+        assert_eq!(dpi_steps(&[100, 200], 300), [100, 200, 300]);
+    }
 
     #[test]
     fn dpi_at_picks_the_stage_or_the_active_resolution() {

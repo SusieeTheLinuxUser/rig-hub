@@ -53,8 +53,26 @@ pub struct Spot {
     pub hovered: bool,
 }
 
-/// Room left and right of the mouse for labels.
-const SIDE: f32 = 190.0;
+/// Room left and right of the mouse for labels; less in a small window.
+const SIDE: std::ops::RangeInclusive<f32> = 125.0..=190.0;
+const SMALLEST: f32 = 0.3;
+/// From one label's middle to the next: 34 high and a little air.
+const STEP: f32 = 36.0;
+
+/// Moves labels (their middles, sorted) apart so none covers another, and keeps them between
+/// 0 and `height` as long as they fit.
+fn spread(ys: &mut [f32], height: f32) {
+    let mut least = STEP / 2.0;
+    for y in ys.iter_mut() {
+        *y = y.max(least);
+        least = *y + STEP;
+    }
+    let mut most = height - STEP / 2.0;
+    for y in ys.iter_mut().rev() {
+        *y = y.min(most);
+        most = *y - STEP;
+    }
+}
 
 impl Diagram {
     /// The picture for a ratbag model like "usb:046d:c08b:0", if there is one.
@@ -94,10 +112,27 @@ impl Diagram {
     pub fn show(&mut self, ui: &mut egui::Ui, p: &Palette, labels: &[Label], lit: Option<usize>) -> Vec<Spot> {
         let size = self.tree.size();
         let avail = ui.available_width().min(900.0);
-        let scale = ((avail - 2.0 * SIDE) / size.width()).clamp(0.3, 1.1);
+        let side = ((avail - SMALLEST * size.width()) / 2.0).clamp(*SIDE.start(), *SIDE.end());
+        let scale = ((avail - 2.0 * side) / size.width()).clamp(SMALLEST, 1.1);
         let (sw, sh) = (size.width() * scale, size.height() * scale);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(sw + 2.0 * SIDE, sh), Sense::hover());
-        let img_rect = Rect::from_min_size(rect.min + Vec2::new(SIDE, 0.0), Vec2::new(sw, sh));
+        // where each label goes: next to its button, but never on top of another label
+        let mut places = Vec::new();
+        for (n, l) in labels.iter().enumerate() {
+            let Some(leader) = self.tree.node_by_id(&format!("button{}-leader", l.button)) else { continue };
+            // no bbox (resvg 0.50): empty node, nothing to anchor the label to
+            let Some(b) = leader.abs_bounding_box() else { continue };
+            places.push((b.x() < size.width() / 2.0, (b.y() + b.height() / 2.0) * scale, n));
+        }
+        places.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let split = places.partition_point(|a| !a.0);
+        let height = sh.max(STEP * split.max(places.len() - split) as f32);
+        let mut ys: Vec<f32> = places.iter().map(|a| a.1).collect();
+        let (right, left) = ys.split_at_mut(split);
+        spread(right, height);
+        spread(left, height);
+
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(sw + 2.0 * side, height), Sense::hover());
+        let img_rect = Rect::from_min_size(rect.min + Vec2::new(side, 0.0), Vec2::new(sw, sh));
 
         let ppp = ui.ctx().pixels_per_point();
         let (pw, ph) = ((sw * ppp).round() as u32, (sh * ppp).round() as u32);
@@ -111,14 +146,14 @@ impl Diagram {
         ui.painter().image(tex.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 
         let mut spots = Vec::new();
-        for l in labels {
-            let Some(leader) = self.tree.node_by_id(&format!("button{}-leader", l.button)) else { continue };
-            // no bbox (resvg 0.50): empty node, nothing to anchor the label to
-            let Some(b) = leader.abs_bounding_box() else { continue };
-            let left = b.x() < size.width() / 2.0;
-            let y = img_rect.top() + (b.y() + b.height() / 2.0) * scale;
-            let width = SIDE - 12.0;
+        for ((left, line_y, n), y) in places.into_iter().zip(ys) {
+            let l = &labels[n];
+            let y = img_rect.top() + y;
+            let width = side - 12.0;
             let x = if left { img_rect.left() - 8.0 - width } else { img_rect.right() + 8.0 };
+            // the picture's own line ends at its edge
+            let (from, to) = if left { (img_rect.left(), x + width) } else { (img_rect.right(), x) };
+            ui.painter().line_segment([Pos2::new(from, img_rect.top() + line_y), Pos2::new(to, y)], Stroke::new(1.0, p.border));
             let hit = Rect::from_min_size(Pos2::new(x, y - 17.0), Vec2::new(width, 34.0));
             let label = ui.interact(hit, ui.scope_id().with(("btn", l.button)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let (mut clicked, mut hovered) = (label.clicked(), label.hovered());
@@ -164,6 +199,23 @@ mod tests {
             assert!(g502.tree.node_by_id(&format!("button{i}-leader")).is_some_and(|n| n.abs_bounding_box().is_some()), "button {i}");
         }
         assert!(Diagram::of("usb:0000:0000:0").is_none());
+    }
+
+    #[test]
+    fn labels_never_cover_each_other() {
+        let apart = |ys: &[f32]| ys.windows(2).all(|w| w[1] - w[0] >= STEP - 0.01);
+        let mut ys = [5.0, 20.0, 30.0, 290.0, 299.0];
+        spread(&mut ys, 300.0);
+        assert!(apart(&ys) && ys[0] >= STEP / 2.0 && ys[4] <= 300.0 - STEP / 2.0, "{ys:?}");
+        // just enough room
+        let mut ys = [100.0; 6];
+        spread(&mut ys, 6.0 * STEP);
+        assert!(apart(&ys), "{ys:?}");
+        // enough room already: nothing moves
+        let mut ys = [40.0, 90.0, 200.0];
+        spread(&mut ys, 300.0);
+        assert_eq!(ys, [40.0, 90.0, 200.0]);
+        spread(&mut [], 0.0);
     }
 
     #[test]

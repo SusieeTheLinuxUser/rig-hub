@@ -1032,7 +1032,8 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 Ok(m) => {
                     // a different mouse invalidates the (sample, resolved profile) pair
                     on_reload_ok(&st, &ctx, &mut calib, &m.path);
-                    if hidpp.is_none() {
+                    // not while the mouse may still be writing, see below
+                    if hidpp.is_none() && recheck_at.is_none() {
                         // the device list is a snapshot: a mouse plugged in since isn't on it
                         hidpp = api.as_mut().and_then(|api| {
                             let _ = api.refresh_devices();
@@ -1124,7 +1125,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 // and a failure only surfaces later as a Resync, so this can't be confirmed
                 // here — say "sent", not "saved", and re-read the state once more after a
                 // few seconds to pick up the post-commit values
-                report(&st, &ctx, r.map(|_| ()), if undoing { "Your mouse is back to how it was" } else { "Sent to the mouse" });
+                report(&st, &ctx, r.map(|_| ()), if undoing { "Sent the old buttons and DPI back to the mouse" } else { "Sent to the mouse" });
                 reload = true;
                 if ok {
                     recheck_at = Some(Instant::now() + Duration::from_secs(3));
@@ -1147,6 +1148,11 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
 
         // live DPI tracking: catches the mouse's own DPI buttons
         let Some(h) = &hidpp else { continue };
+        // Commit() answers before the flash is written, and a read in between can make that
+        // write fail (seen on a G502 HERO): leave the mouse alone until the second reload
+        if recheck_at.is_some() {
+            continue;
+        }
         let now = match (h.profile(), h.stage()) {
             (Ok(p), Ok(s)) => {
                 hidpp_read_fails = 0;

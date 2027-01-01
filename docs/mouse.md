@@ -13,6 +13,7 @@ HID++ is Logitech's own USB protocol. Rig Hub reads the live DPI stage and profi
 - Known gap: a switch between the first ratbagd load and the first HID++ reading isn't seen. The readouts keep ratbagd's profile until the next change.
 - All DPI readouts pick the profile with `Mouse::profile_for`, which falls back to `IsActive` when `hid_profile` is `None`.
 - Clicking a profile number always sends the activation, also for the one already shown. That is how ratbagd is brought back in line after a switch on the mouse.
+- No HID++ for 3 s after a commit (`recheck_at`): ratbagd answers before it writes the flash, and a read in between can make the write fail without a word.
 - "Use now" on a DPI stage: read the click from the button's own response (`use_now_button`). The scope around it only senses hover.
 
 ## HID++ replies
@@ -40,6 +41,7 @@ HID++ is Logitech's own USB protocol. Rig Hub reads the live DPI stage and profi
 ## The picture
 
 - It uses Piper's artwork, built into the binary from `assets/mice/` (source, license and how to update: the README there). A button without a `buttonN-leader` in the SVG, and every button of a mouse without a picture, gets a row under it.
+- A label sits next to its button unless it would cover another one; then `spread` moves it. Check a small window (820 px) too.
 - usvg's box methods (`abs_bounding_box`, `abs_layer_bounding_box`) return `None` for empty nodes. `src/diagram.rs` skips those; don't bring `unwrap` back.
 - `usvg::Tree::from_data` takes `&Resolvers`. We pass the default one (no fonts).
 
