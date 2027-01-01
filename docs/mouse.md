@@ -1,13 +1,14 @@
 # Mouse
 
-Code: `src/mouse.rs` (ratbagd over D-Bus, HID++), `src/diagram.rs` (the clickable picture), `src/keys.rs`, the `mouse` worker in `src/workers.rs`. Linux only.
+Code: `src/mouse.rs` (ratbagd over D-Bus, HID++), `src/mouse_ui.rs` (the page), `src/diagram.rs` (the clickable picture), `src/keys.rs`, the `mouse` worker in `src/workers.rs`. Linux only.
 
 HID++ is Logitech's own USB protocol. Rig Hub reads the live DPI stage and profile with it, because ratbagd doesn't notice when the mouse's own buttons change them.
 
 ## Profile switched on the mouse itself
 
 - ratbagd's `IsActive` stays on the old profile after a press of the mouse's profile button. So the worker turns each HID++ profile change into a ratbag profile index (`mouse::resolve_profile_change`) and stores it in `State::hid_profile`.
-- It uses the difference between two HID++ readings, so it doesn't matter whether HID++ counts from 0 or 1. The start point is the index resolved last time, never the stale `IsActive`.
+- Some mice count profiles from 1 (`mouse::counts_from_one`). libratbag 0.18 doesn't know and calls the profile **after** the real one active, often one that is off: edits to it change nothing. `drop_wrong_active` and the first HID++ reading correct that. Newer libratbag versions have it fixed (`Quirk=INDEX_OFFSET`).
+- For other mice it uses the difference between two HID++ readings, so it doesn't matter whether HID++ counts from 0 or 1. The start point is the index resolved last time, never the stale `IsActive`.
 - The pair (HID++ sample, resolved profile) survives failed HID++ reads and failed ratbagd reloads. It is dropped only when the mouse's device path changes, or after a successful profile activation in the UI. The first reading after an activation is paired through the learned numbering base or the activated index, never `IsActive`.
 - Known gap: a switch between the first ratbagd load and the first HID++ reading isn't seen. The readouts keep ratbagd's profile until the next change.
 - All DPI readouts pick the profile with `Mouse::profile_for`, which falls back to `IsActive` when `hid_profile` is `None`.
@@ -31,12 +32,14 @@ HID++ is Logitech's own USB protocol. Rig Hub reads the live DPI stage and profi
 ## Writing to the mouse
 
 - ratbagd's `Commit()` always succeeds and writes the flash later. A failure only shows up as a `Resync` signal, which we don't listen to. So the toast says "Sent to the mouse", never "Saved", and a second reload about 3 s after the last successful command (`recheck_at`) picks up what ratbagd really kept.
-- The button editor refuses to change the profile's only left click (`mouse::only_left_click`). Without one the mouse is hard to rescue.
+- The page collects `mouse::Edits`; nothing reaches the mouse before Save. They are keyed by profile and button index, never by D-Bus path, because the path changes on a replug.
+- One Save is one `MouseCmd::Save` and one commit, so left and right click can be swapped. `save_mouse` reads the buttons from ratbagd right before writing and refuses a profile without a left click, whatever Piper did meanwhile.
+- A risky save (the main left button or the last right click goes away, `Edits::warnings`) starts `State::mouse_trial`: the **worker** puts the old buttons back after 15 s unless `Keep` arrives. It must stay in the worker: in the tray no UI frame runs. It waits for an unplugged mouse, and quitting takes the change back first (`App::end_trial`).
 - A command for a missing mouse is dropped with a "not connected" toast. Get the device path through `mouse_cmd_device` first: holding the `State` guard across `not_connected` deadlocks the worker, the UI and every other worker.
 
 ## The picture
 
-- It uses Piper's artwork from the user's own install.
+- It uses Piper's artwork, built into the binary from `assets/mice/` (source, license and how to update: the README there). A button without a `buttonN-leader` in the SVG, and every button of a mouse without a picture, gets a row under it.
 - usvg's box methods (`abs_bounding_box`, `abs_layer_bounding_box`) return `None` for empty nodes. `src/diagram.rs` skips those; don't bring `unwrap` back.
 - `usvg::Tree::from_data` takes `&Resolvers`. We pass the default one (no fonts).
 
@@ -44,5 +47,7 @@ HID++ is Logitech's own USB protocol. Rig Hub reads the live DPI stage and profi
 
 Dev rig: Logitech G502 HERO.
 
+- `cargo test -- --ignored on_a_real_mouse --nocapture` changes the last button and a DPI stage and puts them back. Quit Rig Hub first: its HID++ reads during the flash write made ratbagd fail with a USB timeout (2027-01-01).
+- A risky save: wait out the 15 s, and keep it once.
 - Remapping, DPI stages, profiles, the DPI pop-up, recovery after unplug and replug.
 - A profile switch on the mouse moves `State::hid_profile` by the same number of profiles as the HID++ reading. The raw-number fallback assumes HID++ matches ratbag's `Index`.

@@ -13,8 +13,14 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - Logitech G535 (Linux): Rig Hub talks to it directly, so HeadsetControl isn't needed. It shows
   the sidetone and auto-off the headset really has, offers only the timer steps it knows, and uses
   a separate battery curve while charging. Not tested on a real one yet.
-- Mouse page: the button name is on the left, and what it does on the right is the thing you click
-  to change it. Recording a key is in the same list.
+- Mouse page: click a button in the picture to change what it does, right there. The pictures are
+  built in now, so Piper isn't needed.
+- Mouse page: nothing is sent to the mouse until you press Save, and "Throw away" drops your
+  changes. Rig Hub warns before a save that could leave you unable to click, and puts the old
+  buttons back after 15 seconds unless you say that everything still works.
+- Mouse: changing the DPI of a stage works again. ratbagd refused it.
+- Logitech G502 and G604: with libratbag 0.18 Rig Hub showed and edited the profile after the one the
+  mouse really uses, so changes did nothing and the DPI shown was wrong.
 - Headset page (Linux): volume, mute, microphone level, and a 10-band equalizer with six presets,
   your own presets, bass and treble sliders, and a preset per game. It needs PipeWire with
   WirePlumber 0.5 or newer, and stops when Rig Hub does.

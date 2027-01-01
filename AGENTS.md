@@ -60,7 +60,7 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--tray` (L
 |---|---|
 | `src/main.rs` | UI, tray, single instance, update-version parsing, widget install, window raise, status file |
 | `src/workers.rs` | Shared `State`, `Settings`, one background thread per device, a `sensors` thread, the update check |
-| `src/mouse.rs`, `src/diagram.rs`, `src/keys.rs` | ratbagd + HID++, the clickable mouse picture, key codes ↔ names (codes are positions, so `captured` takes the physical key) |
+| `src/mouse.rs`, `src/mouse_ui.rs`, `src/diagram.rs`, `src/keys.rs` | ratbagd + HID++, the Mouse page, the clickable mouse picture, key codes ↔ names (codes are positions, so `captured` takes the physical key) |
 | `src/kraken.rs` | Kraken sensors (hwmon) and LCD protocol (USB) |
 | `src/audio.rs` | `headsetcontrol`, `amixer`, `upower`, HS80 MAX reads |
 | `src/g535.rs` | Logitech G535 over HID++ (Linux) |
@@ -69,7 +69,7 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--tray` (L
 | `src/keyboard.rs` | Keyboard list, remaps through KDE's settings |
 | `src/theme.rs` | Color themes; all colors come from its `Palette` |
 | `plasmoid/` | KDE widget, built into the binary |
-| `assets/` | App icon (built in, and shipped in the Linux and macOS archives), README screenshots |
+| `assets/` | App icon (built in, and shipped in the Linux and macOS archives), README screenshots, mouse pictures from Piper |
 | `install.sh`, `install.ps1` | Installers. `install.sh` also offers the udev rule for NZXT coolers (asks first, uses sudo) |
 
 ## Don't break a device
@@ -78,7 +78,7 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--tray` (L
 - **HS80 MAX:** Windows GETs start with report ID `02` (64 bytes). Keep the leading `00` on Linux (65 bytes). Rig Hub's own reads never send the software-mode switch (`02 08 01 03 00 02`), never write to a HID collection with another usage, and never leave a second answer in the queue. Replies don't say which property they answer.
 - **Headset:** send only values the user set or the headset confirmed. Never push defaults, and never clamp an out-of-range saved value: it loads as "never set".
 - **G535:** it keeps its own settings. Never send it the saved `sidetone` / `idle_minutes`; those belong to headsets that can't be asked.
-- **Mouse:** never let the user remove the profile's only left click. ratbagd's `Commit()` says OK before the flash is written, so the toast says "Sent to the mouse", not "Saved".
+- **Mouse:** never write a profile without a left click. Edits wait for Save; a risky save goes back by itself after 15 s (worker, not UI). ratbagd's `Commit()` says OK before the flash is written, so the toast says "Sent to the mouse", not "Saved".
 - **Keyboard:** remaps only switch on KDE's own key options. Never grab an input device, write own XKB files or add a root daemon: a hang there means a keyboard that doesn't type. Letters, digits, Enter, Space, Shift and right Alt are never part of a remap. Leave options that are not in `KEYS` alone; Reset removes every one that is, whoever set it.
 
 ## Gotchas that apply everywhere

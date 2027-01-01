@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use hidapi::{HidApi, HidDevice};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use zbus::{OwnedObjectPath, OwnedVariant as OwnedValue, Variant as Value};
 use zbus::{Connection, Proxy, proxy::CacheProperties};
@@ -80,11 +81,92 @@ impl Action {
     }
 }
 
-/// True when the button doing `action` is the profile's only left click (`left_clicks` counts
-/// the buttons mapped to it). Changing it would write a profile with no left click onto the
-/// mouse, which is hard to undo without a second pointing device, so the UI refuses.
-pub fn only_left_click(action: &Action, left_clicks: usize) -> bool {
-    *action == Action::Button(1) && left_clicks <= 1
+/// Changes not on the mouse yet, by (profile index, button or stage index). Not by D-Bus path:
+/// those change when the mouse is unplugged and plugged back in.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Edits {
+    pub buttons: BTreeMap<(u32, u32), Action>,
+    pub dpi: BTreeMap<(u32, u32), u32>,
+}
+
+impl Edits {
+    pub fn len(&self) -> usize {
+        self.buttons.len() + self.dpi.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// What the button will do once this is saved.
+    pub fn action<'a>(&'a self, profile: u32, b: &'a Button) -> &'a Action {
+        self.buttons.get(&(profile, b.index)).unwrap_or(&b.action)
+    }
+
+    /// Forget edits that are what the mouse does anyway, and those for parts it doesn't have.
+    pub fn prune(&mut self, m: &Mouse) {
+        self.buttons.retain(|&(p, b), a| m.button(p, b).is_some_and(|x| x.action != *a));
+        self.dpi.retain(|&(p, r), dpi| m.stage(p, r).is_some_and(|x| x.dpi != *dpi));
+    }
+
+    /// Put them into our copy of the mouse, after it took them.
+    pub fn apply(&self, m: &mut Mouse) {
+        for p in &mut m.profiles {
+            for b in &mut p.buttons {
+                if let Some(a) = self.buttons.get(&(p.index, b.index)) {
+                    b.action = a.clone();
+                }
+            }
+            for r in &mut p.resolutions {
+                if let Some(dpi) = self.dpi.get(&(p.index, r.index)) {
+                    r.dpi = *dpi;
+                }
+            }
+        }
+    }
+
+    fn clicks(&self, profile: u32, buttons: &[Button], n: u32) -> (usize, usize) {
+        let click = Action::Button(n);
+        let before = buttons.iter().filter(|b| b.action == click).count();
+        (before, buttons.iter().filter(|b| *self.action(profile, b) == click).count())
+    }
+
+    /// True when saving would take away the profile's last left click. That is hard to undo
+    /// without a second pointing device, so it is refused, not just warned about.
+    pub fn no_left_click(&self, profile: u32, buttons: &[Button]) -> bool {
+        matches!(self.clicks(profile, buttons, 1), (1.., 0))
+    }
+
+    /// What someone should read before saving this, in plain words.
+    pub fn warnings(&self, m: &Mouse) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &m.profiles {
+            let on = if m.profiles.len() > 1 { format!(" on profile {}", p.index + 1) } else { String::new() };
+            if let Some(main) = p.buttons.iter().find(|b| b.index == 0)
+                && main.action == Action::Button(1)
+                && *self.action(p.index, main) != Action::Button(1)
+            {
+                out.push(format!("The main left button will stop being left click{on}. It becomes: {}.", self.action(p.index, main).label()));
+            }
+            if matches!(self.clicks(p.index, &p.buttons, 2), (1.., 0)) {
+                out.push(format!("No button will be right click any more{on}."));
+            }
+        }
+        out
+    }
+}
+
+/// What the edited `buttons` of one profile do now, so a save can be taken back. `buttons` must
+/// be read from ratbagd just before writing: Piper may have changed them meanwhile.
+pub fn before_save(profile: u32, buttons: &[Button], edits: &Edits) -> Result<Vec<((u32, u32), Action)>> {
+    ensure!(!edits.no_left_click(profile, buttons), "That would leave profile {} without a left click. Nothing was changed.", profile + 1);
+    let mut out = Vec::new();
+    for (&key, _) in edits.buttons.iter().filter(|(k, _)| k.0 == profile) {
+        let b = buttons.iter().find(|b| b.index == key.1).context("That mouse button is no longer available.")?;
+        ensure!(b.action != Action::Macro, "Button {} has a macro now. Nothing was changed.", key.1 + 1);
+        out.push((key, b.action.clone()));
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +210,14 @@ impl Mouse {
         self.profiles.iter().find(|p| p.active)
     }
 
+    pub fn button(&self, profile: u32, button: u32) -> Option<&Button> {
+        self.profiles.iter().find(|p| p.index == profile)?.buttons.iter().find(|b| b.index == button)
+    }
+
+    pub fn stage(&self, profile: u32, stage: u32) -> Option<&Resolution> {
+        self.profiles.iter().find(|p| p.index == profile)?.resolutions.iter().find(|r| r.index == stage)
+    }
+
     /// The profile the UI should show: the one a HID++ profile reading resolved to
     /// (`resolve_profile_change`), or ratbagd's active one when there is no such reading
     /// (no HID++ mouse, or HID++ reads stopped). An index with no matching profile also
@@ -137,6 +227,24 @@ impl Mouse {
             Some(i) => self.profiles.iter().find(|p| p.index == i).or_else(|| self.active()),
             None => self.active(),
         }
+    }
+}
+
+/// Mice that count their profiles from 1 over HID++. libratbag 0.18 and older don't know that and
+/// call the profile after the real one active; newer ones have this list as Quirk=INDEX_OFFSET.
+pub fn counts_from_one(model: &str) -> bool {
+    const IDS: [&str; 11] = ["c08b", "407f", "c08d", "c332", "c099", "4099", "c095", "c098", "409f", "4085", "b024"];
+    let mut parts = model.split(':').skip(1);
+    parts.next() == Some("046d") && parts.next().is_some_and(|pid| IDS.contains(&pid))
+}
+
+/// ratbagd says a profile is in use that is switched off. That can't be: it is the off-by-one of
+/// `counts_from_one`, and the mouse runs the one before. Editing the wrong one does nothing.
+fn drop_wrong_active(profiles: &mut Vec<Profile>) {
+    let Some(wrong) = profiles.iter().find(|p| p.active).map(|p| p.index) else { return };
+    if let Some(real) = profiles.iter_mut().find(|p| p.index + 1 == wrong) {
+        real.active = true;
+        profiles.retain(|p| p.index != wrong);
     }
 }
 
@@ -285,13 +393,16 @@ impl Ratbag {
             path: path.clone(),
         };
         let profiles: Vec<OwnedObjectPath> = get(&dev, "Profiles").await?;
+        let mut active_is_off = false;
         for pp in profiles {
             let p = proxy(c, &pp, "Profile").await?;
             let active: bool = get(&p, "IsActive").await?;
-            // the G502 reports its active onboard profile as "disabled"; keep it
-            if !active && get::<bool>(&p, "Disabled").await.unwrap_or(false) {
+            let off = get::<bool>(&p, "Disabled").await.unwrap_or(false);
+            // an active profile that is off: see `drop_wrong_active`
+            if off && !active {
                 continue;
             }
+            active_is_off |= off;
             let mut profile = Profile {
                 index: get(&p, "Index").await?,
                 active,
@@ -330,7 +441,24 @@ impl Ratbag {
             }
             mouse.profiles.push(profile);
         }
+        if active_is_off {
+            drop_wrong_active(&mut mouse.profiles);
+        }
         Ok(mouse)
+    }
+
+    /// Make `stage` the DPI now. ratbagd only does that for the profile it believes is in use,
+    /// and it can be wrong about that, so tell it first.
+    pub fn use_stage(&self, profile: &OwnedObjectPath, stage: &OwnedObjectPath) -> Result<()> {
+        let known: bool = zbus_timeout(
+            self.timeout,
+            async { get(&proxy(&self.conn, profile, "Profile").await?, "IsActive").await },
+            "ratbagd IsActive",
+        )?;
+        if !known {
+            self.set_active(profile, "Profile")?;
+        }
+        self.set_active(stage, "Resolution")
     }
 
     pub fn set_action(&self, button: &OwnedObjectPath, action: &Action) -> Result<()> {
@@ -355,7 +483,9 @@ impl Ratbag {
                 } else {
                     Value::U32(dpi)
                 };
-                p.set_property("Resolution", v).await?;
+                // the property's own type is "v", so the number goes in a variant inside the usual one;
+                // without it ratbagd answers "expected 'v', got 'u'"
+                p.set_property("Resolution", Value::Variant(Box::new(v))).await?;
                 Ok(())
             },
             "ratbagd set_dpi",
@@ -580,6 +710,20 @@ mod tests {
     }
 
     #[test]
+    fn a_switched_off_profile_is_never_the_one_in_use() {
+        // a G502 HERO with libratbag 0.18: one profile on, and ratbagd points at the next one
+        let mut p = vec![prof(0, false, &[1200]), prof(1, true, &[400])];
+        drop_wrong_active(&mut p);
+        assert_eq!(p.iter().map(|p| (p.index, p.active)).collect::<Vec<_>>(), [(0, true)]);
+        // nothing before it: keep what there is
+        let mut p = vec![prof(0, true, &[1200]), prof(2, false, &[400])];
+        drop_wrong_active(&mut p);
+        assert_eq!(p.len(), 2);
+        assert!(p[0].active);
+        assert!(counts_from_one("usb:046d:c08b:0") && !counts_from_one("usb:046d:c07f:0") && !counts_from_one("usb:1234:c08b:0"));
+    }
+
+    #[test]
     fn profile_for_prefers_the_hidpp_resolved_index_and_falls_back_to_active() {
         let m = mouse(vec![prof(0, true, &[400]), prof(1, false, &[1600]), prof(2, false, &[3200])]);
         // no HID++ reading: ratbagd's active profile, as before
@@ -690,12 +834,66 @@ mod tests {
         assert_eq!(Action::choices(&[MACRO], 11), Vec::<Action>::new());
     }
 
+    fn g502() -> Mouse {
+        let path: OwnedObjectPath = "/p0".try_into().unwrap();
+        let button = |index, n| Button { path: path.clone(), index, action: Action::Button(n), types: vec![BUTTON] };
+        let stage = Resolution { path: path.clone(), index: 0, dpi: 800, pair: false, allowed: vec![800, 1600], active: true, default: true };
+        let profile = Profile { path: path.clone(), index: 0, active: true, resolutions: vec![stage], buttons: vec![button(0, 1), button(1, 2), button(2, 3)] };
+        Mouse { path, name: "G502".into(), model: "g502".into(), profiles: vec![profile] }
+    }
+
+    fn edits(list: &[(u32, Action)]) -> Edits {
+        Edits { buttons: list.iter().map(|(b, a)| ((0, *b), a.clone())).collect(), ..Default::default() }
+    }
+
     #[test]
-    fn the_only_left_click_is_locked() {
-        assert!(only_left_click(&Action::Button(1), 1));
-        assert!(!only_left_click(&Action::Button(1), 2), "another left click exists");
-        assert!(!only_left_click(&Action::Button(2), 1), "not the left click");
-        assert!(!only_left_click(&Action::None, 0));
+    fn the_last_left_click_can_move_but_not_go_away() {
+        let m = g502();
+        let buttons = &m.profiles[0].buttons;
+        assert!(edits(&[(0, Action::Button(2))]).no_left_click(0, buttons));
+        assert!(before_save(0, buttons, &edits(&[(0, Action::Button(2))])).is_err());
+        // swapped with the right button: one save, never a moment without a left click
+        let swap = edits(&[(0, Action::Button(2)), (1, Action::Button(1))]);
+        assert!(!swap.no_left_click(0, buttons));
+        assert_eq!(before_save(0, buttons, &swap).unwrap(), [((0, 0), Action::Button(1)), ((0, 1), Action::Button(2))]);
+        // a profile that never had one is not ours to fix
+        assert!(!edits(&[(2, Action::None)]).no_left_click(0, &buttons[1..]));
+    }
+
+    #[test]
+    fn a_change_made_in_piper_meanwhile_counts() {
+        let mut live = g502().profiles[0].buttons.clone();
+        live[1].action = Action::Button(1);
+        let edit = edits(&[(0, Action::Button(3))]);
+        assert!(before_save(0, &live, &edit).is_ok());
+        live[1].action = Action::Button(2);
+        assert!(before_save(0, &live, &edit).is_err());
+        live[2].action = Action::Macro;
+        assert!(before_save(0, &live, &edits(&[(2, Action::None)])).is_err(), "a macro can't be put back");
+        assert!(before_save(0, &live, &edits(&[(9, Action::None)])).is_err(), "no such button");
+    }
+
+    #[test]
+    fn only_risky_changes_warn() {
+        let m = g502();
+        assert!(edits(&[(2, Action::None)]).warnings(&m).is_empty());
+        assert_eq!(edits(&[(1, Action::None)]).warnings(&m).len(), 1);
+        assert_eq!(edits(&[(0, Action::Button(2)), (1, Action::Button(1))]).warnings(&m).len(), 1);
+    }
+
+    #[test]
+    fn edits_are_forgotten_once_the_mouse_has_them() {
+        let mut m = g502();
+        let mut e = edits(&[(2, Action::None), (1, Action::Button(2)), (9, Action::None)]);
+        e.dpi.insert((0, 0), 1600);
+        e.dpi.insert((3, 0), 1600);
+        e.prune(&m);
+        assert_eq!(e.len(), 2, "the same action and the missing parts are gone");
+        e.apply(&mut m);
+        assert_eq!(m.button(0, 2).unwrap().action, Action::None);
+        assert_eq!(m.stage(0, 0).unwrap().dpi, 1600);
+        e.prune(&m);
+        assert!(e.is_empty());
     }
 
     #[test]
