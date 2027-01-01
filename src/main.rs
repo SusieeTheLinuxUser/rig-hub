@@ -5,15 +5,24 @@
 mod audio;
 #[cfg(target_os = "linux")]
 mod autostart;
+#[cfg(target_os = "linux")]
 mod diagram;
 #[cfg(target_os = "linux")]
 mod g535;
 mod keys;
+#[cfg(target_os = "linux")]
+mod keychron;
+#[cfg(target_os = "linux")]
+mod keycodes;
+#[cfg(target_os = "linux")]
+mod via;
 mod kraken;
 #[cfg(target_os = "linux")]
 mod keyboard;
 #[cfg(target_os = "linux")]
 mod mouse;
+#[cfg(target_os = "linux")]
+mod mouse_ui;
 #[cfg(target_os = "linux")]
 mod sound;
 mod theme;
@@ -73,17 +82,6 @@ fn icon_rgba(size: u32) -> Vec<u8> {
             [c.red(), c.green(), c.blue(), c.alpha()]
         })
         .collect()
-}
-
-/// After this many `gresource` timeouts in a row, stop retrying until the window reopens.
-const ARTWORK_TIMEOUT_LIMIT: u8 = 3;
-
-fn artwork_timeouts_exhausted(timeouts: u8) -> bool {
-    timeouts >= ARTWORK_TIMEOUT_LIMIT
-}
-
-fn artwork_attempt_changed(previous: Option<&str>, model: &str) -> bool {
-    previous != Some(model)
 }
 
 /// Use the desktop's own sans font when fontconfig can tell us which one it is.
@@ -626,6 +624,57 @@ fn loading(ui: &mut Ui, p: &Palette) {
     });
 }
 
+/// A box in the middle of the window; nothing else can be clicked while it is there.
+#[cfg(target_os = "linux")]
+fn modal(ctx: &egui::Context, p: &Palette, id: &str, title: &str, add: impl FnOnce(&mut Ui)) {
+    let frame = Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.border)).corner_radius(16).inner_margin(24);
+    egui::Modal::new(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.label(RichText::new(title).font(bold(20.0)));
+        ui.add_space(6.0);
+        add(ui);
+    });
+}
+
+#[cfg(target_os = "linux")]
+enum Bar {
+    Nothing,
+    Save,
+    Discard,
+}
+
+/// Floats at the bottom while a page has edits the device doesn't have. `problem` = why it
+/// can't be saved like this.
+#[cfg(target_os = "linux")]
+fn save_bar(ui: &mut Ui, p: &Palette, text: &str, problem: Option<&str>, busy: bool) -> Bar {
+    ui.add_space(80.0); // so the end of the page can be scrolled out from under it
+    let mut out = Bar::Nothing;
+    egui::Area::new(egui::Id::unique("save-bar")).anchor(Align2::CENTER_BOTTOM, vec2(112.0, -18.0)).show(ui.ctx(), |ui| {
+        Frame::new()
+            .fill(p.surface2)
+            .stroke(Stroke::new(1.5, if problem.is_some() { p.bad } else { p.accent }))
+            .corner_radius(14)
+            .inner_margin(egui::Margin::symmetric(18, 12))
+            .shadow(egui::Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(90) })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(problem.unwrap_or(text)).color(if problem.is_some() { p.bad } else { p.text }));
+                    ui.add_space(10.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if ui.button("Throw away").clicked() {
+                            out = Bar::Discard;
+                        }
+                        let save = egui::Button::new(RichText::new(if busy { "Saving…" } else { "Save" }).font(bold(14.0)).color(theme::on(p.accent))).fill(p.accent);
+                        if ui.add_enabled(problem.is_none(), save).clicked() {
+                            out = Bar::Save;
+                        }
+                    });
+                });
+            });
+    });
+    out
+}
+
 /// iOS-style switch.
 fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, hint: &str) -> bool {
     let mut changed = false;
@@ -681,7 +730,7 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
     let seen_id = id.with("seen");
     let frame = ui.ctx().cumulative_frame_nr();
     let last_frame = ui.data(|d| d.get_temp::<u64>(seen_id));
-    // a slow frame (artwork retry) is still this slider: keep the pending edit.
+    // a slow frame is still this slider: keep the pending edit.
     // drop it only when this slider skipped a frame (page, mouse, or profile gone)
     let skipped = last_frame.is_some_and(|f| frame > f + 1);
     if stored.is_some_and(|x| !range.contains(&x)) || (due_now.is_some() && skipped) {
@@ -994,19 +1043,8 @@ struct App {
     logo: TextureHandle,
     tray: Option<Tray>,
     tray_rx: Receiver<TrayMsg>,
-    diagram: Option<(String, Option<diagram::Diagram>)>, // (model, artwork)
-    /// a gresource timeout is retried after this, instead of caching "no picture"
-    diagram_retry_at: Option<Instant>,
-    /// timeouts in a row for the current mouse model; after three, stop until the window reopens
-    diagram_timeouts: u8,
-    /// true after those timeouts, so the page does not claim Piper is missing
-    diagram_gave_up: bool,
-    /// model those timeout counts belong to; `diagram` is cleared on a timeout, so it
-    /// cannot be the only record of which mouse the retries were for
-    diagram_attempt_model: Option<String>,
-    selected: Option<usize>,
-    /// A recording belongs to one mouse, profile and button.
-    capture: Option<egui::Id>,
+    #[cfg(target_os = "linux")]
+    mouse: mouse_ui::Panel,
     preview: Option<(PathBuf, f32, Option<TextureHandle>)>,
     /// decoded + downscaled once per file version (path + mtime); only the rotation re-runs
     /// when the angle changes
@@ -1020,6 +1058,9 @@ struct App {
     /// the name field next to the presets
     #[cfg(target_os = "linux")]
     eq_name: String,
+    /// the Keychron part of the Keyboard page
+    #[cfg(target_os = "linux")]
+    keychron: keychron::Panel,
     /// read from the autostart folder when the Settings page opens
     #[cfg(target_os = "linux")]
     autostart: Option<bool>,
@@ -1067,13 +1108,8 @@ impl App {
             save_failed: false,
             logo: load_logo(ctx),
             tray_rx,
-            diagram: None,
-            diagram_retry_at: None,
-            diagram_timeouts: 0,
-            diagram_gave_up: false,
-            diagram_attempt_model: None,
-            selected: None,
-            capture: None,
+            #[cfg(target_os = "linux")]
+            mouse: Default::default(),
             preview: None,
             preview_base: None,
             draft_angle: None,
@@ -1083,6 +1119,8 @@ impl App {
             eq_draft: None,
             #[cfg(target_os = "linux")]
             eq_name: String::new(),
+            #[cfg(target_os = "linux")]
+            keychron: Default::default(),
             #[cfg(target_os = "linux")]
             autostart: None,
             #[cfg(unix)]
@@ -1096,11 +1134,7 @@ impl App {
         setup_fonts(ctx);
         theme::apply(ctx, &theme::by_name(&self.theme));
         self.logo = load_logo(ctx);
-        self.diagram = None;
-        self.diagram_retry_at = None;
-        self.diagram_timeouts = 0;
-        self.diagram_gave_up = false;
-        self.diagram_attempt_model = None;
+        self.mouse.new_window();
         self.preview = None;
         self.preview_base = None;
         self.repaint.set(ctx);
@@ -1111,6 +1145,26 @@ impl App {
         // read the setting first: the host check below must not run under the State lock
         let wanted = lock_state(&self.st).settings.close_to_tray;
         hide_in_tray(wanted, self.tray.is_some(), tray_host_running)
+    }
+
+    /// Quitting before a risky mouse change was kept: take it back now, nobody will later.
+    #[cfg(target_os = "linux")]
+    fn end_trial(&self) {
+        // just sent: the worker may still be writing it, and the trial only starts after that
+        let just_sent = self.mouse.risky_sent.is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+        if lock_state(&self.st).mouse_trial.is_none() && !just_sent {
+            return;
+        }
+        const LIMIT: Duration = Duration::from_secs(10);
+        let start = Instant::now();
+        let (tx, done) = std::sync::mpsc::channel();
+        let _ = self.w.mouse.send(workers::MouseCmd::Undo);
+        let _ = self.w.mouse.send(workers::MouseCmd::Done(tx));
+        let _ = done.recv_timeout(LIMIT);
+        // the first try failed: the worker tries again by itself
+        while lock_state(&self.st).mouse_trial.is_some() && start.elapsed() < LIMIT {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Handles a tray message; true means "show the window".
@@ -1129,6 +1183,8 @@ impl App {
             // guaranteed exclusive access, Windows has no guard) may have saved meanwhile
             // and an unconditional save would revert its newer settings
             save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
+            #[cfg(target_os = "linux")]
+            self.end_trial();
             std::process::exit(0);
         }
         id.as_ref() == t.map(|t| t.show.id())
@@ -1391,7 +1447,7 @@ impl eframe::App for App {
                     Page::Overview => self.overview(ui, &p, &mut st),
                     Page::Cooler => self.cooler(ui, &p, &mut st),
                     #[cfg(target_os = "linux")]
-                    Page::Mouse => self.mouse(ui, &p, &mut st),
+                    Page::Mouse => self.mouse.show(ui, &p, &mut st, &self.w.mouse),
                     #[cfg(not(target_os = "linux"))]
                     Page::Mouse => missing(ui, &p, "Linux only for now", "Mouse support uses libratbag, which is Linux-only.", &[]),
                     #[cfg(target_os = "linux")]
@@ -1411,6 +1467,8 @@ impl eframe::App for App {
             let _ = self.w.sound.send((String::new(), sound::Cmd::Refresh));
         }
 
+        #[cfg(target_os = "linux")]
+        mouse_ui::trial(&ctx, &p, &st, &self.w.mouse);
         toasts(&ctx, &p, &mut st);
 
         // Saved after the State lock is released: the durable save waits on the disk.
@@ -1419,10 +1477,10 @@ impl eframe::App for App {
         set_slider_flush(&ctx, false);
         if let Some(page) = self.pending_page.take() {
             self.page = page;
-            self.capture = None;
             // The desktop has its own autostart page, so look again.
             #[cfg(target_os = "linux")]
             {
+                self.mouse.stop_recording();
                 self.autostart = None;
             }
         }
@@ -1549,6 +1607,14 @@ impl App {
         let keyboard_dot = keyboard_dot(st, p);
         #[cfg(not(target_os = "linux"))]
         let keyboard_dot = mouse_dot;
+        #[cfg(target_os = "linux")]
+        let mouse_edited = self.mouse.unsaved();
+        #[cfg(not(target_os = "linux"))]
+        let mouse_edited = false;
+        #[cfg(target_os = "linux")]
+        let keyboard_edited = self.keychron.unsaved(st);
+        #[cfg(not(target_os = "linux"))]
+        let keyboard_edited = false;
         let items = [
             (Page::Overview, "🏠", "Overview", None),
             (Page::Cooler, "❄", "Cooler", Some(dot(&st.cooler, p))),
@@ -1559,7 +1625,12 @@ impl App {
             (Page::Settings, "⚙", "Settings", None),
         ];
         for (page, icon, label, status) in items {
-            if nav_item(ui, p, icon, label, self.page == page, status) {
+            let edited = match page {
+                Page::Mouse => mouse_edited,
+                Page::Keyboard => keyboard_edited,
+                _ => false,
+            };
+            if nav_item(ui, p, icon, label, self.page == page, status, edited) {
                 self.pending_page = Some(page);
             }
         }
@@ -1859,42 +1930,8 @@ impl App {
         #[cfg(target_os = "linux")]
         if self.page == Page::Mouse {
             let model = lock_state(&self.st).mouse.ok().map(|m| m.model.clone());
-            if let Some(model) = model
-                && self.diagram.as_ref().is_none_or(|d| d.0 != model)
-            {
-                if artwork_attempt_changed(self.diagram_attempt_model.as_deref(), &model) {
-                    self.diagram_timeouts = 0;
-                    self.diagram_gave_up = false;
-                    self.diagram_retry_at = None;
-                    self.diagram_attempt_model = Some(model.clone());
-                }
-                if !self.diagram_gave_up && self.diagram_retry_at.is_none_or(|t| Instant::now() >= t) {
-                    match diagram::piper_artwork(&model) {
-                        diagram::Artwork::Svg(svg) => {
-                            self.diagram = Some((model, diagram::Diagram::new(&svg)));
-                            self.diagram_retry_at = None;
-                            self.diagram_timeouts = 0;
-                            self.diagram_gave_up = false;
-                        }
-                        diagram::Artwork::Missing => {
-                            self.diagram = Some((model, None));
-                            self.diagram_retry_at = None;
-                            self.diagram_timeouts = 0;
-                            self.diagram_gave_up = false;
-                        }
-                        diagram::Artwork::Timeout => {
-                            self.diagram_timeouts = self.diagram_timeouts.saturating_add(1);
-                            if artwork_timeouts_exhausted(self.diagram_timeouts) {
-                                self.diagram = Some((model, None));
-                                self.diagram_retry_at = None;
-                                self.diagram_gave_up = true;
-                            } else {
-                                self.diagram = None;
-                                self.diagram_retry_at = Some(Instant::now() + Duration::from_secs(2));
-                            }
-                        }
-                    }
-                }
+            if let Some(model) = model {
+                self.mouse.load_picture(&model);
             }
         }
         let Some(path) = lock_state(&self.st).settings.lcd_image.clone() else { return };
@@ -2084,7 +2121,7 @@ fn dot<T>(d: &Dev<T>, p: &Palette) -> Color32 {
     }
 }
 
-fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, status: Option<Color32>) -> bool {
+fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, status: Option<Color32>, edited: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     let painter = ui.painter();
     let fill = if selected {
@@ -2104,18 +2141,17 @@ fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, s
     if let Some(c) = status {
         painter.circle_filled(rect.right_center() - vec2(16.0, 0.0), 4.0, c);
     }
+    if edited {
+        painter.text(rect.right_center() - vec2(28.0, 0.0), Align2::RIGHT_CENTER, "edited", FontId::proportional(12.0), p.accent);
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 // ---------------------------------------------------------------- mouse
 
+#[cfg(target_os = "linux")]
 fn capture_target(model: &str, path: &str, profile: u32, button: u32) -> egui::Id {
     egui::Id::unique((model, path, profile, button))
-}
-
-#[cfg(target_os = "linux")]
-fn remap_menu(target: egui::Id, menu: &str) -> egui::ComboBox<'_> {
-    egui::ComboBox::from_id_salt((target, menu))
 }
 
 /// One profile pill in the picker. Clicking the already-shown profile still counts:
@@ -2140,7 +2176,7 @@ fn use_now_button(ui: &mut Ui, enabled: bool, disabled_hint: &str) -> egui::Resp
 /// What the button physically is, so people don't have to guess what "button 6" means.
 #[cfg(target_os = "linux")]
 fn button_name(model: &str, i: u32) -> String {
-    const COMMON: &[&str] = &["Left click", "Right click", "Wheel click", "Back (thumb)", "Forward (thumb)"];
+    const COMMON: &[&str] = &["Left button", "Right button", "Wheel click", "Back (thumb)", "Forward (thumb)"];
     const G502: &[&str] = &["Sniper (thumb)", "DPI down", "DPI up", "Below the wheel", "Wheel tilt right", "Wheel tilt left"];
     if let Some(n) = COMMON.get(i as usize) {
         return n.to_string();
@@ -2172,206 +2208,6 @@ fn dpi_slider_index(allowed: &[u32], dpi: u32) -> usize {
         .unwrap_or(0)
 }
 
-#[cfg(target_os = "linux")]
-impl App {
-    fn mouse(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
-        use mouse::{Action, KEY, MACRO};
-        use workers::MouseCmd;
-
-        let m = match &mut st.mouse {
-            Dev::Ok(m) => m,
-            Dev::Loading => return loading(ui, p),
-            Dev::Missing(why) => {
-                self.capture = None;
-                header(ui, p, "Mouse", "");
-                return missing(ui, p, "No mouse found", why, &[
-                    "Rig Hub talks to mice through libratbag. Install it and start the daemon:",
-                    "  sudo pacman -S libratbag      # Arch / CachyOS",
-                    "  sudo apt install ratbagd      # Debian / Ubuntu",
-                    "  sudo systemctl enable --now ratbagd",
-                ]);
-            }
-        };
-        header(ui, p, "Mouse", &m.name);
-
-        // the artwork was loaded in preload_heavy, outside the State lock (gresource +
-        // SVG parse can take a moment on the first mouse-page visit)
-
-        // profile picker + live DPI. ratbagd's IsActive doesn't follow the mouse's own
-        // profile button, so pick the profile the HID++ reading resolved to when there is one
-        let stage = st.dpi_stage;
-        let selected = m.profile_for(st.hid_profile).map(|p| p.index);
-        let active_idx = m.active().map(|p| p.index);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Profile").color(p.sub));
-            for prof in &m.profiles {
-                let on = Some(prof.index) == selected;
-                if profile_pill(ui, on, prof.index).clicked() {
-                    let _ = self.w.mouse.send(MouseCmd::Activate(m.model.clone(), prof.path.clone(), "Profile"));
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dpi = m.profile_for(st.hid_profile).and_then(|prof| prof.dpi_at(stage));
-                if let Some(r) = dpi {
-                    pill(ui, &format!("{} DPI", r.dpi), p.accent, theme::on(p.accent));
-                    ui.label(RichText::new("now").color(p.sub));
-                }
-            });
-        });
-        ui.add_space(4.0);
-
-        let model = m.model.clone();
-        let Some(prof) = m.profiles.iter_mut().find(|p| Some(p.index) == selected) else {
-            return missing(ui, p, "No active profile", "ratbagd reports no active profile.", &[]);
-        };
-
-        card(ui, p, "Buttons", |ui| {
-            ui.label(RichText::new("Click a button on the mouse or its label to change what it does.").color(p.sub));
-            ui.add_space(6.0);
-            let art = self.diagram.as_mut().and_then(|d| d.1.as_mut());
-            match art {
-                Some(art) => {
-                    let labels: Vec<(usize, String)> = prof.buttons.iter().map(|b| (b.index as usize, b.action.label())).collect();
-                    ui.vertical_centered(|ui| {
-                        if let Some(i) = art.show(ui, &labels, self.selected, p.accent, p.text, p.sub) {
-                            self.selected = Some(i);
-                            self.capture = None;
-                        }
-                    });
-                }
-                None => {
-                    // no artwork (Piper not installed): plain list. A timeout leaves
-                    // `diagram` empty so the next visit can retry, without the install hint.
-                    egui::Grid::new("buttons").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
-                        for b in &prof.buttons {
-                            let sel = self.selected == Some(b.index as usize);
-                            if ui.selectable_label(sel, button_name(&model, b.index)).clicked() {
-                                self.selected = Some(b.index as usize);
-                                self.capture = None;
-                            }
-                            ui.label(RichText::new(b.action.label()).color(p.sub));
-                            ui.end_row();
-                        }
-                    });
-                    if self.diagram.is_some() && !self.diagram_gave_up {
-                        ui.label(RichText::new("Install Piper to get a picture of your mouse here.").small().color(p.sub));
-                    }
-                }
-            }
-        });
-
-        let max_button = prof.buttons.iter().map(|b| b.index + 1).max().unwrap_or(11);
-        let left_clicks = prof.buttons.iter().filter(|b| b.action == Action::Button(1)).count();
-        if let Some(b) = self.selected.and_then(|i| prof.buttons.iter_mut().find(|b| b.index as usize == i)) {
-            let mut set = None;
-            let target = capture_target(&model, b.path.as_str(), prof.index, b.index);
-            if self.capture.is_some_and(|id| id != target) {
-                self.capture = None;
-            }
-            card(ui, p, &format!("{} · button {}", button_name(&model, b.index), b.index + 1), |ui| {
-                if b.action == Action::Macro || b.types == [MACRO] {
-                    ui.label("This button runs a macro. Macros can be edited in Piper for now.");
-                    return;
-                }
-                if mouse::only_left_click(&b.action, left_clicks) {
-                    // one misclick here would write a profile with no left click onto the mouse
-                    ui.label("This is the only left click on this profile, so it can't be changed here. Set another button to \"Left click\" first.");
-                    return;
-                }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Does").color(p.sub));
-                    remap_menu(target, "action").width(240.0).selected_text(b.action.label()).show_ui(ui, |ui| {
-                        for a in Action::choices(&b.types, max_button) {
-                            if ui.selectable_label(a == b.action, a.label()).clicked() {
-                                set = Some(a);
-                            }
-                        }
-                    });
-                });
-                if !b.types.contains(&KEY) {
-                    return;
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Or types").color(p.sub));
-                    if self.capture.is_some() {
-                        pill(ui, "Press a key…", p.accent, theme::on(p.accent));
-                        if let Some(code) = ui.input(|i| keys::captured(&i.events)) {
-                            set = Some(Action::Key(code));
-                            self.capture = None;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.capture = None;
-                        }
-                    } else if ui.button("⌨ Record a key").clicked() {
-                        self.capture = Some(target);
-                    }
-                    remap_menu(target, "special-keys").selected_text("Media & modifier keys").show_ui(ui, |ui| {
-                        for (code, name) in keys::uncapturable() {
-                            if ui.selectable_label(b.action == Action::Key(code), name).clicked() {
-                                set = Some(Action::Key(code));
-                            }
-                        }
-                    });
-                });
-            });
-            if let Some(a) = set {
-                // the worker applies the action once ratbagd has taken it
-                let _ = self.w.mouse.send(MouseCmd::Action(model.clone(), b.path.clone(), a));
-            }
-        }
-
-        card(ui, p, "DPI stages", |ui| {
-            ui.label(RichText::new("Your mouse's DPI buttons step through these.").color(p.sub));
-            ui.add_space(4.0);
-            let n = prof.resolutions.len();
-            let prof_index = prof.index;
-            for (i, r) in prof.resolutions.iter_mut().enumerate() {
-                let active = stage.map_or(r.active, |s| s as u32 == r.index);
-                ui.horizontal(|ui| {
-                    let (fill, fg) = if active { (p.accent, theme::on(p.accent)) } else { (p.surface2, p.sub) };
-                    pill(ui, &format!("{}", i + 1), fill, fg);
-                    let new = if r.allowed.len() > 1 {
-                        let at = dpi_slider_index(&r.allowed, r.dpi) as u32;
-                        let allowed = r.allowed.clone();
-                        // live_slider's id is only for our pending edit. egui's number box
-                        // keeps its text on the Slider widget id, so scope that to mouse +
-                        // profile + stage: a typed 2500 must not follow a profile switch.
-                        ui.push_id((model.as_str(), r.path.as_str(), prof_index, r.index), |ui| {
-                            live_slider(ui, &format!("dpi-{}-{}-{i}", model, prof_index), at, 0..=allowed.len() as u32 - 1, move |n| format!("{} DPI", allowed[n as usize]))
-                                .map(|n| r.allowed[n as usize])
-                        })
-                        .inner
-                    } else {
-                        ui.label(format!("{} DPI", r.dpi));
-                        None
-                    };
-                    if let Some(dpi) = new.filter(|&d| d != r.dpi) {
-                        // the worker applies the DPI once ratbagd has taken it
-                        let _ = self.w.mouse.send(MouseCmd::Dpi(model.clone(), r.clone(), dpi));
-                    }
-                    if r.default {
-                        ui.label(RichText::new("default").small().color(p.sub));
-                    }
-                    if !active {
-                        // libratbag applies a resolution's active state only when its profile
-                        // is ratbagd's active one; with the HID++-selected profile shown, the
-                        // commit would still succeed but the stage would not change — so only
-                        // offer "Use now" when both profiles agree
-                        let enabled = active_idx == Some(prof.index);
-                        if use_now_button(ui, enabled, "Activate this profile first (click its number in the picker) — a DPI stage can only be activated on the active profile.").clicked() {
-                            let _ = self.w.mouse.send(MouseCmd::Activate(model.clone(), r.path.clone(), "Resolution"));
-                        }
-                    }
-                });
-            }
-            if n == 0 {
-                ui.label(RichText::new("This mouse reports no DPI stages.").color(p.sub));
-            }
-        });
-    }
-}
-
 // ------------------------------------------------------------- keyboard
 
 /// Grey, not green, while every keyboard seen so far is unplugged.
@@ -2386,9 +2222,6 @@ fn keyboard_dot(st: &State, p: &Palette) -> Color32 {
 #[cfg(target_os = "linux")]
 impl App {
     fn keyboard(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
-        use keyboard::KEYS;
-        use workers::KeyboardCmd;
-
         header(ui, p, "Keyboard", "");
         card(ui, p, "Keyboards", |ui| match &st.keyboards {
             Dev::Loading => loading(ui, p),
@@ -2409,6 +2242,17 @@ impl App {
                 }
             }
         });
+
+        self.keychron.show(ui, p, st, &self.st, &self.w.keychron, &self.repaint);
+        self.change_keys(ui, p, st);
+        self.keychron.bar(ui, p, st, &self.w.keychron);
+    }
+
+    /// KDE's own key options, for every keyboard.
+    fn change_keys(&mut self, ui: &mut Ui, p: &Palette, st: &State) {
+        use keyboard::KEYS;
+        use workers::KeyboardCmd;
+
 
         // shown without a keyboard too: undoing a change must never depend on us recognizing one
         card(ui, p, "Change keys", |ui| {
@@ -3037,7 +2881,11 @@ fn main() -> eframe::Result {
             let mut slot = app.borrow_mut();
             match slot.as_mut() {
                 Some(app) if app.closes_to_tray() => app.wait_in_tray(),
-                _ => return Ok(()),
+                Some(app) => {
+                    app.end_trial();
+                    return Ok(());
+                }
+                None => return Ok(()),
             }
         }
     }
@@ -3475,21 +3323,6 @@ mod save_tests {
 mod status_tests {
     use super::*;
 
-    #[test]
-    fn artwork_retries_stop_after_three_timeouts() {
-        assert!(!artwork_timeouts_exhausted(1));
-        assert!(!artwork_timeouts_exhausted(2));
-        assert!(artwork_timeouts_exhausted(3));
-        assert!(artwork_timeouts_exhausted(4));
-    }
-
-    #[test]
-    fn artwork_retries_reset_when_the_mouse_model_changes() {
-        assert!(artwork_attempt_changed(None, "usb:046d:c08b:0"));
-        assert!(!artwork_attempt_changed(Some("usb:046d:c08b:0"), "usb:046d:c08b:0"));
-        assert!(artwork_attempt_changed(Some("usb:046d:c08b:0"), "usb:046d:c539:0"));
-    }
-
     fn state() -> State {
         State {
             headset: Dev::Ok(audio::Headset {
@@ -3756,6 +3589,7 @@ mod status_tests {
         assert_eq!(current_dpi(&st), Some(800));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_key_recording_cannot_move_to_another_mouse() {
         let start = capture_target("usb:046d:c08b:0", "/mouse0/p0/b4", 0, 4);
@@ -3763,6 +3597,7 @@ mod status_tests {
         assert_ne!(start, capture_target("usb:046d:c08b:0", "/mouse1/p0/b4", 0, 4));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_key_recording_only_applies_to_the_profile_and_button_where_it_started() {
         let start = capture_target("g502", "/button", 1, 4);
@@ -4229,18 +4064,19 @@ mod status_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn open_remap_menus_do_not_follow_a_profile_switch() {
-        for menu in ["action", "special-keys"] {
-            let ctx = egui::Context::default();
-            let show = |ui: &mut Ui, profile| {
-                let target = capture_target("g502", "/button", profile, 4);
-                remap_menu(target, menu).selected_text(menu).show_ui(ui, |ui| { ui.label("Choice"); })
-            };
-            let mut pos = egui::Pos2::ZERO;
-            run_frame(&ctx, vec![], |ui| pos = show(ui, 0).response.rect.center());
-            click_reports(&ctx, pos, |ui| show(ui, 0).response.clicked());
-            run_frame(&ctx, vec![], |ui| assert!(show(ui, 0).inner.is_some(), "{menu} should open"));
-            run_frame(&ctx, vec![], |ui| assert!(show(ui, 1).inner.is_none(), "{menu} followed the switch"));
-        }
+        let ctx = egui::Context::default();
+        let show = |ui: &mut Ui, profile| {
+            ui.push_id(mouse_ui::button_scope("g502", "/mouse", profile), |ui| {
+                let r = ui.button("Remap");
+                let open = egui::Popup::menu(&r).show(|ui| ui.label("Choice")).is_some();
+                (r, open)
+            }).inner
+        };
+        let mut pos = egui::Pos2::ZERO;
+        run_frame(&ctx, vec![], |ui| pos = show(ui, 0).0.rect.center());
+        click_reports(&ctx, pos, |ui| show(ui, 0).0.clicked());
+        run_frame(&ctx, vec![], |ui| assert!(show(ui, 0).1));
+        run_frame(&ctx, vec![], |ui| assert!(!show(ui, 1).1));
     }
 
     #[cfg(target_os = "linux")]
@@ -4287,7 +4123,7 @@ mod status_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn button_names_are_common_then_model_specific_then_numbered() {
-        let common = ["Left click", "Right click", "Wheel click", "Back (thumb)", "Forward (thumb)"];
+        let common = ["Left button", "Right button", "Wheel click", "Back (thumb)", "Forward (thumb)"];
         for (i, name) in common.iter().enumerate() {
             // the first five buttons are the same for every model
             assert_eq!(button_name("usb:046d:c08b:0", i as u32), *name);

@@ -5,7 +5,7 @@ Rig Hub is one native Rust/egui app for a mouse (via ratbagd), keyboards, an NZX
 Keep this file short: only what the next agent would get wrong without it. Delete what's outdated. No progress logs; git and PRs have those.
 
 - License: GPL-3.0-or-later. It must stay GPL: the Kraken LCD code is ported from liquidctl.
-- Scope: keyboards get status and a few safe remaps. RGB lighting stays out; OpenRGB does that.
+- Scope: any keyboard gets status and a few safe remaps. Keychron boards we have a layout for also get keys, lights and macros, as on their website. RGB lighting of everything else stays out; OpenRGB does that.
 
 ## Working on X? Read this first
 
@@ -14,6 +14,7 @@ Keep this file short: only what the next agent would get wrong without it. Delet
 | Kraken temperatures, LCD uploads, the image picker | [docs/cooler.md](docs/cooler.md) |
 | Mouse, ratbagd, HID++, DPI and profiles, the mouse picture | [docs/mouse.md](docs/mouse.md) |
 | Keyboard list, key remaps | [docs/keyboard.md](docs/keyboard.md) |
+| Keychron keyboards: keys, lights, macros | [docs/keychron.md](docs/keychron.md) |
 | Headset, battery, sidetone, HS80 MAX, mic | [docs/headset.md](docs/headset.md) |
 | UI, sliders, toasts, settings file, tray, single instance, KDE widget, update notice | [docs/app.md](docs/app.md) |
 | New Corsair features (protocol research, sources) | [docs/corsair-plan.md](docs/corsair-plan.md) |
@@ -60,16 +61,17 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--tray` (L
 |---|---|
 | `src/main.rs` | UI, tray, single instance, update-version parsing, widget install, window raise, status file |
 | `src/workers.rs` | Shared `State`, `Settings`, one background thread per device, a `sensors` thread, the update check |
-| `src/mouse.rs`, `src/diagram.rs`, `src/keys.rs` | ratbagd + HID++, the clickable mouse picture, key codes ↔ names (codes are positions, so `captured` takes the physical key) |
+| `src/mouse.rs`, `src/mouse_ui.rs`, `src/diagram.rs`, `src/keys.rs` | ratbagd + HID++, the Mouse page, the clickable mouse picture, key codes ↔ names (codes are positions, so `captured` takes the physical key) |
 | `src/kraken.rs` | Kraken sensors (hwmon) and LCD protocol (USB) |
 | `src/audio.rs` | `headsetcontrol`, `amixer`, `upower`, HS80 MAX reads |
 | `src/g535.rs` | Logitech G535 over HID++ (Linux) |
 | `src/sound.rs` | Headset volume, mic, Bluetooth codec, equalizer (Linux, `pactl` + a PipeWire filter) |
 | `src/autostart.rs` | The autostart entry (Linux) |
 | `src/keyboard.rs` | Keyboard list, remaps through KDE's settings |
+| `src/via.rs`, `src/keycodes.rs`, `src/keychron.rs` | Keychron: the VIA protocol, key codes ↔ names, the card on the Keyboard page |
 | `src/theme.rs` | Color themes; all colors come from its `Palette` |
 | `plasmoid/` | KDE widget, built into the binary |
-| `assets/` | App icon (built in, and shipped in the Linux and macOS archives), README screenshots |
+| `assets/` | App icon (built in, and shipped in the Linux and macOS archives), README screenshots, mouse pictures from Piper |
 | `install.sh`, `install.ps1` | Installers. `install.sh` also offers the udev rule for NZXT coolers (asks first, uses sudo) |
 
 ## Don't break a device
@@ -78,8 +80,9 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--tray` (L
 - **HS80 MAX:** Windows GETs start with report ID `02` (64 bytes). Keep the leading `00` on Linux (65 bytes). Rig Hub's own reads never send the software-mode switch (`02 08 01 03 00 02`), never write to a HID collection with another usage, and never leave a second answer in the queue. Replies don't say which property they answer.
 - **Headset:** send only values the user set or the headset confirmed. Never push defaults, and never clamp an out-of-range saved value: it loads as "never set".
 - **G535:** it keeps its own settings. Never send it the saved `sidetone` / `idle_minutes`; those belong to headsets that can't be asked.
-- **Mouse:** never let the user remove the profile's only left click. ratbagd's `Commit()` says OK before the flash is written, so the toast says "Sent to the mouse", not "Saved".
-- **Keyboard:** remaps only switch on KDE's own key options. Never grab an input device, write own XKB files or add a root daemon: a hang there means a keyboard that doesn't type. Letters, digits, Enter, Space, Shift and right Alt are never part of a remap. Leave options that are not in `KEYS` alone; Reset removes every one that is, whoever set it.
+- **Mouse:** never write a profile without a left click. Edits wait for Save; a risky save goes back by itself after 15 s (worker, not UI). ratbagd's `Commit()` says OK before the flash is written, so the toast says "Sent to the mouse", not "Saved".
+- **Keychron:** never send 0x0A, 0x0B, 0xAA or 0xAB, and never write a key code that `keycodes::dangerous` names: they wipe the keyboard or start its firmware update mode. No edits without the backup of the first read.
+- **Keyboard (any other):** remaps only switch on KDE's own key options. Never grab an input device, write own XKB files or add a root daemon: a hang there means a keyboard that doesn't type. Letters, digits, Enter, Space, Shift and right Alt are never part of a remap. Leave options that are not in `KEYS` alone; Reset removes every one that is, whoever set it.
 
 ## Gotchas that apply everywhere
 
@@ -105,4 +108,5 @@ Unit tests and CI can't cover these. They need a hand test; say in the PR what w
 | Bluetooth headset: battery, codec, equalizer | Xiaomi OpenWear Stereo Pro |
 | Mic: mute sync, gain, monitoring | Blue Yeti |
 | Keyboard: list, live remap, lock screen, new login, reset | Corsair K70 CORE RGB |
+| Keychron: everything in docs/keychron.md | Keychron V6 Max ANSI with knob |
 | Tray, widget, window raise | KDE Plasma 6 Wayland |
