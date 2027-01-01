@@ -804,6 +804,49 @@ pub fn open() -> Result<Option<Conn>> {
     Ok(Some(Conn { dev, board, file: inode(&path), path }))
 }
 
+// --------------------------------------------------------------- firmware
+
+/// "1.1.2" or "v1.1.2". Anything else is unknown, not old.
+pub fn version(text: &str) -> Option<[u16; 3]> {
+    let text = text.trim();
+    let mut parts = text.strip_prefix(['v', 'V']).unwrap_or(text).split('.').map(|n| n.parse().ok().filter(|_| !n.starts_with('+')));
+    let all = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(all)
+}
+
+/// The keyboard on the cable and its firmware version. USB names that (0x0112 is 1.1.2), so the
+/// keyboard isn't asked anything.
+pub fn plugged() -> Option<(&'static Board, [u16; 3])> {
+    let api = hidapi::HidApi::new().ok()?;
+    api.device_list()
+        .filter(|d| d.vendor_id() == VID && d.usage_page() == USAGE_PAGE && d.usage() == USAGE)
+        .find_map(|d| Some((board(d.product_id())?, usb_version(d.release_number()))))
+}
+
+fn usb_version(bcd: u16) -> [u16; 3] {
+    [(bcd >> 12) * 10 + (bcd >> 8 & 15), bcd >> 4 & 15, bcd & 15]
+}
+
+impl Board {
+    /// How Keychron's site calls it.
+    fn site_id(&self) -> u32 {
+        u32::from(VID) << 16 | u32::from(self.pid)
+    }
+
+    /// Where Keychron's launcher looks up the newest firmware.
+    pub fn firmware_url(&self) -> String {
+        format!("https://launcher.keychron.com/vapi/v2/product/{}", self.site_id())
+    }
+
+    /// The newest firmware in what `firmware_url` answers. None = it says something else.
+    pub fn newest_firmware(&self, json: &[u8]) -> Option<[u16; 3]> {
+        let data = serde_json::from_slice::<serde_json::Value>(json).ok()?.get("data")?.clone();
+        let id = data.pointer("/product/vendor_product_id")?.as_str()?;
+        // "lasted" is how they spell it
+        (id == self.site_id().to_string()).then(|| version(data.pointer("/firmware/lasted/version")?.as_str()?))?
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -1231,6 +1274,42 @@ pub mod tests {
         same(back.unwrap(), &before.cfg);
         same(after.unwrap(), &want);
         assert_eq!(held(&c.dev, c.board).unwrap().len(), c.board.rows * c.board.cols);
+    }
+
+    #[test]
+    fn the_newest_firmware_is_read_from_keychrons_answer() {
+        let b = board(V6).unwrap();
+        assert_eq!(b.firmware_url(), "https://launcher.keychron.com/vapi/v2/product/875825504");
+        let answer = |id: &str, v: &str| format!(r#"{{"code":200,"data":{{"product":{{"name":"V6 Max Knob","vendor_product_id":"{id}"}},"firmware":{{"lasted":{{"version":"{v}","type":0}}}}}}}}"#);
+        assert_eq!(b.newest_firmware(answer("875825504", "1.1.2").as_bytes()), Some([1, 1, 2]));
+        // another keyboard, no number, no firmware, no answer
+        assert_eq!(b.newest_firmware(answer("875825505", "1.1.2").as_bytes()), None);
+        assert_eq!(b.newest_firmware(answer("875825504", "D.1.2").as_bytes()), None);
+        assert_eq!(b.newest_firmware(br#"{"code":200,"data":null}"#), None);
+        assert_eq!(b.newest_firmware(b"<html>"), None);
+        assert_eq!(["v1.1.2", " 1.10.0 ", "1.1", "1.1.2.3", "1.+1.2", ""].map(version), [Some([1, 1, 2]), Some([1, 10, 0]), None, None, None, None]);
+        assert_eq!([usb_version(0x0112), usb_version(0x1203)], [[1, 1, 2], [12, 0, 3]]);
+    }
+
+    #[test]
+    #[ignore = "needs a V6 Max on the cable and the internet"]
+    fn the_real_firmware_check() {
+        let (b, have) = plugged().unwrap();
+        let conn = open().unwrap().unwrap();
+        assert_eq!(version(&read(&conn.dev, b).unwrap().firmware), Some(have));
+        let out = std::process::Command::new("curl").args(["-sSf", "--max-time", "10"]).arg(b.firmware_url()).output().unwrap();
+        println!("has {have:?}, newest {:?}", b.newest_firmware(&out.stdout).unwrap());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn no_answer_breaks_the_firmware_check(raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..80), v in ".{0,12}", id in ".{0,10}") {
+            let b = board(V6).unwrap();
+            let _ = b.newest_firmware(&raw);
+            let json = serde_json::json!({"data": {"product": {"vendor_product_id": id}, "firmware": {"lasted": {"version": v}}}});
+            proptest::prop_assert_eq!(b.newest_firmware(json.to_string().as_bytes()), None);
+            let _ = version(&v);
+        }
     }
 
     proptest::proptest! {

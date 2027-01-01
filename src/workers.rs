@@ -364,6 +364,9 @@ pub struct State {
     /// key presses since the UI last took them: (when, key, down)
     #[cfg(target_os = "linux")]
     pub kc_events: Vec<(Instant, usize, bool)>,
+    /// None = no keyboard on the cable yet whose firmware could be looked up
+    #[cfg(target_os = "linux")]
+    pub kc_firmware: Option<KcFirmware>,
     pub headset: Dev<audio::Headset>,
     /// the headset as a sound device: volume, mic, codec
     #[cfg(target_os = "linux")]
@@ -401,6 +404,23 @@ pub struct State {
     /// newest release tag, when GitHub has one this build doesn't (checked at startup and once a day)
     pub update: Option<String>,
     pub update_check: UpdateCheck,
+}
+
+/// The Keychron's firmware version, and the newest one on Keychron's site.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct KcFirmware {
+    pub have: [u16; 3],
+    pub newest: Option<[u16; 3]>,
+    pub check: UpdateCheck,
+}
+
+#[cfg(target_os = "linux")]
+impl KcFirmware {
+    /// The newer version, if there is one.
+    pub fn newer(&self) -> Option<String> {
+        self.newest.filter(|n| *n > self.have).map(|[a, b, c]| format!("{a}.{b}.{c}"))
+    }
 }
 
 /// How the newest check for an update went.
@@ -759,6 +779,8 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         let _ = std::thread::Builder::new().name("update".into()).spawn(move || {
             loop {
                 check_update(&st, &ctx);
+                #[cfg(target_os = "linux")]
+                check_firmware(&st, &ctx);
                 std::thread::sleep(Duration::from_secs(24 * 60 * 60));
             }
         });
@@ -793,6 +815,27 @@ pub fn check_update(st: &Shared, ctx: &Context) {
         // a failed check doesn't take back an update found earlier
         if found.is_some() {
             s.update = found;
+        }
+    });
+}
+
+/// Ask Keychron's site for the newest firmware of the keyboard on the cable. It learns which model
+/// that is, nothing else.
+#[cfg(target_os = "linux")]
+pub fn check_firmware(st: &Shared, ctx: &Context) {
+    let Some((board, have)) = crate::via::plugged() else { return };
+    update(st, ctx, |s| {
+        let newest = s.kc_firmware.take().and_then(|f| f.newest);
+        s.kc_firmware = Some(KcFirmware { have, newest, check: UpdateCheck::Running });
+    });
+    let mut curl = audio::command("curl");
+    curl.args(["-sSf", "--proto", "=https", "--max-time", "10", "--max-filesize", "1000000"]).arg(board.firmware_url());
+    let found = audio::output_with_timeout(curl, Duration::from_secs(15)).ok().and_then(|o| board.newest_firmware(&o.stdout));
+    update(st, ctx, |s| {
+        if let Some(f) = &mut s.kc_firmware {
+            // a failed check doesn't take back an update found earlier
+            f.newest = found.or(f.newest);
+            f.check = if found.is_some() { UpdateCheck::Done } else { UpdateCheck::Failed };
         }
     });
 }
@@ -2600,6 +2643,14 @@ mod tests {
         assert_eq!(battery_warn(&Level(5), Low), (Some(Critical), Critical));
         assert_eq!(battery_warn(&Level(4), Critical), (None, Critical));
         assert_eq!(battery_warn(&Level(9), Critical), (None, Critical));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_higher_firmware_is_an_update() {
+        let newer = |have, newest| KcFirmware { have, newest, check: UpdateCheck::Done }.newer();
+        assert_eq!(newer([1, 1, 2], Some([1, 1, 10])).as_deref(), Some("1.1.10"));
+        assert_eq!([newer([1, 1, 2], Some([1, 1, 2])), newer([1, 1, 2], Some([1, 0, 9])), newer([1, 1, 2], None)], [None, None, None]);
     }
 
     #[test]
