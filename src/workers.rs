@@ -3220,8 +3220,6 @@ mod tests {
         assert!(st.settings.lcd_angle == 90.0);
     }
 
-    /// Writes to the mouse that is plugged in: its last button and a DPI stage, then both back.
-    /// Quit Rig Hub first: its HID++ reads can make the flash write fail.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_switch_forgets_the_stage_read_before_it() {
@@ -3234,6 +3232,9 @@ mod tests {
         assert_eq!(st.dpi_stage, None);
     }
 
+    /// Writes to the mouse that is plugged in: its last button and a DPI stage, then both back.
+    /// Quit Rig Hub first: its HID++ reads can make the flash write fail.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "writes to a real mouse"]
     fn on_a_real_mouse() {
