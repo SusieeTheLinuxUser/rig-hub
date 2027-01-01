@@ -805,8 +805,13 @@ pub fn open() -> Result<Option<Conn>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A keyboard for the tests of the page.
+    pub fn a_live_v6() -> Live {
+        Fake::new().live()
+    }
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
 

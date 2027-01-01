@@ -300,7 +300,7 @@ impl Panel {
         let lost = lost(live);
         let preview = !live.cfg.same_lights(&live.saved);
         let text = match (live.macros_off, preview) {
-            (true, _) => "Saving the macros broke off, so none of them works. Save again.",
+            (true, _) => "Saving the macros broke off, so none of them works. Check each one in the Macros tab, then save again.",
             (_, true) => "Not saved yet. The lights are a preview.",
             _ => "Not saved yet",
         };
@@ -352,8 +352,10 @@ impl Panel {
             self.recording = None;
             self.last_edit = None;
         }
-        // not while another window has the focus: a password typed there is not for a macro
-        let watch = (self.tab == Tab::Test || (self.tab == Tab::Macros && self.recording.is_some())) && ui.input(|i| i.focused);
+        // not while another window has the focus: a password typed there is not for a macro. It may
+        // have come and gone between two frames
+        let here = ui.input(|i| i.focused && !i.events.iter().any(|e| matches!(e, Event::WindowFocused(_))));
+        let watch = (self.tab == Tab::Test || (self.tab == Tab::Macros && self.recording.is_some())) && here;
         let State { keychron, kc_watch, kc_events, .. } = st;
         let live = match keychron {
             Dev::Ok(live) => live,
@@ -377,10 +379,12 @@ impl Panel {
         if !watch {
             events.clear();
             self.held.clear();
+            *kc_watch = None; // the worker stops now, not in a second
         }
         if watch {
             if kc_watch.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) {
                 let _ = tx.send(Cmd::Watch);
+                events.clear(); // from before, nobody was looking
                 self.held.clear();
                 // coming back to a recording: the time away is not a pause
                 if let Some((_, last)) = &mut self.recording {
@@ -406,7 +410,8 @@ impl Panel {
             }
         }
 
-        let mut stop = false;
+        // leaving ends a recording: the keys of Alt+Tab would stay down in it
+        let mut stop = !here;
         card(ui, p, "", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&live.board.name).font(bold(17.0)));
@@ -1106,7 +1111,7 @@ fn new_macros(new: &Config, now: &Config) -> anyhow::Result<Vec<String>> {
 fn take(mut new: Config, live: &mut Live, backup: bool) -> anyhow::Result<(String, Config)> {
     let skipped = backup && new.without_dangerous(&live.cfg);
     new.fits(&live.cfg, live.macro_space)?;
-    let macros = if backup { Vec::new() } else { new_macros(&new, &live.cfg)? };
+    let macros = if backup { Vec::new() } else { new_macros(&new, &live.saved)? };
     let text = if skipped {
         "Loaded, except keys that would erase the keyboard. Look it over, then press Save.".into()
     } else if macros.is_empty() {
@@ -1343,6 +1348,45 @@ mod tests {
     #[test]
     fn a_recording_knows_the_mac_keys() {
         assert_eq!([0x7E00, 0x7E01, 0x7E02, 0x7E03, 0x04, 0x01, 0x5223].map(plain), [Some(0xE2), Some(0xE6), Some(0xE3), Some(0xE7), Some(4), None, None]);
+    }
+
+    /// What a recording holds after another window got the focus. `frame`: one was drawn
+    /// while it was away. `late`: back after more than the second the worker keeps reading.
+    fn recorded_after_leaving(frame: bool, late: bool) -> (bool, Vec<Step>) {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let st: Shared = Default::default();
+        lock_state(&st).keychron = Dev::Ok(via::tests::a_live_v6());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut page = Panel { tab: Tab::Macros, recording: Some((0, None)), ..Default::default() };
+        let mut draw = |focused: bool, events: Vec<Event>, keys: &[usize]| {
+            let mut s = lock_state(&st);
+            s.kc_events.extend(keys.iter().flat_map(|k| [(Instant::now(), *k, true), (Instant::now(), *k, false)]));
+            let raw = egui::RawInput { focused, events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| page.show(ui, &theme::by_name(""), &mut s, &st, &tx, &workers::Context::default()));
+            out.textures_delta.clear();
+            (page.recording.is_some(), s.kc_watch.is_some())
+        };
+        assert_eq!(draw(true, vec![], &[]), (true, true));
+        if frame {
+            assert_eq!(draw(false, vec![Event::WindowFocused(false)], &[]), (false, false));
+        }
+        if late {
+            lock_state(&st).kc_watch = Some(Instant::now() - Duration::from_secs(5)).filter(|_| !frame);
+        }
+        // typed elsewhere, then back
+        let back = if frame { vec![Event::WindowFocused(true)] } else { vec![Event::WindowFocused(false), Event::WindowFocused(true)] };
+        let (on, _) = draw(true, back, &[30, 31]);
+        draw(true, vec![], &[]);
+        let macros = lock_state(&st).keychron.ok().unwrap().cfg.macros.clone();
+        (on, via::parse_macro(&macros[0]).unwrap())
+    }
+
+    #[test]
+    fn leaving_the_window_ends_a_recording() {
+        for (frame, late) in [(true, false), (true, true), (false, false), (false, true)] {
+            assert_eq!(recorded_after_leaving(frame, late), (false, vec![]), "{frame} {late}");
+        }
     }
 
     #[test]

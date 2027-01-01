@@ -2244,7 +2244,12 @@ fn keychron(st: Shared, ctx: Context, rx: &Receiver<KeychronCmd>) {
                 let new: Vec<_> = (0..now.len()).filter(|i| now[*i] != down[*i]).map(|i| (Instant::now(), i, now[i])).collect();
                 down = now;
                 if !new.is_empty() {
-                    update(&st, &ctx, |s| s.kc_events.extend(new));
+                    update(&st, &ctx, |s| {
+                        // the page may have stopped looking during this read
+                        if s.kc_watch.is_some() {
+                            s.kc_events.extend(new);
+                        }
+                    });
                 }
                 Ok(())
             });
