@@ -365,7 +365,8 @@ impl StatusRow {
 fn kde_keys_needed(st: &State) -> bool {
     !matches!(st.keychron, Dev::Ok(_))
         || matches!(&st.xkb, Dev::Ok(o) if o.iter().any(|o| keyboard::ours(o)))
-        || matches!(&st.keyboards, Dev::Ok(all) if all.iter().any(|k| k.connected && !k.name.contains("Keychron")))
+        // a second Keychron counts too: only one of them has our card
+        || matches!(&st.keyboards, Dev::Ok(all) if all.iter().filter(|k| k.connected).count() > 1)
 }
 
 /// A square picture cut to a circle. Cut, not covered up: what lies around it stays as it is.
@@ -2817,7 +2818,8 @@ mod glyph_tests {
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
             let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
-            let shown = text.split("#[cfg(test)]").next().unwrap();
+            // up to the tests; a lone #[cfg(test)] inside a function doesn't end it
+            let shown = ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub mod "].iter().fold(text.as_str(), |t, end| t.split(end).next().unwrap());
             for line in shown.lines().filter(|l| !l.trim_start().starts_with("//")) {
                 for c in line.split(" // ").next().unwrap().chars().filter(|c| !c.is_ascii()) {
                     if !ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), c)) {

@@ -402,6 +402,9 @@ pub struct State {
     pub batteries: Vec<audio::PowerDevice>,
     pub mic: Dev<Mic>,
     pub busy: Option<&'static str>,
+    /// the mouse is being written; unlike `busy` an LCD upload can't overwrite it
+    #[cfg(target_os = "linux")]
+    pub mouse_saving: bool,
     /// an LCD image/rotation upload is queued or running. Set by the UI when it sends one,
     /// cleared by the cooler worker in the same update that stores the result, so rotation
     /// and image picking never read a stale `lcd_angle` (`busy` is shared with the mouse).
@@ -641,7 +644,7 @@ pub struct Workers {
 // `busy` is one shared field; a crashed worker's reset clears only its own marker, so a
 // headset panic can't re-enable the LCD controls mid-upload.
 const LCD_BUSY: &str = "Uploading to the LCD…";
-pub const MOUSE_BUSY: &str = "Saving to the mouse…";
+const MOUSE_BUSY: &str = "Saving to the mouse…";
 #[cfg(target_os = "linux")]
 const KEYCHRON_BUSY: &str = "Saving to the keyboard…";
 
@@ -715,6 +718,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
             s.mouse = Dev::Missing("The mouse worker crashed; restarting it.".into());
             s.dpi_stage = None; // the next mouse may not report one
             s.hid_profile = None;
+            s.mouse_saving = false;
             if s.busy == Some(MOUSE_BUSY) {
                 s.busy = None;
             }
@@ -1205,6 +1209,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             // a command is over only now that State has what the mouse has: the page compares its
             // edits with that. Only our own marker: an LCD upload may have set it meanwhile
             update(&st, &ctx, |s| {
+                s.mouse_saving = false;
                 if s.busy == Some(MOUSE_BUSY) {
                     s.busy = None;
                 }
@@ -1220,7 +1225,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
         };
         match next {
             // through ratbagd this would write the flash first, and take seconds
-            Ok(ref cmd) if switch_stage(&st, live, cmd) => {}
+            Ok(ref cmd) if switch_stage(&st, live, calib.sample.map(|s| s.0), cmd) => {}
             Ok(cmd) => {
                 let trial = lock_state(&st).mouse_trial.clone();
                 let (model, part) = match (&cmd, &trial) {
@@ -1264,7 +1269,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                         continue;
                     }
                 }
-                update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
+                update(&st, &ctx, |s| (s.busy, s.mouse_saving) = (Some(MOUSE_BUSY), true));
                 let mut edits = match (&cmd, trial) {
                     (MouseCmd::Save(_, edits, _), _) => Some(edits.clone()),
                     (MouseCmd::Undo, Some(t)) => Some(t.undo),
@@ -1402,13 +1407,15 @@ fn next_mouse_cmd(rx: &Receiver<MouseCmd>, mouse: Option<&crate::mouse::HidppDpi
 
 /// "Use now" on a stage of the profile in use, straight to the mouse. false: ratbagd has to do it.
 #[cfg(target_os = "linux")]
-fn switch_stage(st: &Shared, mouse: Option<&crate::mouse::HidppDpi>, cmd: &MouseCmd) -> bool {
+/// `profile` is the one `State` was read on.
+fn switch_stage(st: &Shared, mouse: Option<&crate::mouse::HidppDpi>, profile: Option<u16>, cmd: &MouseCmd) -> bool {
     let (Some(mouse), MouseCmd::Activate(model, stage, "Resolution")) = (mouse, cmd) else { return false };
     let index = {
         let s = lock_state(st);
         s.mouse.ok().filter(|m| m.model == *model).and_then(|m| m.stage_index(s.hid_profile, stage))
     };
-    index.is_some_and(|n| mouse.set_stage(n).is_ok())
+    // the mouse only takes a number, which means another DPI if its profile button was just pressed
+    index.is_some_and(|n| profile.is_some() && mouse.profile().ok() == profile && mouse.set_stage(n).is_ok())
 }
 
 /// KDE's own big message in the middle of the screen, the one for the volume. It also shows over

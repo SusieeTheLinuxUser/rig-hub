@@ -219,12 +219,12 @@ pub struct Mouse {
 }
 
 impl Mouse {
-    /// (profile, stage) the mouse is on, when ratbagd believes in another stage. Its next commit
+    /// (profile, stage) the mouse is on, when ratbagd believes in another one. Its next commit
     /// would put the mouse back on that one.
     pub fn stage_to_tell(&self, hid: Option<u32>, stage: Option<u8>) -> Option<(&OwnedObjectPath, &OwnedObjectPath)> {
         let (p, stage) = (self.profile_for(hid)?, stage?);
         let r = p.resolutions.iter().find(|r| r.index == u32::from(stage))?;
-        (!r.active).then_some((&p.path, &r.path))
+        (!p.active || !r.active).then_some((&p.path, &r.path))
     }
 
     /// The number the mouse itself uses for a stage of the profile in use. None: a stage of another profile.
@@ -891,6 +891,10 @@ mod tests {
             assert_eq!(m.stage_to_tell(None, Some(i)).is_some(), on != Some(i));
         }
         assert_eq!(m.stage_to_tell(None, None), None);
+        // the right stage, but of a profile ratbagd doesn't think is in use
+        let m = mouse(vec![prof(0, true, &[400, 800]), prof(1, false, &[400, 800])]);
+        let on = m.profiles[1].resolutions.iter().find(|r| r.active).map_or(0, |r| r.index as u8);
+        assert!(m.stage_to_tell(Some(1), Some(on)).is_some());
         assert_eq!(m.stage_to_tell(None, Some(9)), None);
     }
 

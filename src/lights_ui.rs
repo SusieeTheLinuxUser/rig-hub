@@ -178,8 +178,9 @@ impl Panel {
         card(ui, p, &l.name, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let own = set.own.get(&l.key).cloned();
-                let find = ui.add_enabled(own != Some(Own::LeaveAlone), egui::Button::new("Which one is it?"));
-                if find.on_hover_text("Blinks it white for a few seconds").on_disabled_hover_text("Rig Hub leaves it alone").clicked() {
+                let find = ui.add_enabled(own != Some(Own::LeaveAlone) && !l.still, egui::Button::new("Which one is it?"));
+                let why_not = if l.still { "It stores every color, so blinking would wear it out" } else { "Rig Hub leaves it alone" };
+                if find.on_hover_text("Blinks it white for a few seconds").on_disabled_hover_text(why_not).clicked() {
                     send(Cmd::Find(l.key.clone()));
                 }
                 if choice(ui, p, own.is_none(), "Like all lights") {

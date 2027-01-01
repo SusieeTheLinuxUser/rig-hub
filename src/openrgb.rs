@@ -270,6 +270,8 @@ pub struct Client {
     sock: TcpStream,
     buf: Vec<u8>,
     version: u32,
+    /// said while we waited for an answer
+    missed: Option<Event>,
 }
 
 impl Client {
@@ -279,7 +281,7 @@ impl Client {
         let Ok(sock) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else { return Ok(None) };
         sock.set_nodelay(true)?;
         sock.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let mut c = Self { sock, buf: Vec::new(), version: 0 };
+        let mut c = Self { sock, buf: Vec::new(), version: 0, missed: None };
         c.send(0, PROTOCOL, &VERSION.to_le_bytes())?;
         // the first versions of OpenRGB don't answer this at all
         let answer = c.wait(PROTOCOL, 0).context("OpenRGB doesn't answer")?;
@@ -318,7 +320,7 @@ impl Client {
         }
     }
 
-    /// The answer to a question. What the server says in between is dropped.
+    /// The answer to a question. `event` tells what the server said in between about the list.
     fn wait(&mut self, id: u32, device: u32) -> Result<Vec<u8>> {
         let end = Instant::now() + Duration::from_secs(5);
         while Instant::now() < end {
@@ -326,6 +328,8 @@ impl Client {
                 Some(p) if p.id == id && p.device == device => return Ok(p.data),
                 // no such device any more: the list just changed
                 Some(p) if p.id == ACK && p.device == device && refused(&p.data) == Some(id) => break,
+                Some(p) if p.id == DETECTION_COMPLETE => self.missed = Some(Event::Found),
+                Some(p) if p.id == LIST_UPDATED => _ = self.missed.get_or_insert(Event::List),
                 _ => {}
             }
         }
@@ -365,6 +369,9 @@ impl Client {
 
     /// What happened within `wait`; returns early when something did.
     pub fn event(&mut self, wait: Duration) -> Result<Option<Event>> {
+        if let Some(e) = self.missed.take() {
+            return Ok(Some(e));
+        }
         let end = Instant::now() + wait;
         loop {
             let Some(p) = self.recv(end.saturating_duration_since(Instant::now()))? else { return Ok(None) };

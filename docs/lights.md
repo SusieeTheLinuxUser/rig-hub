@@ -16,7 +16,8 @@ OpenRGB is only the driver: it knows about 1900 devices, and some are risky to w
 
 - `color()` is a pure function of look, time and place. The worker and the preview on the page call it with the same clock (`now()`), so they match and nothing has to be passed between them.
 - The worker sends at most 30 pictures a second, memory 12 and the mouse 16, and only when a color changed. OpenRGB keeps just the newest one per device, so a slow device can't lag behind.
-- A device whose color mode has the "saves automatically" flag would wear out its memory: no effect that changes by itself (`About::for_still`), and a new color goes out only after half a second without a change.
+- A device whose color mode has the "saves automatically" flag would wear out its memory: no effect that changes by itself (`About::for_still`), and a new color goes out only after half a second without a change. It never blinks either.
+- The list is asked for again after every change. A device that came back unchanged keeps its colors without a new write; after a new search everything is sent again.
 - After sleep the devices forgot their colors. The wall clock running ahead of ours is how the worker notices.
 - While a picture goes to the cooler's LCD its ring waits, and while the mouse is being saved its lights wait: the same USB connection. After that they get their colors again.
 
@@ -31,4 +32,4 @@ OpenRGB is only the driver: it knows about 1900 devices, and some are risky to w
 
 ## Check by hand
 
-Each device shows a rainbow; "Which one is it?" blinks the right one; quitting Rig Hub keeps the colors, "off" leaves no `openrgb` process; sleep and wake; a GIF upload to the cooler with a moving effect on its ring; DPI still shown while the mouse is animated. `cargo test the_real_lights -- --ignored` with a running server shows a rainbow for 6 s and counts refused packets.
+Each device shows a rainbow; "Which one is it?" blinks the right one; quitting Rig Hub keeps the colors, "off" ends the `openrgb` process Rig Hub started (never your own); sleep and wake; a GIF upload to the cooler with a moving effect on its ring; DPI still shown while the mouse is animated. `cargo test the_real_lights -- --ignored` with a running server shows a rainbow for 6 s and counts refused packets. It ignores your settings, "Leave it alone" too, and leaves everything turquoise: restart Rig Hub afterwards.

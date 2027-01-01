@@ -1,7 +1,7 @@
 //! All lights of the PC: our own effects, and the worker that sends them through a hidden OpenRGB.
 
 use crate::openrgb::{Client, Controller, Event, PORT, Rgb};
-use crate::workers::{Context, MOUSE_BUSY, Shared, lock_state, toast, update};
+use crate::workers::{Context, Shared, lock_state, toast, update};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -349,7 +349,8 @@ fn lights(all: &[Controller]) -> Vec<Option<Light>> {
 
 /// Every light of a device, or None when it is left alone.
 fn frame(settings: &Lights, light: &Light, leds: usize, t: f64, cpu: Option<f32>) -> Option<Vec<Rgb>> {
-    if light.untouched.is_some() {
+    // here too: a device without parts never gets to the loop
+    if light.untouched.is_some() || settings.own.get(&light.key) == Some(&Own::LeaveAlone) {
         return None;
     }
     let mut out = Vec::with_capacity(leds);
@@ -530,6 +531,7 @@ pub fn worker(st: Shared, ctx: Context, rx: &Receiver<Cmd>) {
     }
 }
 
+#[derive(Clone)]
 struct Device {
     from: Controller,
     light: Light,
@@ -538,6 +540,8 @@ struct Device {
     sent: Instant,
     /// the colors it should get, and since when
     wanted: (Vec<Rgb>, Instant),
+    /// how often OpenRGB refused our colors, and when to try again
+    refused: (u32, Instant),
 }
 
 /// A device that stores every color gets one only once it stayed the same this long: dragging in
@@ -545,6 +549,23 @@ struct Device {
 const SETTLED: Duration = Duration::from_millis(500);
 
 impl Device {
+    fn new(from: Controller, light: Light) -> Self {
+        let now = Instant::now();
+        Self { from, light, shown: None, sent: now, wanted: (Vec::new(), now), refused: (0, now) }
+    }
+
+    /// true when it is time to tell the user: after the third try, once.
+    fn refuse(&mut self, now: Instant) -> bool {
+        // the rest of what was already on its way
+        if now < self.refused.1 {
+            return false;
+        }
+        self.shown = None;
+        self.refused.0 += 1;
+        self.refused.1 = now + Duration::from_secs(if self.refused.0 < 3 { 2 } else { 60 });
+        self.refused.0 == 3
+    }
+
     fn settled(&mut self, colors: &[Rgb], now: Instant) -> bool {
         if self.wanted.0 != colors {
             self.wanted = (colors.to_vec(), now);
@@ -562,6 +583,8 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
     let mut list_at = Some(Instant::now());
     let mut find: Option<(String, Instant)> = None;
     let mut counted: Option<u32> = None;
+    // the devices were searched again, which can reset their lights
+    let mut searched = false;
     let (mut clock, mut awake) = (SystemTime::now(), Instant::now());
     loop {
         match rx.try_recv() {
@@ -586,7 +609,7 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
         }
         let (settings, cpu, uploading, mouse_busy) = {
             let s = lock_state(st);
-            (s.settings.lights.clone(), s.cpu_c, s.lcd_pending, s.busy == Some(MOUSE_BUSY))
+            (s.settings.lights.clone(), s.cpu_c, s.lcd_pending, s.mouse_saving)
         };
         if !settings.on {
             return Ok(());
@@ -597,8 +620,14 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
             let all = c.list()?;
             let found = lights(&all);
             devices = all.into_iter().zip(found)
-                .filter_map(|(from, light)| Some(Device { light: light?, from, shown: None, sent: Instant::now(), wanted: (Vec::new(), Instant::now()) }))
+                .filter_map(|(from, light)| {
+                    let new = Device::new(from, light?);
+                    // the same as before keeps its colors: some devices store each write
+                    let old = devices.iter().position(|d| !searched && d.from == new.from);
+                    Some(old.map_or(new.clone(), |i| Device { light: new.light, ..devices[i].clone() }))
+                })
                 .collect();
+            searched = false;
             // still searching: an empty list would read as "no lights"
             if !devices.is_empty() || awake.elapsed() > Duration::from_secs(20) {
                 let all = devices.iter().map(|d| d.light.clone()).collect();
@@ -623,6 +652,9 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
         let t = now();
         for d in &mut devices {
             // the same cable carries the picture for the screen, or the mouse's settings
+            if Instant::now() < d.refused.1 {
+                continue;
+            }
             if (uploading && d.from.name.contains("Kraken")) || (mouse_busy && d.from.kind == MOUSE) {
                 d.shown = None; // and it may have reset the lights
                 continue;
@@ -631,8 +663,8 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
                 d.shown = None;
                 continue;
             };
-            if let Some((_, since)) = find.as_ref().filter(|(key, _)| *key == d.light.key) {
-                let lit = since.elapsed().as_millis() / if d.light.still { 1000 } else { 400 } % 2 == 0;
+            if let Some((_, since)) = find.as_ref().filter(|(key, _)| *key == d.light.key && !d.light.still) {
+                let lit = since.elapsed().as_millis() / 400 % 2 == 0;
                 colors.fill(if lit { [255; 3] } else { [0; 3] });
             }
             if !d.settled(&colors, Instant::now()) || colors.is_empty() || d.shown.as_ref() == Some(&colors) {
@@ -657,12 +689,21 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
         let end = Instant::now() + TICK;
         while let Some(e) = c.event(end.saturating_duration_since(Instant::now()))? {
             match e {
-                Event::List | Event::Found => list_at = Some(Instant::now() + Duration::from_millis(300)),
+                Event::List | Event::Found => {
+                    searched |= e == Event::Found;
+                    list_at = Some(Instant::now() + Duration::from_millis(300));
+                }
                 Event::Refused(id) if counted == Some(id) => {
                     counted = None;
                     toast(st, ctx, "OpenRGB refused that number of lights.", true);
                 }
-                Event::Refused(_) => {}
+                Event::Refused(id) => {
+                    if let Some(d) = devices.iter_mut().find(|d| d.from.id == id)
+                        && d.refuse(Instant::now())
+                    {
+                        toast(st, ctx, format!("{} doesn't take the colors.", d.light.name), true);
+                    }
+                }
             }
             if Instant::now() >= end {
                 break;
@@ -711,7 +752,25 @@ mod tests {
         let part = Part { name: String::new(), leds: 2, connected: 2, count: None, x: None };
         let light = Light { key: "k".into(), name: String::new(), model: String::new(), icon: "", parts: vec![part], untouched: None, still };
         let from = Controller { id: 0, kind: 0, name: String::new(), serial: String::new(), location: String::new(), zones: vec![], leds: 2, direct: None };
-        Device { from, light, shown: None, sent: Instant::now(), wanted: (Vec::new(), Instant::now()) }
+        Device::new(from, light)
+    }
+
+    #[test]
+    fn a_device_that_refuses_is_reported_once() {
+        let mut d = a_device(false);
+        let t = Instant::now();
+        // 30 times a second for 3 minutes
+        let told = (0..5400).filter(|i| d.refuse(t + Duration::from_millis(33) * *i)).count();
+        assert_eq!((told, d.shown), (1, None));
+        assert!(d.refused.0 < 8);
+    }
+
+    #[test]
+    fn a_device_without_parts_can_be_left_alone() {
+        let mut light = a_device(false).light;
+        light.parts.clear();
+        let own = [(light.key.clone(), Own::LeaveAlone)].into();
+        assert_eq!(frame(&Lights { own, ..Default::default() }, &light, 3, 0.0, None), None);
     }
 
     #[test]
@@ -863,7 +922,7 @@ mod tests {
     fn the_real_lights() {
         let mut c = Client::connect(PORT).unwrap().expect("no server");
         let all = c.list().unwrap();
-        let mine: Vec<_> = all.iter().zip(lights(&all)).filter_map(|(c, l)| Some((c, l?))).filter(|(_, l)| l.untouched.is_none()).collect();
+        let mine: Vec<_> = all.iter().zip(lights(&all)).filter_map(|(c, l)| Some((c, l?))).filter(|(_, l)| l.untouched.is_none() && !l.still).collect();
         for (d, _) in &mine {
             c.take_over(d.id, d.direct.as_ref().unwrap()).unwrap();
         }
