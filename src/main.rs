@@ -1561,6 +1561,14 @@ impl App {
             {
                 open_url(&format!("{REPO}/releases/latest"));
             }
+            #[cfg(target_os = "linux")]
+            if let Some(v) = st.kc_firmware.as_ref().and_then(|f| f.newer())
+                && ui.small_button(format!("⬆  Keyboard firmware {v}")).on_hover_text("Shows what it is and how to update").clicked()
+            {
+                self.page = Page::Keyboard;
+                self.mouse.stop_recording();
+                self.keychron.show_firmware();
+            }
             if let Some(h) = st.headset.ok() {
                 let text = match h.battery {
                     audio::Battery::Level(n) => format!("🎧 {n}%"),

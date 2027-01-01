@@ -17,6 +17,9 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
   Windows side and their Fn layers, and the knob too. Also lights, a color per key, zones, macros with
   recording, snap click, debounce, sleep times and a key test. It is saved in the keyboard when you
   press Save, with a warning before you lose a key like Esc or Enter.
+- Keychron: Rig Hub tells you when a newer keyboard firmware is out. It never installs it: a guide with
+  warnings shows how to do it on Keychron's site, at your own risk. The page also says clearly that
+  changes need the USB cable.
 - Mouse page: click a button in the picture to change what it does, right there. The pictures are
   built in now, so Piper isn't needed.
 - Mouse page: nothing is sent to the mouse until you press Save, and "Throw away" drops your

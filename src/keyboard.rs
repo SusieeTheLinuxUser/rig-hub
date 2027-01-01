@@ -86,7 +86,7 @@ impl<'a> Node<'a> {
     fn link(&self) -> &'static str {
         let name = self.name.to_lowercase();
         match self.bus {
-            3 if self.paired() || ["receiver", "transceiver", "dongle", "2.4g"].iter().any(|w| name.contains(w)) => "Wireless receiver",
+            3 if self.paired() || ["receiver", "transceiver", "dongle", "2.4g", "keychron link"].iter().any(|w| name.contains(w)) => "Wireless receiver",
             3 => "USB",
             5 => "Bluetooth",
             0x11 => "Built-in or PS/2",
@@ -446,6 +446,7 @@ mod tests {
             node("0003", "Logitech MX Master 3", "usb-0000:00:14.0-1/input2:3", "/devices/c", "4082-3", BOTH),
             node("0003", "Logitech MX Keys", "usb-0000:00:14.0-1/input2:4", "/devices/d", "408a-4", BOTH),
             node("0003", "Telink Wireless Receiver", "usb-0000:00:14.0-3/input0", "/devices/e", "", FULL),
+            node("0003", "Keychron Keychron Link", "usb-0000:00:14.0-4/input0", "/devices/f", "", FULL),
             // both carry the adapter's address in Phys, only Uniq tells them apart
             node("0005", "MX Master 3", "a0:b1:c2:d3:e4:f5", hid, "11:22:33:44:55:66", MOUSE),
             node("0005", "Keychron K2", "a0:b1:c2:d3:e4:f5", hid, "aa:bb:cc:dd:ee:ff", FULL),
@@ -457,6 +458,7 @@ mod tests {
                 ("Logitech K270".to_string(), "Wireless receiver"),
                 ("Logitech MX Keys".to_string(), "Wireless receiver"),
                 ("Telink Wireless Receiver".to_string(), "Wireless receiver"),
+                ("Keychron Link".to_string(), "Wireless receiver"),
                 ("Keychron K2".to_string(), "Bluetooth"),
             ]
         );
