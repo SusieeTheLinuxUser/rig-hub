@@ -376,9 +376,21 @@ fn terminate(pid: u32) {
     let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).stderr(Stdio::null()).status();
 }
 
-/// Stop the OpenRGB we started. It gets time to end by itself: some devices only go back to
-/// normal when it says goodbye to them.
+/// Stop our OpenRGB, also one from before Rig Hub's last restart. Only for "off": without it a
+/// mouse or a cooler goes back to its own rainbow, so quitting Rig Hub leaves it running.
+/// It gets time to end by itself: some devices only go back to normal when it says goodbye.
 pub fn stop() {
+    end_child();
+    let old = ours();
+    old.iter().copied().for_each(terminate);
+    let end = Instant::now() + Duration::from_secs(5);
+    while !old.is_empty() && !ours().is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Only the one this run started.
+pub fn end_child() {
     let Some(mut child) = CHILD.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     terminate(child.id());
     for _ in 0..50 {
@@ -402,14 +414,30 @@ fn running() -> Vec<u32> {
         .collect()
 }
 
+const ARGS: [&str; 2] = ["--server", "--noautoconnect"];
+
+/// Is this the command line of an OpenRGB that Rig Hub started, now or before its last restart?
+fn is_ours(cmdline: &[u8]) -> bool {
+    let mut words = cmdline.split(|b| *b == 0).filter(|w| !w.is_empty()).skip(1);
+    ARGS.iter().all(|a| words.next() == Some(a.as_bytes())) && words.next().is_none()
+}
+
+fn ours() -> Vec<u32> {
+    running().into_iter().filter(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| is_ours(&c))).collect()
+}
+
 fn start() -> std::io::Result<Child> {
-    let run = |c: &mut Command| c.args(["--server", "--noautoconnect"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let run = |c: &mut Command| c.args(ARGS).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let installed = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("openrgb").is_file()));
     if !installed {
         return Err(std::io::ErrorKind::NotFound.into());
     }
-    // it ends with us, even if we crash
-    run(Command::new("setpriv").args(["--pdeathsig", "TERM", "openrgb"])).or_else(|_| run(&mut Command::new("openrgb")))
+    // it stays when we quit (see `stop`), so it can't live in our systemd unit, which ends with us
+    let systemd = std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| std::path::Path::new(&d).join("systemd/private").exists());
+    if systemd && let Ok(child) = run(Command::new("systemd-run").args(["--user", "--scope", "--quiet", "--collect", "openrgb"])) {
+        return Ok(child);
+    }
+    run(&mut Command::new("openrgb"))
 }
 
 enum Connected {
@@ -560,6 +588,7 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
         for d in &mut devices {
             // the same cable carries the picture for the screen, or the mouse's settings
             if (uploading && d.from.name.contains("Kraken")) || (mouse_busy && d.from.kind == MOUSE) {
+                d.shown = None; // and it may have reset the lights
                 continue;
             }
             let Some(mut colors) = frame(&settings, &d.light, d.from.leds, t, cpu) else {
@@ -608,6 +637,16 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_our_own_openrgb_is_stopped() {
+        let ours = |c: &str| super::is_ours(c.replace(' ', "\0").as_bytes());
+        assert!(ours("openrgb --server --noautoconnect "));
+        assert!(ours("/usr/bin/openrgb --server --noautoconnect"));
+        for other in ["", "openrgb", "openrgb --server", "openrgb --server --noautoconnect --profile Blue", "openrgb --startminimized"] {
+            assert!(!ours(other), "{other}");
+        }
+    }
+
     use super::*;
 
     fn look(effect: Effect) -> Look {

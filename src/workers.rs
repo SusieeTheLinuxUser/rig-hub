@@ -1151,6 +1151,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
     // the HID++ calibration pair (sample, device, resolved profile); resolved is mirrored
     // into State.hid_profile on every change for the UI
     let mut calib = HidCalib { resolved: lock_state(&st).hid_profile, ..Default::default() };
+    let mut osd = Osd::default();
     let mut popup: Option<notify_rust::NotificationHandle> = None;
     let mut reload = true;
     // look again now and then while missing (ratbagd started later, mouse plugged in or back from an unplug)
@@ -1200,11 +1201,16 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             });
         }
 
+        // Commit() answers before the flash is written, and a read in between can make that
+        // write fail (seen on a G502 HERO): leave the mouse alone until the second reload
+        let live = hidpp.as_ref().filter(|_| recheck_at.is_none());
         let next = match trial_over(&st, Instant::now()) {
             Some(undo) => Ok(undo),
-            None => rx.recv_timeout(Duration::from_millis(400)),
+            None => next_mouse_cmd(rx, live),
         };
         match next {
+            // through ratbagd this would write the flash first, and take seconds
+            Ok(ref cmd) if switch_stage(&st, live, cmd) => {}
             Ok(cmd) => {
                 let trial = lock_state(&st).mouse_trial.clone();
                 let (model, part) = match (&cmd, &trial) {
@@ -1299,12 +1305,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
         }
 
         // live DPI tracking: catches the mouse's own DPI buttons
-        let Some(h) = &hidpp else { continue };
-        // Commit() answers before the flash is written, and a read in between can make that
-        // write fail (seen on a G502 HERO): leave the mouse alone until the second reload
-        if recheck_at.is_some() {
-            continue;
-        }
+        let Some(h) = hidpp.as_ref().filter(|_| recheck_at.is_none()) else { continue };
         let now = match (h.profile(), h.stage()) {
             (Ok(p), Ok(s)) => {
                 hidpp_read_fails = 0;
@@ -1331,11 +1332,8 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
         // previously RESOLVED index (not ratbagd's stale active one), so a second hardware
         // switch moves from the first switch's result, not from the same stale profile again.
         let (profile_changed, stage_changed) = on_reading(&st, &ctx, &mut calib, now);
-        if profile_changed {
-            reload = true;
-            continue;
-        }
-        if !stage_changed || !lock_state(&st).settings.notify_dpi {
+        reload |= profile_changed;
+        if !(stage_changed || profile_changed) || !lock_state(&st).settings.notify_dpi {
             continue;
         }
         let dpi = {
@@ -1348,6 +1346,9 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             })
         };
         let body = dpi.unwrap_or_else(|| format!("Stage {}", now.1 + 1));
+        if osd.show("input-mouse", &body) {
+            continue;
+        }
         // reuse one notification so fast clicking doesn't stack a pile of them
         match &mut popup {
             Some(n) => {
@@ -1366,6 +1367,66 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     .ok();
             }
         }
+    }
+}
+
+/// The next command, or Timeout when it is time to look at the mouse: at once when it says that
+/// something changed, and every 300 ms for mice that say nothing.
+#[cfg(target_os = "linux")]
+fn next_mouse_cmd(rx: &Receiver<MouseCmd>, mouse: Option<&crate::mouse::HidppDpi>) -> Result<MouseCmd, RecvTimeoutError> {
+    let Some(mouse) = mouse else { return rx.recv_timeout(Duration::from_millis(400)) };
+    for _ in 0..3 {
+        match rx.try_recv() {
+            Ok(cmd) => return Ok(cmd),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        if mouse.changed(Duration::from_millis(100)) {
+            break;
+        }
+    }
+    Err(RecvTimeoutError::Timeout)
+}
+
+/// "Use now" on a stage of the profile in use, straight to the mouse. false: ratbagd has to do it.
+#[cfg(target_os = "linux")]
+fn switch_stage(st: &Shared, mouse: Option<&crate::mouse::HidppDpi>, cmd: &MouseCmd) -> bool {
+    let (Some(mouse), MouseCmd::Activate(model, stage, "Resolution")) = (mouse, cmd) else { return false };
+    let index = {
+        let s = lock_state(st);
+        s.mouse.ok().filter(|m| m.model == *model).and_then(|m| m.stage_index(s.hid_profile, stage))
+    };
+    index.is_some_and(|n| mouse.set_stage(n).is_ok())
+}
+
+/// KDE's own big message in the middle of the screen, the one for the volume. It also shows over
+/// games, replaces the one before and goes away by itself.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Osd(Option<zbus::Connection>);
+
+#[cfg(target_os = "linux")]
+impl Osd {
+    /// false: not on KDE, or Plasma didn't take it.
+    fn show(&mut self, icon: &str, text: &str) -> bool {
+        if !std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().contains("KDE") {
+            return false;
+        }
+        let old = self.0.take();
+        let shown = crate::mouse::zbus_timeout(
+            Duration::from_secs(1),
+            async {
+                let bus = match old {
+                    Some(bus) => bus,
+                    None => zbus::Connection::session().await?,
+                };
+                bus.call_method(Some("org.kde.plasmashell"), "/org/kde/osdService", Some("org.kde.osdService"), "showText", &(icon, text)).await?;
+                Ok(bus)
+            },
+            "KDE on-screen message",
+        );
+        self.0 = shown.ok();
+        self.0.is_some()
     }
 }
 

@@ -60,7 +60,7 @@ impl Panel {
         let set = &mut st.settings.lights;
 
         card(ui, p, "", |ui| {
-            if toggle(ui, p, &mut set.on, "Control my lights with Rig Hub", "Uses OpenRGB in the background, without its window. Switched off, the lights keep the last colors until something else changes them.") {
+            if toggle(ui, p, &mut set.on, "Control my lights with Rig Hub", "Uses OpenRGB in the background, without its window. Your colors stay when you quit Rig Hub. Switched off, some devices go back to their own lights, often a rainbow.") {
                 send(Cmd::Wake);
             }
         });

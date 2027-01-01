@@ -8,6 +8,7 @@ Code: `src/keyboard.rs`, the `keyboard` worker in `src/workers.rs`. Linux only; 
 - Don't grab input devices, write own XKB files or need a root daemon. A hang or a broken file there means a keyboard that doesn't type. PR #75, which added the page, compares the ways.
 - KWin reloads the file live: on `--notify` since Plasma 6.5, before that only on the D-Bus signal that `tell_kwin` sends. Tried on 6.8.4 and 6.3.6.
 - The first change also sets `ResetOldOptions=true`. Without it KDE ignores its own list and uses the environment's `XKB_DEFAULT_OPTIONS`, so `options()` reads those then.
+- The card is hidden while the only keyboard is a Keychron we can edit, because its own page does the same (`kde_keys_needed`). It always shows while one of the options is on, so undoing never depends on us recognizing a keyboard.
 - KDE's tool drops comments, so the file from before the first change is kept as `~/.config/rig-hub/kxkbrc.before-rig-hub`.
 - The test that writes and undoes runs KDE's real tools on a temp folder. It skips itself where they are missing, so also in CI.
 

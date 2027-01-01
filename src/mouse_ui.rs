@@ -218,7 +218,8 @@ impl Panel {
                         // is ratbagd's active one; with the HID++-selected profile shown, the
                         // commit would still succeed but the stage would not change — so only
                         // offer "Use now" when both profiles agree
-                        let enabled = active_idx == Some(prof.index);
+                        // (the mouse itself is asked when it speaks HID++, and it knows its profile)
+                        let enabled = stage.is_some() || active_idx == Some(prof.index);
                         if use_now_button(ui, enabled, "Activate this profile first (click its number in the picker) — a DPI stage can only be activated on the active profile.").clicked() {
                             let _ = tx.send(MouseCmd::Activate(m.model.clone(), r.path.clone(), "Resolution"));
                         }

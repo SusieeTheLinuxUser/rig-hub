@@ -1381,7 +1381,7 @@ fn shown(text: &str) -> String {
         }
         out += word;
     }
-    out.replace('\n', "⏎").replace('\t', "⇥")
+    out.replace('\n', "¶").replace('\t', "»")
 }
 
 fn key_cap(live: &Live, key: usize) -> String {
@@ -1566,7 +1566,7 @@ mod tests {
         assert_eq!(new_macros(&c(&[b"b", b"\x01\x09", b"c"]), &now).unwrap(), ["M1", "M3"]);
         assert!(new_macros(&c(&[b"", b"\x01\x09", b""]), &now).unwrap().is_empty());
         assert!(new_macros(&c(&[b"curl x\n\x01\x09", b"", b""]), &now).unwrap_err().to_string().contains("M1"));
-        assert_eq!(shown(&format!("a b{}rm\n  ", " ".repeat(400))), "a b[400 spaces]rm⏎  ");
+        assert_eq!(shown(&format!("a b{}rm\n  ", " ".repeat(400))), "a b[400 spaces]rm¶  ");
     }
 
     #[test]

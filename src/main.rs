@@ -360,6 +360,25 @@ impl StatusRow {
 }
 
 /// Every reading there is, shown or not.
+/// KDE's key changes next to a Keychron's own are two ways to do the same. So only with another
+/// keyboard, or while one of them is on: it changes the Keychron too and has to be found.
+fn kde_keys_needed(st: &State) -> bool {
+    !matches!(st.keychron, Dev::Ok(_))
+        || matches!(&st.xkb, Dev::Ok(o) if o.iter().any(|o| keyboard::ours(o)))
+        || matches!(&st.keyboards, Dev::Ok(all) if all.iter().any(|k| k.connected && !k.name.contains("Keychron")))
+}
+
+/// A square picture cut to a circle. Cut, not covered up: what lies around it stays as it is.
+fn round_picture(tex: egui::TextureId, c: Pos2, r: f32) -> egui::Mesh {
+    const N: u32 = 128;
+    let mut mesh = egui::Mesh::with_texture(tex);
+    let mut add = |d: egui::Vec2| mesh.vertices.push(egui::epaint::Vertex { pos: c + d * r, uv: (d * 0.5 + vec2(0.5, 0.5)).to_pos2(), color: Color32::WHITE });
+    add(egui::Vec2::ZERO);
+    (0..N).for_each(|i| add(egui::Vec2::angled(i as f32 / N as f32 * std::f32::consts::TAU)));
+    (0..N).for_each(|i| mesh.add_triangle(0, 1 + i, 1 + (i + 1) % N));
+    mesh
+}
+
 fn status_rows(st: &State) -> Vec<StatusRow> {
     let row = |key: &str, label: &str, value: String, battery| StatusRow { key: key.into(), label: label.into(), value, battery };
     let headset = match &st.headset {
@@ -386,7 +405,7 @@ fn status_rows(st: &State) -> Vec<StatusRow> {
     let or_dash = |v: Option<String>| v.unwrap_or_else(|| "–".into());
     // an unreadable hwmon file is unknown ("–"), not a fake 0.0 °C / 0 rpm
     rows.push(row("liquid", "💧 Liquid", or_dash(status.and_then(|s| s.liquid_c).map(|t| format!("{t:.1} °C"))), false));
-    rows.push(row("cpu", "🌡 CPU", or_dash(st.cpu_c.map(|c| format!("{c:.0} °C"))), false));
+    rows.push(row("cpu", "🖥 CPU", or_dash(st.cpu_c.map(|c| format!("{c:.0} °C"))), false));
     rows.push(row("pump", "🌀 Pump", or_dash(status.and_then(|s| s.pump_rpm).map(|r| format!("{r} rpm"))), false));
     rows.push(row("fans", "🌀 Fans", or_dash(status.and_then(|s| s.fan_rpm).map(|r| format!("{r} rpm"))), false));
     rows.push(row("mouse", "🖱 Mouse", or_dash(current_dpi(st).map(|d| format!("{d} DPI"))), false));
@@ -1132,8 +1151,6 @@ impl App {
             save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
             #[cfg(target_os = "linux")]
             self.end_trial();
-            #[cfg(target_os = "linux")]
-            lights::stop();
             std::process::exit(0);
         }
         id.as_ref() == t.map(|t| t.show.id())
@@ -1347,7 +1364,7 @@ impl eframe::App for App {
                     match image::save_buffer(&path, &rgba, img.width() as u32, img.height() as u32, image::ColorType::Rgba8) {
                         Ok(()) => {
                             #[cfg(target_os = "linux")]
-                            lights::stop();
+                            lights::end_child();
                             std::process::exit(0)
                         }
                         Err(e) => {
@@ -1952,9 +1969,7 @@ impl App {
                 }
                 match &self.preview.as_ref().unwrap().2 {
                     Some(tex) => {
-                        painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                        // mask the square corners down to the round screen
-                        painter.circle_stroke(c, r * 1.21, Stroke::new(r * 0.42, p.surface));
+                        painter.add(round_picture(tex.id(), c, r));
                     }
                     None => {
                         painter.text(c, Align2::CENTER_CENTER, "can't open file", FontId::proportional(14.0), p.bad);
@@ -2166,7 +2181,9 @@ impl App {
         });
 
         self.keychron.show(ui, p, st, &self.st, &self.w.keychron, &self.repaint);
-        self.change_keys(ui, p, st);
+        if kde_keys_needed(st) {
+            self.change_keys(ui, p, st);
+        }
         self.keychron.bar(ui, p, st, &self.w.keychron);
     }
 
@@ -2611,7 +2628,7 @@ impl App {
                 }
             }
             toggle(ui, p, &mut s.close_to_tray, "Keep running in the tray when closed", "Your batteries stay one click away in the system tray.");
-            toggle(ui, p, &mut s.notify_dpi, "Notify when DPI changes", "Pop up the new DPI when you press the DPI buttons on your mouse.");
+            toggle(ui, p, &mut s.notify_dpi, "Show the DPI when it changes", "On the screen for a moment, also over games.");
             toggle(ui, p, &mut s.notify_battery, "Warn when headset battery is low", "At 15%, and again at 5%.");
         });
         #[cfg(target_os = "linux")]
@@ -2781,12 +2798,34 @@ fn main() -> eframe::Result {
                 Some(app) if app.closes_to_tray() => app.wait_in_tray(),
                 Some(app) => {
                     app.end_trial();
-                    lights::stop();
                     return Ok(());
                 }
                 None => return Ok(()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod glyph_tests {
+    /// Every sign in our texts must be in egui's own fonts, or it shows as an empty box.
+    #[test]
+    fn no_empty_boxes() {
+        let mut missing = std::collections::BTreeSet::new();
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            let shown = text.split("#[cfg(test)]").next().unwrap();
+            for line in shown.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for c in line.split(" // ").next().unwrap().chars().filter(|c| !c.is_ascii()) {
+                    if !ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), c)) {
+                        missing.insert((c, line.trim().to_string()));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
     }
 }
 
@@ -3238,7 +3277,7 @@ mod status_tests {
         assert!(values.contains(&("🎧 Headset".into(), "42%".into())));
         assert!(values.contains(&("🔋 G305".into(), "57% ⚡".into())));
         assert!(values.contains(&("💧 Liquid".into(), "31.2 °C".into())));
-        assert!(values.contains(&("🌡 CPU".into(), "63 °C".into())));
+        assert!(values.contains(&("🖥 CPU".into(), "63 °C".into())));
         assert!(values.contains(&("🌀 Pump".into(), "2100 rpm".into())));
         assert!(values.contains(&("🌀 Fans".into(), "900 rpm".into())));
     }
@@ -3249,25 +3288,25 @@ mod status_tests {
         let mut st = state();
         assert_eq!(labels(&st), ["🎧 Headset", "🔋 G305"]);
         st.settings.tray_rows = [("cpu".into(), true), ("battery:G305".into(), false)].into();
-        assert_eq!(labels(&st), ["🎧 Headset", "🌡 CPU"]);
+        assert_eq!(labels(&st), ["🎧 Headset", "🖥 CPU"]);
         // of two of the same model, only the one that was switched off goes
         let pad = |serial: &str| audio::PowerDevice { name: "Pad".into(), level: "50%".into(), charging: false, serial: serial.into() };
         st.batteries = vec![pad("a"), pad("b")];
         st.settings.tray_rows.insert("battery:a".into(), false);
-        assert_eq!(labels(&st), ["🎧 Headset", "🔋 Pad", "🌡 CPU"]);
+        assert_eq!(labels(&st), ["🎧 Headset", "🔋 Pad", "🖥 CPU"]);
         st.batteries.clear();
         // no headset, or one without a battery: nothing to say about it
         st.headset = Dev::Missing("gone".into());
-        assert_eq!(labels(&st), ["🌡 CPU"]);
+        assert_eq!(labels(&st), ["🖥 CPU"]);
         st.headset = Dev::Ok(audio::Headset { battery: audio::Battery::Absent, ..Default::default() });
-        assert_eq!(labels(&st), ["🌡 CPU"]);
+        assert_eq!(labels(&st), ["🖥 CPU"]);
     }
 
     #[test]
     fn rows_fall_back_to_dashes_when_nothing_is_read() {
         let rows = status_rows(&State::default());
         let values: Vec<&str> = rows.iter().map(|r| (r.label.as_str(), r.value.as_str()))
-            .filter(|(l, _)| *l == "💧 Liquid" || *l == "🌡 CPU" || *l == "🌀 Pump" || *l == "🌀 Fans" || *l == "🖱 Mouse")
+            .filter(|(l, _)| *l == "💧 Liquid" || *l == "🖥 CPU" || *l == "🌀 Pump" || *l == "🌀 Fans" || *l == "🖱 Mouse")
             .map(|(_, v)| v)
             .collect();
         assert_eq!(values, ["–", "–", "–", "–", "–"]);

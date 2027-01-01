@@ -219,6 +219,11 @@ pub struct Mouse {
 }
 
 impl Mouse {
+    /// The number the mouse itself uses for a stage of the profile in use. None: a stage of another profile.
+    pub fn stage_index(&self, hid: Option<u32>, stage: &OwnedObjectPath) -> Option<u8> {
+        self.profile_for(hid)?.resolutions.iter().find(|r| r.path == *stage)?.index.try_into().ok()
+    }
+
     pub fn active(&self) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.active)
     }
@@ -648,6 +653,18 @@ impl HidppDpi {
     pub fn stage(&self) -> Result<u8> {
         Ok(self.request(self.feature, 0x0B, &[])?[4])
     }
+
+    /// Switch to a stage at once, like the mouse's own DPI buttons. Nothing is written to its memory.
+    pub fn set_stage(&self, index: u8) -> Result<()> {
+        self.request(self.feature, 0x0C, &[index]).map(|_| ())
+    }
+
+    /// Wait until the mouse says by itself that its profile or stage changed. A failed read counts
+    /// as a change: the next question finds out what is wrong.
+    pub fn changed(&self, wait: Duration) -> bool {
+        let mut buf = [0u8; 20];
+        self.dev.read_timeout(&mut buf, wait.as_millis() as i32).map_or(true, |n| news(&buf[..n], self.feature))
+    }
 }
 
 impl HidppDpi {
@@ -679,6 +696,11 @@ fn reply(r: &[u8], feature: u8) -> Option<std::result::Result<(), u8>> {
         0x8F | 0xFF => (r.len() >= 6 && r[3] == feature && r[4] & 0x0F == SWID).then(|| Err(r[5])),
         f => (f == feature && r[3] & 0x0F == SWID).then_some(Ok(())),
     }
+}
+
+/// A report nobody asked for (software id 0) from `feature`.
+fn news(r: &[u8], feature: u8) -> bool {
+    matches!(r, [0x10 | 0x11, 0xFF, f, id, ..] if *f == feature && id & 0x0F == 0)
 }
 
 /// The closest value ratbagd takes: it drops one it doesn't list, without an error.
@@ -836,6 +858,28 @@ mod tests {
         assert!(usb_ids("").is_err()); // empty
         assert!(usb_ids("usb:zz:c08b:0").is_err()); // not hex
         assert!(usb_ids("usb:046d").is_err()); // no pid
+    }
+
+    #[test]
+    #[ignore = "switches the DPI of a real G502 HERO and back"]
+    fn the_real_stage_switches_at_once() {
+        let m = HidppDpi::open(&HidApi::new().unwrap(), "usb:046d:c08b:0").unwrap();
+        let old = m.stage().unwrap();
+        let other = u8::from(old == 0);
+        for to in [other, old] {
+            let t = Instant::now();
+            m.set_stage(to).unwrap();
+            println!("stage {to}: {} ms, says so by itself: {}", t.elapsed().as_millis(), m.changed(Duration::from_millis(300)));
+            assert_eq!(m.stage().unwrap(), to);
+        }
+    }
+
+    #[test]
+    fn only_news_from_the_right_feature_counts() {
+        assert!(news(&[0x11, 0xFF, 0x0C, 0x10, 2], 0x0C));
+        assert!(!news(&[0x11, 0xFF, 0x0C, 0xBA, 2], 0x0C), "an answer to our question");
+        assert!(!news(&[0x11, 0xFF, 0x0D, 0x10, 2], 0x0C));
+        assert!(!news(&[], 0x0C));
     }
 
     #[test]
