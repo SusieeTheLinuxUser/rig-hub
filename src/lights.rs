@@ -432,18 +432,19 @@ fn running() -> Vec<u32> {
 /// Before 1.0 it listens to the whole network without the address.
 const ARGS: [&str; 4] = ["--server", "--server-host", "127.0.0.1", "--noautoconnect"];
 
-/// Is this the command line of an OpenRGB that Rig Hub started, now or before its last restart?
-fn is_ours(cmdline: &[u8]) -> bool {
-    let mut words = cmdline.split(|b| *b == 0).filter(|w| !w.is_empty()).skip(1);
-    ARGS.iter().all(|a| words.next() == Some(a.as_bytes())) && words.next().is_none()
+/// Marks an OpenRGB as ours, for after Rig Hub's next restart too.
+const MARK: (&str, &str) = ("RIG_HUB_LIGHTS", "1");
+
+fn is_ours(environ: &[u8]) -> bool {
+    environ.split(|b| *b == 0).any(|v| v == format!("{}={}", MARK.0, MARK.1).as_bytes())
 }
 
 fn ours() -> Vec<u32> {
-    running().into_iter().filter(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| is_ours(&c))).collect()
+    running().into_iter().filter(|pid| std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|e| is_ours(&e))).collect()
 }
 
 fn start() -> std::io::Result<Child> {
-    let run = |c: &mut Command| c.args(ARGS).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let run = |c: &mut Command| c.args(ARGS).env(MARK.0, MARK.1).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let installed = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("openrgb").is_file()));
     if !installed {
         return Err(std::io::ErrorKind::NotFound.into());
@@ -670,12 +671,9 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
 mod tests {
     #[test]
     fn only_our_own_openrgb_is_stopped() {
-        let ours = |c: &str| super::is_ours(c.replace(' ', "\0").as_bytes());
-        assert!(ours("openrgb --server --server-host 127.0.0.1 --noautoconnect "));
-        assert!(ours("/usr/bin/openrgb --server --server-host 127.0.0.1 --noautoconnect"));
-        for other in ["", "openrgb", "openrgb --server", "openrgb --server --server-host 127.0.0.1 --noautoconnect --profile Blue", "openrgb --startminimized"] {
-            assert!(!ours(other), "{other}");
-        }
+        assert!(super::is_ours(b"HOME=/home/a\0RIG_HUB_LIGHTS=1\0LANG=C\0"));
+        assert!(!super::is_ours(b"HOME=/home/a\0MY_RIG_HUB_LIGHTS=1\0"));
+        assert!(!super::is_ours(b""));
     }
 
     use super::*;

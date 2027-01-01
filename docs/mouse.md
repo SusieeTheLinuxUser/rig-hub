@@ -15,6 +15,7 @@ HID++ is Logitech's own USB protocol. Rig Hub reads the live DPI stage and profi
 - Clicking a profile number always sends the activation, also for the one already shown. That is how ratbagd is brought back in line after a switch on the mouse.
 - No HID++ for 3 s after a commit (`recheck_at`): ratbagd answers before it writes the flash, and a read in between can make the write fail without a word.
 - "Use now" on a stage of the profile in use goes straight to the mouse over HID++ (`switch_stage`), like its own DPI buttons. ratbagd would write the flash first, and the page would stand still for those 3 s. ratbagd does it for mice without HID++.
+- A commit puts the mouse on the stage ratbagd knows. So `save_mouse` tells it the real one first (`Mouse::stage_to_tell`), or saving would change the DPI.
 - The worker waits on the mouse's own "something changed" reports, and asks every 300 ms for mice that send none. A new DPI shows through Plasma's on-screen message (`Osd`), elsewhere as a notification.
 - "Use now": read the click from the button's own response (`use_now_button`). The scope around it only senses hover.
 

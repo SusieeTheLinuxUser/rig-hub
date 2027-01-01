@@ -219,6 +219,14 @@ pub struct Mouse {
 }
 
 impl Mouse {
+    /// (profile, stage) the mouse is on, when ratbagd believes in another stage. Its next commit
+    /// would put the mouse back on that one.
+    pub fn stage_to_tell(&self, hid: Option<u32>, stage: Option<u8>) -> Option<(&OwnedObjectPath, &OwnedObjectPath)> {
+        let (p, stage) = (self.profile_for(hid)?, stage?);
+        let r = p.resolutions.iter().find(|r| r.index == u32::from(stage))?;
+        (!r.active).then_some((&p.path, &r.path))
+    }
+
     /// The number the mouse itself uses for a stage of the profile in use. None: a stage of another profile.
     pub fn stage_index(&self, hid: Option<u32>, stage: &OwnedObjectPath) -> Option<u8> {
         self.profile_for(hid)?.resolutions.iter().find(|r| r.path == *stage)?.index.try_into().ok()
@@ -873,6 +881,17 @@ mod tests {
             println!("stage {to}: {} ms, says so by itself: {}", t.elapsed().as_millis(), m.changed(Duration::from_millis(300)));
             assert_eq!(m.stage().unwrap(), to);
         }
+    }
+
+    #[test]
+    fn ratbagd_hears_about_a_stage_it_missed() {
+        let m = mouse(vec![prof(0, true, &[400, 800])]);
+        let on = m.profiles[0].resolutions.iter().find(|r| r.active).map(|r| r.index as u8);
+        for i in 0..2 {
+            assert_eq!(m.stage_to_tell(None, Some(i)).is_some(), on != Some(i));
+        }
+        assert_eq!(m.stage_to_tell(None, None), None);
+        assert_eq!(m.stage_to_tell(None, Some(9)), None);
     }
 
     #[test]

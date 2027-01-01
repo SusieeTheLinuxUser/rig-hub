@@ -1083,6 +1083,16 @@ fn save_mouse(
         }
         done
     };
+    let (hid, stage) = {
+        let s = lock_state(st);
+        (s.hid_profile, s.dpi_stage)
+    };
+    // the commit also puts the mouse on the stage ratbagd knows. Not worth failing the save for
+    if let Some((profile, stage)) = m.stage_to_tell(hid, stage)
+        && let Err(e) = rb.use_stage(profile, stage)
+    {
+        eprintln!("mouse: ratbagd doesn't know the DPI stage in use: {e:#}");
+    }
     let was_set = set(edits);
     let committed = was_set.is_ok();
     match was_set.and_then(|()| rb.commit(device)) {
@@ -1331,9 +1341,11 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
         // and the UI picks that profile for the DPI readouts. Each delta is anchored at the
         // previously RESOLVED index (not ratbagd's stale active one), so a second hardware
         // switch moves from the first switch's result, not from the same stale profile again.
+        // the first reading only finds out what the mouse is on
+        let first = calib.sample.is_none();
         let (profile_changed, stage_changed) = on_reading(&st, &ctx, &mut calib, now);
         reload |= profile_changed;
-        if !(stage_changed || profile_changed) || !lock_state(&st).settings.notify_dpi {
+        if first || !(stage_changed || profile_changed) || !lock_state(&st).settings.notify_dpi {
             continue;
         }
         let dpi = {
@@ -3218,7 +3230,12 @@ mod tests {
         assert!(b.action != Action::Macro && b.action != Action::None);
         let dpi = *r.allowed.iter().find(|d| **d != r.dpi).unwrap();
         let edits = Edits { buttons: [((p.index, b.index), Action::None)].into(), dpi: [((p.index, r.index), dpi)].into() };
-        let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(m.clone()), ..Default::default() }));
+        // on a stage ratbagd doesn't know about, as after the mouse's own DPI buttons
+        let live = crate::mouse::HidppDpi::open(&hidapi::HidApi::new().unwrap(), &m.model).unwrap();
+        let was = live.stage().unwrap();
+        let other = p.resolutions.iter().find(|r| !r.active).unwrap().index as u8;
+        live.set_stage(other).unwrap();
+        let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(m.clone()), dpi_stage: Some(other), ..Default::default() }));
         // no unwrap between the two saves: whatever happens, the old settings go back
         let undo = Edits { buttons: [((p.index, b.index), b.action.clone())].into(), dpi: [((p.index, r.index), r.dpi)].into() };
         let differs = |e: &Edits| rb.load().map(|m| { let mut e = e.clone(); e.prune(&m); e });
@@ -3230,10 +3247,14 @@ mod tests {
         }
         let back = save_mouse(&st, &rb, &m.path, &undo, &MouseCmd::Undo);
         let restored = differs(&undo);
-        println!("{first:?}\n{saved:?}\n{back:?}\n{restored:?}");
+        std::thread::sleep(Duration::from_secs(3));
+        let stage = live.stage();
+        let _ = live.set_stage(was);
+        println!("{first:?}\n{saved:?}\n{back:?}\n{restored:?}\nstage {other}, after saving {stage:?}");
         assert!(restored.unwrap().is_empty(), "the mouse has its old settings again");
         assert!(saved.unwrap().is_empty(), "the mouse had the edits");
         assert_eq!((first.unwrap(), back.unwrap()), (undo, edits));
+        assert_eq!(stage.unwrap(), other, "saving leaves the DPI stage alone");
     }
 
     /// The whole worker on the real mouse: a "risky" save nobody confirms is gone after 15 s.

@@ -335,9 +335,15 @@ impl Client {
         let n = r.u32()?.min(1000);
         let ids: Vec<u32> = if self.version >= 6 { (0..n).map(|_| r.u32()).collect::<Result<_>>()? } else { (0..n).collect() };
         let (mut all, mut odd) = (Vec::new(), None);
+        // whatever answers on the port could go on forever
+        let (end, mut total) = (Instant::now() + Duration::from_secs(10), 0);
         for id in ids {
             self.send(id, DATA, &self.version.to_le_bytes())?;
             let data = self.wait(DATA, id)?;
+            total += data.len();
+            if total > MAX_PACKET || Instant::now() >= end {
+                bail!("OpenRGB's list of lights is too long or too slow.");
+            }
             match controller(id, &data, self.version) {
                 Ok(c) => all.push(c),
                 // one device we can't read must not take the others with it

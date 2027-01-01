@@ -8,7 +8,7 @@ OpenRGB is only the driver: it knows about 1900 devices, and some are risky to w
 
 - The worker first connects to `127.0.0.1:6742`. If nothing answers it starts `openrgb --server --server-host 127.0.0.1 --noautoconnect` (before 1.0 it would listen to the whole network without the address), which opens no window and finds the devices in about 6 s.
 - It stays when Rig Hub quits, and the next start uses it again. Without it the G502 and the Kraken ring go back to their own rainbow; memory and NZXT fans keep the last color. A `systemd-run --scope` keeps it out of Rig Hub's own unit, which systemd ends as a whole.
-- Only "off" stops it (`lights::stop`), with SIGTERM and 5 s, because some devices only go back to normal when OpenRGB says goodbye to them. `is_ours` knows it by its exact arguments. Any other OpenRGB is never stopped, except by the button on the page.
+- Only "off" stops it (`lights::stop`), with SIGTERM and 5 s, because some devices only go back to normal when OpenRGB says goodbye to them. `is_ours` knows it by `RIG_HUB_LIGHTS=1` in its environment. Any other OpenRGB is never stopped, except by the button on the page.
 - Another OpenRGB without a server (its normal window) has the devices already: `Engine::OpenElsewhere`. Never run two that both detect devices.
 - Protocol 3 to 6, little endian, described in OpenRGB's `Documentation/OpenRGBSDK.md`. From 6 on, devices have IDs; before that it is the place in the list. Every reply can have other packets in front of it.
 
