@@ -36,6 +36,8 @@ pub struct Settings {
     pub eq_apps: BTreeMap<String, String>,
     /// what the user switched on or off in the tray menu, by row key; the rest is up to the row
     pub tray_rows: BTreeMap<String, bool>,
+    #[cfg(target_os = "linux")]
+    pub lights: crate::lights::Lights,
 }
 
 /// One of the user's own equalizer presets: dB for each of the ten bands.
@@ -68,6 +70,8 @@ impl Default for Settings {
             eq_custom: Vec::new(),
             eq_apps: BTreeMap::new(),
             tray_rows: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            lights: Default::default(),
         }
     }
 }
@@ -158,6 +162,8 @@ impl Settings {
         field!(eq_custom);
         field!(eq_apps);
         field!(tray_rows);
+        #[cfg(target_os = "linux")]
+        field!(lights);
         (s.in_range(), dropped)
     }
 
@@ -183,6 +189,8 @@ impl Settings {
         field!(eq_custom);
         field!(eq_apps);
         field!(tray_rows);
+        #[cfg(target_os = "linux")]
+        field!(lights);
     }
 
     /// Values loaded from the file only fill the UI; only a user change is ever sent to
@@ -367,6 +375,8 @@ pub struct State {
     /// None = no keyboard on the cable yet whose firmware could be looked up
     #[cfg(target_os = "linux")]
     pub kc_firmware: Option<KcFirmware>,
+    #[cfg(target_os = "linux")]
+    pub lights: crate::lights::Engine,
     pub headset: Dev<audio::Headset>,
     /// the headset as a sound device: volume, mic, codec
     #[cfg(target_os = "linux")]
@@ -469,7 +479,7 @@ pub fn lock_state(st: &Shared) -> MutexGuard<'_, State> {
     st.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn update(st: &Shared, ctx: &Context, f: impl FnOnce(&mut State)) {
+pub fn update(st: &Shared, ctx: &Context, f: impl FnOnce(&mut State)) {
     f(&mut lock_state(st));
     ctx.request_repaint();
 }
@@ -506,7 +516,7 @@ pub fn set_toast(s: &mut State, text: impl Into<String>, error: bool) {
     }
 }
 
-fn toast(st: &Shared, ctx: &Context, text: impl Into<String>, error: bool) {
+pub fn toast(st: &Shared, ctx: &Context, text: impl Into<String>, error: bool) {
     update(st, ctx, |s| set_toast(s, text, error));
 }
 
@@ -619,6 +629,8 @@ pub struct Workers {
     pub keyboard: Sender<KeyboardCmd>,
     #[cfg(target_os = "linux")]
     pub keychron: Sender<KeychronCmd>,
+    #[cfg(target_os = "linux")]
+    pub lights: Sender<crate::lights::Cmd>,
     pub headset: Sender<HeadsetCmd>,
     #[cfg(target_os = "linux")]
     /// (the sink the page showed, what to do): an edit never lands on another headset
@@ -629,7 +641,7 @@ pub struct Workers {
 // `busy` is one shared field; a crashed worker's reset clears only its own marker, so a
 // headset panic can't re-enable the LCD controls mid-upload.
 const LCD_BUSY: &str = "Uploading to the LCD…";
-const MOUSE_BUSY: &str = "Saving to the mouse…";
+pub const MOUSE_BUSY: &str = "Saving to the mouse…";
 #[cfg(target_os = "linux")]
 const KEYCHRON_BUSY: &str = "Saving to the keyboard…";
 
@@ -732,6 +744,14 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         },
         keychron,
     );
+    #[cfg(target_os = "linux")]
+    let lights = go(
+        "lights",
+        &st,
+        &ctx,
+        |s| s.lights = crate::lights::Engine::Failed("The lights worker crashed; restarting it.".into()),
+        crate::lights::worker,
+    );
     let headset = go(
         "headset",
         &st,
@@ -793,6 +813,8 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         keyboard,
         #[cfg(target_os = "linux")]
         keychron,
+        #[cfg(target_os = "linux")]
+        lights,
         headset,
         #[cfg(target_os = "linux")]
         sound,
@@ -3690,12 +3712,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-fields-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
-        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x","eq_on":1,"eq_preset":5,"eq_custom":5,"eq_apps":5,"tray_rows":5}"#;
+        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x","eq_on":1,"eq_preset":5,"eq_custom":5,"eq_apps":5,"tray_rows":5,"lights":5}"#;
         std::fs::write(&p, bad).unwrap();
         let s = Settings::load_from(&p);
         assert!(s == Settings::default(), "no good field is left, so all defaults");
         // this file names every field; a new Settings field must also join load_from's field! list
-        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), 13);
+        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), if cfg!(target_os = "linux") { 14 } else { 13 });
         assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), bad);
         let _ = std::fs::remove_dir_all(&dir);
     }

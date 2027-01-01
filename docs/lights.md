@@ -1,0 +1,33 @@
+# Lights
+
+Code: `src/openrgb.rs` (the SDK client), `src/lights.rs` (effects, settings, the `lights` worker), `src/lights_ui.rs` (the page). Linux only.
+
+OpenRGB is only the driver: it knows about 1900 devices, and some are risky to write to (memory over SMBus). Everything the user sees is ours, effects included. The plan is own drivers for common devices later, memory last.
+
+## The hidden OpenRGB
+
+- The worker first connects to `127.0.0.1:6742`. If nothing answers it starts `openrgb --server --noautoconnect`, which opens no window and finds the devices in about 6 s.
+- It ends with Rig Hub: `setpriv --pdeathsig` covers crashes, `lights::stop` a normal quit. It gets SIGTERM and 5 s, because some devices only go back to normal when OpenRGB says goodbye to them. An OpenRGB we didn't start is never stopped, except by the button on the page.
+- Another OpenRGB without a server (its normal window) has the devices already: `Engine::OpenElsewhere`. Never run two that both detect devices.
+- Protocol 3 to 6, little endian, described in OpenRGB's `Documentation/OpenRGBSDK.md`. From 6 on, devices have IDs; before that it is the place in the list. Every reply can have other packets in front of it.
+
+## Effects
+
+- `color()` is a pure function of look, time and place. The worker and the preview on the page call it with the same clock (`now()`), so they match and nothing has to be passed between them.
+- The worker sends at most 30 pictures a second, memory 12 and the mouse 16, and only when a color changed. OpenRGB keeps just the newest one per device, so a slow device can't lag behind.
+- A device whose color mode has the "saves automatically" flag would wear out its memory: it gets no moving effects.
+- After sleep the devices forgot their colors. The wall clock running ahead of ours is how the worker notices.
+- While a picture goes to the cooler's LCD its ring waits, and while the mouse is being saved its lights wait: the same USB connection.
+
+## Left out on purpose
+
+- **Keychron**: its lights are on the Keyboard page. Live colors switch the keyboard to another light mode, and that page would read and save it as the user's choice.
+- **Corsair K70 CORE**: live colors can stop its own lights and volume wheel until it is plugged in again.
+
+## Settings
+
+`Light::key` is name + serial number, or name + number in the list for devices without one (memory). `own` holds what differs from "All lights", for a device or for `part_key`. Nothing is written to disk while a mouse button is down, or dragging a color would write 60 files a second.
+
+## Check by hand
+
+Each device shows a rainbow; "Which one is it?" blinks the right one; quitting leaves no `openrgb` process; sleep and wake; a GIF upload to the cooler with a moving effect on its ring; DPI still shown while the mouse is animated. `cargo test the_real_lights -- --ignored` with a running server shows a rainbow for 6 s and counts refused packets.

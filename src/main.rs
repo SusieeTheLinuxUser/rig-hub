@@ -24,6 +24,12 @@ mod mouse;
 #[cfg(target_os = "linux")]
 mod mouse_ui;
 #[cfg(target_os = "linux")]
+mod lights;
+#[cfg(target_os = "linux")]
+mod lights_ui;
+#[cfg(target_os = "linux")]
+mod openrgb;
+#[cfg(target_os = "linux")]
 mod sound;
 mod theme;
 mod workers;
@@ -963,6 +969,7 @@ enum Page {
     Cooler,
     Mouse,
     Keyboard,
+    Lights,
     Headset,
     Mic,
     Settings,
@@ -998,6 +1005,8 @@ struct App {
     /// the Keychron part of the Keyboard page
     #[cfg(target_os = "linux")]
     keychron: keychron::Panel,
+    #[cfg(target_os = "linux")]
+    lights: lights_ui::Panel,
     /// read from the autostart folder when the Settings page opens
     #[cfg(target_os = "linux")]
     autostart: Option<bool>,
@@ -1057,6 +1066,8 @@ impl App {
             eq_name: String::new(),
             #[cfg(target_os = "linux")]
             keychron: Default::default(),
+            #[cfg(target_os = "linux")]
+            lights: Default::default(),
             #[cfg(target_os = "linux")]
             autostart: None,
             #[cfg(unix)]
@@ -1121,6 +1132,8 @@ impl App {
             save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
             #[cfg(target_os = "linux")]
             self.end_trial();
+            #[cfg(target_os = "linux")]
+            lights::stop();
             std::process::exit(0);
         }
         id.as_ref() == t.map(|t| t.show.id())
@@ -1332,7 +1345,11 @@ impl eframe::App for App {
                 ctx.request_screenshot(move |img| {
                     let rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
                     match image::save_buffer(&path, &rgba, img.width() as u32, img.height() as u32, image::ColorType::Rgba8) {
-                        Ok(()) => std::process::exit(0),
+                        Ok(()) => {
+                            #[cfg(target_os = "linux")]
+                            lights::stop();
+                            std::process::exit(0)
+                        }
                         Err(e) => {
                             eprintln!("screenshot: {e}");
                             std::process::exit(1);
@@ -1382,6 +1399,10 @@ impl eframe::App for App {
                     Page::Keyboard => self.keyboard(ui, &p, &mut st),
                     #[cfg(not(target_os = "linux"))]
                     Page::Keyboard => missing(ui, &p, "Linux only for now", "Reading and remapping keyboards is only built for Linux.", &[]),
+                    #[cfg(target_os = "linux")]
+                    Page::Lights => self.lights.show(ui, &p, &mut st, &self.w.lights),
+                    #[cfg(not(target_os = "linux"))]
+                    Page::Lights => missing(ui, &p, "Linux only for now", "The lights page is only built for Linux.", &[]),
                     Page::Headset => self.headset(ui, &p, &mut st),
                     Page::Mic => self.mic(ui, &p, &mut st),
                     Page::Settings => self.settings(ui, &p, &mut st),
@@ -1401,6 +1422,10 @@ impl eframe::App for App {
 
         // Saved after the State lock is released: the durable save waits on the disk.
         drop(st);
+        // a color or slider being dragged changes every frame; saving waits until it is let go
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
         save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
     }
 }
@@ -1519,6 +1544,10 @@ impl App {
         #[cfg(not(target_os = "linux"))]
         let keyboard_dot = mouse_dot;
         #[cfg(target_os = "linux")]
+        let lights_dot = lights_ui::dot(st, p);
+        #[cfg(not(target_os = "linux"))]
+        let lights_dot = mouse_dot;
+        #[cfg(target_os = "linux")]
         let mouse_edited = self.mouse.unsaved();
         #[cfg(not(target_os = "linux"))]
         let mouse_edited = false;
@@ -1531,6 +1560,7 @@ impl App {
             (Page::Cooler, "❄", "Cooler", Some(dot(&st.cooler, p))),
             (Page::Mouse, "🖱", "Mouse", Some(mouse_dot)),
             (Page::Keyboard, "⌨", "Keyboard", Some(keyboard_dot)),
+            (Page::Lights, "💡", "Lights", Some(lights_dot)),
             (Page::Headset, "🎧", "Headset", Some(dot(&st.headset, p))),
             (Page::Mic, "🎤", "Microphone", Some(dot(&st.mic, p))),
             (Page::Settings, "⚙", "Settings", None),
@@ -2640,7 +2670,7 @@ impl App {
 // -------------------------------------------------------------------- main
 
 /// What `rig-hub` prints for bad flags. Keep in sync with `parse_args` below.
-const USAGE: &str = "usage: rig-hub [--page overview|cooler|mouse|keyboard|headset|mic|settings] [--screenshot <file>] [--tray] [--version]";
+const USAGE: &str = "usage: rig-hub [--page overview|cooler|mouse|keyboard|lights|headset|mic|settings] [--screenshot <file>] [--tray] [--version]";
 
 /// What the command line asks for: run (with an optional start page, screenshot file and
 /// "start in the tray"),
@@ -2660,6 +2690,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Cli {
                     Some("cooler") => Page::Cooler,
                     Some("mouse") => Page::Mouse,
                     Some("keyboard") => Page::Keyboard,
+                    Some("lights") => Page::Lights,
                     Some("headset") => Page::Headset,
                     Some("mic") => Page::Mic,
                     Some("settings") => Page::Settings,
@@ -2750,6 +2781,7 @@ fn main() -> eframe::Result {
                 Some(app) if app.closes_to_tray() => app.wait_in_tray(),
                 Some(app) => {
                     app.end_trial();
+                    lights::stop();
                     return Ok(());
                 }
                 None => return Ok(()),

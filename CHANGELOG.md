@@ -10,6 +10,9 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Added
 
+- Lights page (Linux): every light OpenRGB knows, with our own effects, previews and saved looks. All
+  lights the same, or each device and fan channel its own. Needs OpenRGB installed, but Rig Hub runs it
+  hidden, so its window stays closed.
 - Logitech G535 (Linux): Rig Hub talks to it directly, so HeadsetControl isn't needed. It shows
   the sidetone and auto-off the headset really has, offers only the timer steps it knows, and uses
   a separate battery curve while charging. Not tested on a real one yet.
