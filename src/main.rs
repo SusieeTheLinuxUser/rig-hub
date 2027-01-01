@@ -374,7 +374,9 @@ fn status_rows(st: &State) -> Vec<StatusRow> {
     let mut rows = vec![row("headset", "🎧 Headset", headset, true)];
     for b in &st.batteries {
         let value = format!("{}{}", b.level, if b.charging { " ⚡" } else { "" });
-        rows.push(row(&format!("battery:{}", b.name), &format!("🔋 {}", b.name), value, true));
+        // two controllers of one model have the same name, but not the same serial
+        let id = if b.serial.is_empty() { &b.name } else { &b.serial };
+        rows.push(row(&format!("battery:{id}"), &format!("🔋 {}", b.name), value, true));
     }
     let status = st.liquid.as_ref();
     let or_dash = |v: Option<String>| v.unwrap_or_else(|| "–".into());
@@ -3373,6 +3375,12 @@ mod status_tests {
         assert_eq!(labels(&st), ["🎧 Headset", "🔋 G305"]);
         st.settings.tray_rows = [("cpu".into(), true), ("battery:G305".into(), false)].into();
         assert_eq!(labels(&st), ["🎧 Headset", "🌡 CPU"]);
+        // of two of the same model, only the one that was switched off goes
+        let pad = |serial: &str| audio::PowerDevice { name: "Pad".into(), level: "50%".into(), charging: false, serial: serial.into() };
+        st.batteries = vec![pad("a"), pad("b")];
+        st.settings.tray_rows.insert("battery:a".into(), false);
+        assert_eq!(labels(&st), ["🎧 Headset", "🔋 Pad", "🌡 CPU"]);
+        st.batteries.clear();
         // no headset, or one without a battery: nothing to say about it
         st.headset = Dev::Missing("gone".into());
         assert_eq!(labels(&st), ["🌡 CPU"]);
