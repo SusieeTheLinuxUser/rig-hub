@@ -355,6 +355,16 @@ pub struct State {
     /// the XKB options KDE has switched on, remaps among them; Missing = can't change keys here
     #[cfg(target_os = "linux")]
     pub xkb: Dev<Vec<String>>,
+    /// the Keychron keyboard with its settings. The UI edits `cfg` in place;
+    /// the worker writes it on `Save` and then moves `saved` along. Missing("") = none there.
+    #[cfg(target_os = "linux")]
+    pub keychron: Dev<crate::via::Live>,
+    /// when the UI last asked for the keys being pressed; the worker stops soon after
+    #[cfg(target_os = "linux")]
+    pub kc_watch: Option<Instant>,
+    /// key presses since the UI last took them: (when, key, down)
+    #[cfg(target_os = "linux")]
+    pub kc_events: Vec<(Instant, usize, bool)>,
     pub headset: Dev<audio::Headset>,
     /// the headset as a sound device: volume, mic, codec
     #[cfg(target_os = "linux")]
@@ -548,6 +558,20 @@ pub struct MouseTrial {
 }
 
 #[cfg(target_os = "linux")]
+pub enum KeychronCmd {
+    /// look for the keyboard, or read it again
+    Load,
+    /// show the edited lights on the keyboard; they are gone after unplugging
+    Preview,
+    /// write all edits and keep them
+    Save,
+    /// every key as Keychron ships it
+    ResetKeys,
+    /// `kc_watch` was just set
+    Watch,
+}
+
+#[cfg(target_os = "linux")]
 pub enum KeyboardCmd {
     /// (key, the XKB option with its new job; None = its normal one)
     Set(&'static crate::keyboard::Key, Option<&'static str>),
@@ -582,6 +606,8 @@ pub struct Workers {
     pub mouse: Sender<MouseCmd>,
     #[cfg(target_os = "linux")]
     pub keyboard: Sender<KeyboardCmd>,
+    #[cfg(target_os = "linux")]
+    pub keychron: Sender<KeychronCmd>,
     pub headset: Sender<HeadsetCmd>,
     #[cfg(target_os = "linux")]
     /// (the sink the page showed, what to do): an edit never lands on another headset
@@ -593,6 +619,8 @@ pub struct Workers {
 // headset panic can't re-enable the LCD controls mid-upload.
 const LCD_BUSY: &str = "Uploading to the LCD…";
 const MOUSE_BUSY: &str = "Saving to the mouse…";
+#[cfg(target_os = "linux")]
+const KEYCHRON_BUSY: &str = "Saving to the keyboard…";
 
 /// One device worker thread. Only the worker ever moves its device out of `Loading`, so a
 /// panic in it would leave that page on "Looking for the device…" forever: the run is
@@ -680,6 +708,19 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         },
         keyboard,
     );
+    #[cfg(target_os = "linux")]
+    let keychron = go(
+        "keychron",
+        &st,
+        &ctx,
+        |s| {
+            s.keychron = Dev::Missing("The Keychron worker crashed.".into());
+            if s.busy == Some(KEYCHRON_BUSY) {
+                s.busy = None;
+            }
+        },
+        keychron,
+    );
     let headset = go(
         "headset",
         &st,
@@ -738,6 +779,8 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         mouse,
         #[cfg(target_os = "linux")]
         keyboard,
+        #[cfg(target_os = "linux")]
+        keychron,
         headset,
         #[cfg(target_os = "linux")]
         sound,
@@ -2146,6 +2189,180 @@ fn keyboard(st: Shared, ctx: Context, rx: &Receiver<KeyboardCmd>) {
         };
         report(&st, &ctx, r.and_then(|()| keyboard::tell_kwin()), &done);
         read_at = None; // show what KDE has now, also after a failure
+    }
+}
+
+// --------------------------------------------------------------- keychron
+
+/// The keyboard as it was before Rig Hub changed anything, for "put it back".
+#[cfg(target_os = "linux")]
+pub fn keychron_backup(pid: u16) -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("rig-hub").join(format!("keychron-{pid:04x}-before.json")))
+}
+
+#[cfg(target_os = "linux")]
+fn keychron_read(c: &crate::via::Conn) -> anyhow::Result<crate::via::Live> {
+    let live = crate::via::read(&c.dev, c.board)?;
+    let path = keychron_backup(c.board.pid).ok_or_else(|| anyhow::anyhow!("There is no config folder for the keyboard's backup."))?;
+    if !path.exists() {
+        // no backup, no editing: it is the only way back to what the user had
+        let _ = path.parent().map(std::fs::create_dir_all);
+        if !crate::write_atomic(&path, serde_json::to_vec_pretty(&live.cfg)?, true) {
+            anyhow::bail!("Couldn't save a backup of the keyboard to {}.", path.display());
+        }
+    }
+    Ok(live)
+}
+
+/// A write failed and the keyboard was read again: the edits wait on, and lights that were only
+/// a preview don't count as saved.
+#[cfg(target_os = "linux")]
+fn keep_edits(old: crate::via::Live, new: &mut crate::via::Live) {
+    if old.cfg.fits(&new.cfg, new.macro_space).is_ok() {
+        new.saved = new.cfg.with_lights(&old.saved);
+        new.cfg = old.cfg;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn keychron(st: Shared, ctx: Context, rx: &Receiver<KeychronCmd>) {
+    use crate::via;
+
+    // nobody asks the keyboard anything until the Keyboard page opens
+    let mut wanted = false;
+    // the connection, and what the keyboard has for sure
+    let mut conn: Option<(via::Conn, via::Live)> = None;
+    let mut unsaved = via::Unsaved::default();
+    let mut down: Vec<bool> = Vec::new();
+    loop {
+        let watching = conn.is_some() && lock_state(&st).kc_watch.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        if !watching {
+            down.clear();
+        }
+        let got = if !wanted {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(if watching { Duration::from_millis(8) } else { Duration::from_secs(2) })
+        };
+        let mut cmd = match got {
+            Ok(cmd) => Some(cmd),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        wanted = true;
+
+        if conn.as_ref().is_some_and(|(c, _)| c.gone()) {
+            conn = None;
+            unsaved = Default::default();
+            update(&st, &ctx, |s| s.keychron = Dev::Missing(String::new()));
+        }
+        if conn.is_none() && matches!(cmd, Some(KeychronCmd::Preview | KeychronCmd::Save | KeychronCmd::ResetKeys)) {
+            not_connected(&st, &ctx, "The keyboard");
+            cmd = None;
+        }
+
+        let mut reread = conn.is_none() || matches!(cmd, Some(KeychronCmd::Load | KeychronCmd::ResetKeys));
+        // after an error the edits stay, so the user can try again
+        let mut failed = false;
+        if let Some((c, live)) = &mut conn {
+            let edits = lock_state(&st).keychron.ok().cloned();
+            let mut put = |live: &mut via::Live, want: via::Config| {
+                via::write(&c.dev, &live.cfg, &want, live.macro_space, &mut unsaved).map(|()| live.cfg = want)
+            };
+            let r = match (&cmd, edits) {
+                (Some(KeychronCmd::Preview), Some(e)) => {
+                    let want = live.cfg.with_lights(&e.cfg);
+                    put(live, want)
+                }
+                (Some(KeychronCmd::Save), Some(e)) => {
+                    update(&st, &ctx, |s| s.busy = Some(KEYCHRON_BUSY));
+                    let r = put(live, e.cfg.clone()).and_then(|()| via::save(&c.dev, &live.cfg, live.macro_space, &mut unsaved));
+                    update(&st, &ctx, |s| {
+                        if s.busy == Some(KEYCHRON_BUSY) {
+                            s.busy = None;
+                        }
+                        if let (Ok(()), Dev::Ok(now)) = (&r, &mut s.keychron) {
+                            now.saved = e.cfg;
+                            now.macros_off = false;
+                            set_toast(s, "Saved on the keyboard", false);
+                        }
+                    });
+                    r
+                }
+                // what is read next must be what the keyboard keeps, not a preview
+                (Some(KeychronCmd::Load | KeychronCmd::ResetKeys), Some(e)) => {
+                    let want = live.cfg.with_lights(&e.saved);
+                    let r = put(live, want);
+                    match cmd {
+                        Some(KeychronCmd::ResetKeys) => r.and_then(|()| via::reset_keys(&c.dev)),
+                        _ => r,
+                    }
+                }
+                _ => Ok(()),
+            };
+            let r = r.and_then(|()| {
+                // the Mac/Windows switch can move while the page is open
+                if matches!(cmd, Some(KeychronCmd::Watch)) && !reread {
+                    let base = via::base(&c.dev)?;
+                    if base != live.base {
+                        live.base = base;
+                        update(&st, &ctx, |s| {
+                            if let Dev::Ok(now) = &mut s.keychron {
+                                now.base = base;
+                            }
+                        });
+                    }
+                }
+                if !watching || reread {
+                    return Ok(());
+                }
+                let now = via::held(&c.dev, c.board)?;
+                down.resize(now.len(), false);
+                let new: Vec<_> = (0..now.len()).filter(|i| now[*i] != down[*i]).map(|i| (Instant::now(), i, now[i])).collect();
+                down = now;
+                if !new.is_empty() {
+                    update(&st, &ctx, |s| {
+                        // the page may have stopped looking during this read
+                        if s.kc_watch.is_some() {
+                            s.kc_events.extend(new);
+                        }
+                    });
+                }
+                Ok(())
+            });
+            if let Err(e) = r {
+                toast(&st, &ctx, format!("{e:#}"), true);
+                reread = true;
+                failed = true;
+            }
+        }
+        if !reread {
+            continue;
+        }
+
+        let opened = match conn.take() {
+            Some((c, _)) => Ok(Some(c)),
+            None => via::open(),
+        };
+        let found = opened.and_then(|c| match c {
+            Some(c) => keychron_read(&c).map(|live| Some((c, live))),
+            None => Ok(None),
+        });
+        let dev = match &found {
+            Ok(Some((_, live))) => Dev::Ok(live.clone()),
+            Ok(None) => Dev::Missing(String::new()),
+            Err(e) => Dev::Missing(format!("{e:#}")),
+        };
+        conn = found.ok().flatten();
+        update(&st, &ctx, |s| {
+            let old = std::mem::replace(&mut s.keychron, dev);
+            if let (true, Dev::Ok(old), Dev::Ok(new)) = (failed, old, &mut s.keychron) {
+                keep_edits(old, new);
+            }
+        });
+        if !failed {
+            unsaved = Default::default();
+        }
     }
 }
 
