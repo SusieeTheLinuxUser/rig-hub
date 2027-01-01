@@ -1075,12 +1075,19 @@ impl App {
     /// Quitting before a risky mouse change was kept: take it back now, nobody will later.
     #[cfg(target_os = "linux")]
     fn end_trial(&self) {
-        if lock_state(&self.st).mouse_trial.is_none() {
+        // just sent: the worker may still be writing it, and the trial only starts after that
+        let just_sent = self.mouse.risky_sent.is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+        if lock_state(&self.st).mouse_trial.is_none() && !just_sent {
             return;
         }
-        let _ = self.w.mouse.send(workers::MouseCmd::Undo);
+        const LIMIT: Duration = Duration::from_secs(10);
         let start = Instant::now();
-        while lock_state(&self.st).mouse_trial.is_some() && start.elapsed() < Duration::from_secs(6) {
+        let (tx, done) = std::sync::mpsc::channel();
+        let _ = self.w.mouse.send(workers::MouseCmd::Undo);
+        let _ = self.w.mouse.send(workers::MouseCmd::Done(tx));
+        let _ = done.recv_timeout(LIMIT);
+        // the first try failed: the worker tries again by itself
+        while lock_state(&self.st).mouse_trial.is_some() && start.elapsed() < LIMIT {
             std::thread::sleep(Duration::from_millis(100));
         }
     }

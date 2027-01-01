@@ -21,6 +21,8 @@ pub struct Panel {
     draft: (String, Edits),
     /// "are you sure" is open
     sure: bool,
+    /// when the last risky save was sent
+    pub risky_sent: Option<Instant>,
 }
 
 enum Pick {
@@ -147,7 +149,10 @@ impl Panel {
             self.recording = None;
             self.sure = false;
         }
-        self.draft.1.prune(m);
+        // while a save is on its way, an edit back to the old value is a real edit
+        if st.busy.is_none() {
+            self.draft.1.prune(m);
+        }
 
         // profile picker + live DPI. ratbagd's IsActive doesn't follow the mouse's own
         // profile button, so pick the profile the HID++ reading resolved to when there is one
@@ -312,7 +317,9 @@ impl Panel {
 
     fn save(&mut self, ui: &mut Ui, p: &Palette, m: &Mouse, busy: bool, tx: &Sender<MouseCmd>) {
         let edits = &mut self.draft.1;
-        edits.prune(m);
+        if !busy {
+            edits.prune(m);
+        }
         if edits.is_empty() {
             self.sure = false;
             return;
@@ -349,6 +356,7 @@ impl Panel {
                 }
                 if ui.button("Save anyway").clicked() {
                     self.sure = false;
+                    self.risky_sent = Some(Instant::now());
                     let _ = tx.send(MouseCmd::Save(m.model.clone(), self.draft.1.clone(), true));
                 }
             });

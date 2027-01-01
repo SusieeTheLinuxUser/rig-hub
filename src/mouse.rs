@@ -554,15 +554,36 @@ impl Ratbag {
         Ok((path, model))
     }
 
-    pub fn commit(&self, device: &OwnedObjectPath) -> Result<()> {
-        zbus_timeout(
+    /// Write everything that was set to the mouse. Ok(false): sent, but ratbagd didn't say how it went.
+    ///
+    /// `Commit()` always says OK and writes afterwards; a failed write only shows as a `Resync`
+    /// signal. ratbagd does one thing at a time, so it answers the next question after the write,
+    /// and a `Resync` comes in before that answer.
+    pub fn commit(&self, device: &OwnedObjectPath) -> Result<bool> {
+        let mut resync = zbus_timeout(
             self.timeout,
             async {
+                let rule = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .interface(format!("{BUS}.Device"))
+                    .member("Resync")
+                    .path(device.as_ref())
+                    .build()?;
+                let resync = zbus::MessageStream::for_match_rule(rule, &self.conn, None).await?;
                 proxy(&self.conn, device, "Device").await?.call::<_, _, u32>("Commit", &()).await?;
-                Ok(())
+                Ok(resync)
             },
             "ratbagd commit",
+        )?;
+        let answered = zbus_timeout(
+            self.timeout,
+            async { get::<String>(&proxy(&self.conn, device, "Device").await?, "Model").await },
+            "ratbagd write",
         )
+        .is_ok();
+        let failed = zbus::block_on(futures_lite::future::poll_once(futures_lite::StreamExt::next(&mut resync)));
+        ensure!(!matches!(failed, Some(Some(Ok(_)))), "The mouse didn't take the change.");
+        Ok(answered)
     }
 }
 
@@ -1047,6 +1068,41 @@ mod tests {
         drop(server);
         let _ = join.join();
         assert_eq!(done, Ok(true), "connect hung instead of timing out");
+    }
+
+    /// A ratbagd that says OK to Commit, as the real one always does, and then writes.
+    #[test]
+    fn a_write_the_mouse_refused_is_noticed() {
+        use futures_lite::StreamExt;
+        let commit = |fails: bool, answers: bool| {
+            let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::thread::spawn(move || {
+                zbus::block_on(async {
+                    let c = zbus::connection::Builder::unix_stream(server).server(zbus::Guid::generate()).p2p().build().await.unwrap();
+                    let mut calls = zbus::MessageStream::from(&c);
+                    while let Some(Ok(msg)) = calls.next().await {
+                        let h = msg.header();
+                        match h.member().map(|m| m.as_str()) {
+                            Some("Commit") => {
+                                c.reply(&h, &0u32).await.unwrap();
+                                if fails {
+                                    let path = h.path().unwrap().to_owned();
+                                    c.emit_signal(None::<&str>, path, "org.freedesktop.ratbag1.Device", "Resync", &()).await.unwrap();
+                                }
+                            }
+                            Some("Get") if answers => c.reply(&h, &Value::from("usb:046d:c08b:0")).await.unwrap(),
+                            _ => {}
+                        }
+                    }
+                })
+            });
+            let rb = Ratbag::connect_with(zbus::connection::Builder::unix_stream(client).p2p(), Duration::from_millis(500)).unwrap();
+            rb.commit(&"/org/freedesktop/ratbag1/device0".try_into().unwrap())
+        };
+        assert!(commit(false, true).unwrap());
+        assert!(!commit(false, false).unwrap(), "sent, but nobody knows");
+        assert!(commit(true, true).is_err());
+        assert!(commit(true, false).is_err());
     }
 
     #[test]

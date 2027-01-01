@@ -32,10 +32,10 @@ HID++ is Logitech's own USB protocol. Rig Hub reads the live DPI stage and profi
 
 ## Writing to the mouse
 
-- ratbagd's `Commit()` always succeeds and writes the flash later. A failure only shows up as a `Resync` signal, which we don't listen to. So the toast says "Sent to the mouse", never "Saved", and a second reload about 3 s after the last successful command (`recheck_at`) picks up what ratbagd really kept.
+- ratbagd's `Commit()` always succeeds and writes the flash later. A failure only shows up as a `Resync` signal. `Ratbag::commit` listens for it, and asks for `Model` right after: ratbagd does one thing at a time, so that answer comes after the write. No answer counts as "sent" for a save and as "failed" for an undo. That is why the toast says "Sent to the mouse", not "Saved". A second reload about 3 s later (`recheck_at`) picks up what ratbagd really kept.
 - The page collects `mouse::Edits`; nothing reaches the mouse before Save. They are keyed by profile and button index, never by D-Bus path, because the path changes on a replug.
-- One Save is one `MouseCmd::Save` and one commit, so left and right click can be swapped. `save_mouse` reads the buttons from ratbagd right before writing and refuses a profile without a left click, whatever Piper did meanwhile.
-- A risky save (the main left button or the last right click goes away, `Edits::warnings`) starts `State::mouse_trial`: the **worker** puts the old buttons back after 15 s unless `Keep` arrives. It must stay in the worker: in the tray no UI frame runs. It waits for an unplugged mouse, and quitting takes the change back first (`App::end_trial`).
+- One Save is one `MouseCmd::Save` and one commit, so left and right click can be swapped. `save_mouse` reads the buttons from ratbagd right before writing and refuses a profile without a left click, whatever Piper did meanwhile. A save that turns out risky only with those buttons is refused too, because nobody was asked.
+- A risky save (the main left button or the last right click goes away, `Edits::warnings`) starts `State::mouse_trial`: the **worker** puts the old buttons back after 15 s unless `Keep` arrives. It must stay in the worker: in the tray no UI frame runs. It waits for an unplugged mouse, retries a failed undo until it works or someone keeps the change, and quitting takes it back first (`App::end_trial`).
 - A command for a missing mouse is dropped with a "not connected" toast. Get the device path through `mouse_cmd_device` first: holding the `State` guard across `not_connected` deadlocks the worker, the UI and every other worker.
 
 ## The picture
@@ -49,7 +49,7 @@ HID++ is Logitech's own USB protocol. Rig Hub reads the live DPI stage and profi
 
 Dev rig: Logitech G502 HERO.
 
-- `cargo test -- --ignored on_a_real_mouse --nocapture` changes the last button and a DPI stage and puts them back. Quit Rig Hub first: its HID++ reads during the flash write made ratbagd fail with a USB timeout (2027-01-01).
+- `cargo test -- --ignored on_a_real_mouse --nocapture --test-threads=1` changes the last button and a DPI stage and puts them back. Quit Rig Hub first: its HID++ reads during the flash write made ratbagd fail with a USB timeout (2027-01-01).
 - A risky save: wait out the 15 s, and keep it once.
 - Remapping, DPI stages, profiles, the DPI pop-up, recovery after unplug and replug.
 - A profile switch on the mouse moves `State::hid_profile` by the same number of profiles as the HID++ reading. The raw-number fallback assumes HID++ matches ratbag's `Index`.

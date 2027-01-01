@@ -41,3 +41,7 @@ hidapi = "2.6"
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# p2p: the tests play ratbagd
+zbus = { version = "6", default-features = false, features = ["p2p"] }

@@ -518,6 +518,8 @@ pub enum MouseCmd {
     Keep,
     Undo,
     Activate(String, zbus::OwnedObjectPath, &'static str),
+    /// answered when everything sent before it is done
+    Done(std::sync::mpsc::Sender<()>),
 }
 
 /// How long someone has to say that the mouse still works after a risky change.
@@ -934,39 +936,64 @@ fn mouse_cmd_device(st: &Shared, model: &str, part: Option<&zbus::OwnedObjectPat
     Ok(m.path.clone())
 }
 
-/// Write all edits and commit once. Returns what was there before. If ratbagd refuses one, the
-/// ones before it are put back, so a later commit can't carry half a change onto the mouse.
+/// Write all edits and commit once. Returns what was there before. If that fails, the old values
+/// are put back, so a later commit can't carry half a change onto the mouse. Not for an Undo: the
+/// old values are the risky ones then, and the worker tries again.
 #[cfg(target_os = "linux")]
 fn save_mouse(
     st: &Shared,
     rb: &crate::mouse::Ratbag,
     device: &zbus::OwnedObjectPath,
     edits: &crate::mouse::Edits,
+    cmd: &MouseCmd,
 ) -> anyhow::Result<crate::mouse::Edits> {
     use anyhow::Context as _;
-    let m = lock_state(st).mouse.ok().cloned().context("Mouse is not connected; the command was dropped.")?;
+    let undoing = matches!(cmd, MouseCmd::Undo);
+    let mut m = lock_state(st).mouse.ok().cloned().context("Mouse is not connected; the command was dropped.")?;
     let mut before = crate::mouse::Edits::default();
-    for p in m.profiles.iter().filter(|p| edits.buttons.keys().any(|k| k.0 == p.index)) {
-        before.buttons.extend(crate::mouse::before_save(p.index, &rb.profile_buttons(&p.path)?, edits)?);
+    for p in m.profiles.iter_mut().filter(|p| edits.buttons.keys().any(|k| k.0 == p.index)) {
+        p.buttons = rb.profile_buttons(&p.path)?;
+        before.buttons.extend(crate::mouse::before_save(p.index, &p.buttons, edits)?);
     }
+    unasked_risk(&m, edits, cmd)?;
     for &(p, r) in edits.dpi.keys() {
         before.dpi.insert((p, r), m.stage(p, r).context("That DPI stage is no longer available.")?.dpi);
     }
     anyhow::ensure!(before.len() == edits.len(), "That mouse button is no longer available.");
+    // every one, even after a failure: putting the rest back matters more. Returns the first error
     let set = |e: &crate::mouse::Edits| -> anyhow::Result<()> {
+        let mut done = Ok(());
         for (&(p, b), action) in &e.buttons {
-            rb.set_action(&m.button(p, b).context("That mouse button is no longer available.")?.path, action)?;
+            let button = m.button(p, b).context("That mouse button is no longer available.");
+            done = done.and(button.and_then(|b| rb.set_action(&b.path, action)));
         }
         for (&(p, r), dpi) in &e.dpi {
-            rb.set_dpi(m.stage(p, r).context("That DPI stage is no longer available.")?, *dpi)?;
+            let stage = m.stage(p, r).context("That DPI stage is no longer available.");
+            done = done.and(stage.and_then(|r| rb.set_dpi(r, *dpi)));
         }
-        Ok(())
+        done
     };
-    if let Err(e) = set(edits).and_then(|()| rb.commit(device)) {
-        let _ = set(&before);
-        return Err(e);
+    let was_set = set(edits);
+    let committed = was_set.is_ok();
+    match was_set.and_then(|()| rb.commit(device)) {
+        // better to take it back twice than not at all
+        Ok(false) if undoing => anyhow::bail!("ratbagd didn't say whether the mouse took the old buttons back."),
+        Ok(_) => Ok(before),
+        Err(e) if undoing => Err(e),
+        Err(e) => {
+            let back = set(&before).and_then(|()| if committed { rb.commit(device).map(|_| ()) } else { Ok(()) });
+            Err(if back.is_ok() { e } else { anyhow::anyhow!("{e:#} Putting the old settings back failed too: unplug the mouse and plug it in again.") })
+        }
     }
-    Ok(before)
+}
+
+/// The page asks before a risky save, but it asks about the buttons it knows. `m` has the ones
+/// ratbagd has right now: if Piper changed them and this is risky after all, nobody was asked.
+#[cfg(target_os = "linux")]
+fn unasked_risk(m: &crate::mouse::Mouse, edits: &crate::mouse::Edits, cmd: &MouseCmd) -> anyhow::Result<()> {
+    let unasked = matches!(cmd, MouseCmd::Save(_, _, false)) && !edits.warnings(m).is_empty();
+    anyhow::ensure!(!unasked, "The mouse's buttons were changed somewhere else meanwhile. Nothing was saved: look again and save once more.");
+    Ok(())
 }
 
 /// Time to take a risky change back? Then the command that does it.
@@ -978,15 +1005,13 @@ fn trial_over(st: &Shared, now: Instant) -> Option<MouseCmd> {
     s.mouse_trial.as_ref().is_some_and(|t| t.model == *model && now >= t.until).then_some(MouseCmd::Undo)
 }
 
-/// A try to take a risky change back failed: again in 3 s, for about a minute.
+/// A try to take a risky change back failed: again in 3 s, after about a minute once a minute.
+/// It never gives up by itself; "keep it" ends it.
 #[cfg(target_os = "linux")]
 fn undo_failed(st: &mut State) {
     if let Some(t) = &mut st.mouse_trial {
         t.fails += 1;
-        t.until = Instant::now() + Duration::from_secs(3);
-        if t.fails >= 20 {
-            st.mouse_trial = None;
-        }
+        t.until = Instant::now() + Duration::from_secs(if t.fails < 20 { 3 } else { 60 });
     }
 }
 
@@ -1053,6 +1078,13 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     retry_at = Some(Instant::now() + Duration::from_secs(5));
                 }
             }
+            // a command is over only now that State has what the mouse has: the page compares its
+            // edits with that. Only our own marker: an LCD upload may have set it meanwhile
+            update(&st, &ctx, |s| {
+                if s.busy == Some(MOUSE_BUSY) {
+                    s.busy = None;
+                }
+            });
         }
 
         let next = match trial_over(&st, Instant::now()) {
@@ -1065,6 +1097,10 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 let (model, part) = match (&cmd, &trial) {
                     (MouseCmd::Keep, _) => {
                         update(&st, &ctx, |s| s.mouse_trial = None);
+                        continue;
+                    }
+                    (MouseCmd::Done(tx), _) => {
+                        let _ = tx.send(());
                         continue;
                     }
                     (MouseCmd::Undo, None) => continue,
@@ -1100,7 +1136,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 };
                 let moved = edits.as_mut().and_then(|e| Some(e.settle_dpi(lock_state(&st).mouse.ok()?))).unwrap_or_default();
                 let r = match (&edits, &cmd) {
-                    (Some(edits), _) => save_mouse(&st, &rb, &device, edits),
+                    (Some(edits), _) => save_mouse(&st, &rb, &device, edits, &cmd),
                     (None, MouseCmd::Activate(_, path, iface)) => {
                         let owner = lock_state(&st).mouse.ok().and_then(|m| {
                             m.profiles.iter().find(|p| p.resolutions.iter().any(|r| r.path == *path)).map(|p| p.path.clone())
@@ -1110,31 +1146,21 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                             None => rb.set_active(path, iface),
                         }
                         .and_then(|()| rb.commit(&device))
-                        .map(|()| Default::default())
+                        .map(|_| Default::default())
                     }
-                    _ => continue, // Keep and a pointless Undo were handled above
+                    _ => continue, // Keep, Done and a pointless Undo were handled above
                 };
                 let ok = r.is_ok();
-                update(&st, &ctx, |s| {
-                    // only our own marker: an LCD upload may have set it meanwhile
-                    if s.busy == Some(MOUSE_BUSY) {
-                        s.busy = None;
-                    }
-                    mouse_done(s, r.as_ref().ok(), &cmd, edits.as_ref());
-                });
-                // ratbagd's Commit() only accepts the data; the flash write is asynchronous
-                // and a failure only surfaces later as a Resync, so this can't be confirmed
-                // here — say "sent", not "saved", and re-read the state once more after a
-                // few seconds to pick up the post-commit values
+                update(&st, &ctx, |s| mouse_done(s, r.as_ref().ok(), &cmd, edits.as_ref()));
+                // "sent", not "saved": ratbagd may not have said how the write went (see
+                // Ratbag::commit). The state is read once more after a few seconds
                 let mut sent = if undoing { "Sent the old buttons and DPI back to the mouse" } else { "Sent to the mouse" }.to_string();
                 for (old, near) in moved {
                     sent += &format!(". {old} DPI can't be set again, so it is {near} now");
                 }
                 report(&st, &ctx, r.map(|_| ()), &sent);
                 reload = true;
-                if ok {
-                    recheck_at = Some(Instant::now() + Duration::from_secs(3));
-                }
+                recheck_at = Some(Instant::now() + Duration::from_secs(3));
                 if rebaseline_after_command(&cmd, ok) {
                     // the activated ratbag index pairs the first post-activation HID++ reading
                     let activated = match &cmd {
@@ -1488,7 +1514,7 @@ fn mouse_done(st: &mut State, before: Option<&crate::mouse::Edits>, cmd: &MouseC
         // the profile we just left
         MouseCmd::Activate(_, _, "Profile") => st.hid_profile = None,
         // a resolution activation doesn't change the profile
-        MouseCmd::Activate(..) | MouseCmd::Save(..) | MouseCmd::Keep => {}
+        MouseCmd::Activate(..) | MouseCmd::Save(..) | MouseCmd::Keep | MouseCmd::Done(_) => {}
     }
 }
 
@@ -2829,12 +2855,12 @@ mod tests {
         let undo = Edits { buttons: [((p.index, b.index), b.action.clone())].into(), dpi: [((p.index, r.index), r.dpi)].into() };
         let differs = |e: &Edits| rb.load().map(|m| { let mut e = e.clone(); e.prune(&m); e });
         println!("before, in case this dies half way: {undo:?}");
-        let first = save_mouse(&st, &rb, &m.path, &edits);
+        let first = save_mouse(&st, &rb, &m.path, &edits, &MouseCmd::Save(m.model.clone(), edits.clone(), false));
         let saved = differs(&edits);
         if let (Dev::Ok(m), Ok(_)) = (&mut lock_state(&st).mouse, &first) {
             edits.apply(m);
         }
-        let back = save_mouse(&st, &rb, &m.path, &undo);
+        let back = save_mouse(&st, &rb, &m.path, &undo, &MouseCmd::Undo);
         let restored = differs(&undo);
         println!("{first:?}\n{saved:?}\n{back:?}\n{restored:?}");
         assert!(restored.unwrap().is_empty(), "the mouse has its old settings again");
@@ -2904,6 +2930,11 @@ mod tests {
         let action = |st: &Shared, b| lock_state(st).mouse.ok().unwrap().button(0, b).unwrap().action.clone();
         let save = |risky| MouseCmd::Save("g502".into(), edits(2, 1), risky);
 
+        // risky, but the page didn't know and nobody was asked
+        assert!(unasked_risk(&mouse, &edits(2, 1), &save(false)).is_err());
+        assert!(unasked_risk(&mouse, &edits(2, 1), &save(true)).is_ok());
+        assert!(unasked_risk(&mouse, &edits(2, 1), &MouseCmd::Undo).is_ok());
+        assert!(unasked_risk(&mouse, &edits(1, 2), &save(false)).is_ok());
         // refused: nothing changes and nothing has to be taken back
         mouse_done(&mut lock_state(&st), None, &save(true), Some(&edits(2, 1)));
         assert_eq!(action(&st, 0), Action::Button(1));
@@ -2924,10 +2955,15 @@ mod tests {
         lock_state(&st).mouse = Dev::Missing("gone".into());
         assert!(trial_over(&st, until + Duration::from_secs(600)).is_none());
         lock_state(&st).mouse = Dev::Ok(mouse);
-        // a failed try comes again later
+        // a failed try comes again later, however often it fails
         mouse_done(&mut lock_state(&st), None, &MouseCmd::Undo, Some(&edits(1, 2)));
         assert!(trial_over(&st, Instant::now()).is_none());
         assert!(trial_over(&st, Instant::now() + Duration::from_secs(4)).is_some());
+        for _ in 0..30 {
+            mouse_done(&mut lock_state(&st), None, &MouseCmd::Undo, Some(&edits(1, 2)));
+        }
+        assert!(trial_over(&st, Instant::now() + Duration::from_secs(50)).is_none());
+        assert!(trial_over(&st, Instant::now() + Duration::from_secs(61)).is_some());
         mouse_done(&mut lock_state(&st), Some(&edits(2, 1)), &MouseCmd::Undo, Some(&edits(1, 2)));
         assert_eq!(action(&st, 0), Action::Button(1));
         assert!(lock_state(&st).mouse_trial.is_none());
