@@ -109,12 +109,13 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// One window only: a second launch pokes the running app to show itself and exits.
+/// One window only: a second launch pokes the running app to show itself and exits. Without
+/// `poke` (autostart while the app already runs) it exits quietly.
 /// The held lock file is `None` when it couldn't be opened (e.g. a read-only runtime
 /// dir): the app then runs without an flock, best effort, like on Windows.
 #[cfg(unix)]
-fn single_instance() -> Result<Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>, ()> {
-    lock_socket(&socket_path())
+fn single_instance(poke: bool) -> Result<Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>, ()> {
+    lock_socket(&socket_path(), poke)
 }
 
 /// The single-instance socket. Prefer the per-user runtime/cache dir: on macOS
@@ -138,7 +139,7 @@ fn socket_path_in(private: Option<PathBuf>, temp: PathBuf) -> PathBuf {
 /// (e.g. a read-only runtime dir) is not a running instance, so startup then continues
 /// without the flock, best effort.
 #[cfg(unix)]
-fn lock_socket(path: &Path) -> Result<Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>, ()> {
+fn lock_socket(path: &Path, poke: bool) -> Result<Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>, ()> {
     use std::os::unix::net::{UnixListener, UnixStream};
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -152,7 +153,9 @@ fn lock_socket(path: &Path) -> Result<Option<(std::os::unix::net::UnixListener, 
         Some(_) => {
             // the lock file opened but is held: another instance — poke its socket
             // first, so it shows its window (even when hidden in the tray) before exit
-            let _ = UnixStream::connect(path);
+            if poke {
+                let _ = UnixStream::connect(path);
+            }
             return Err(());
         }
         // The lock file itself couldn't be opened (e.g. a read-only runtime dir): no
@@ -250,7 +253,7 @@ fn bug_report_url(st: &State) -> String {
         std::env::consts::ARCH,
         kernel.trim(),
         line(&st.cooler, |c| c.name.to_string()),
-        line(&st.headset, |h| h.name.clone()),
+        line(&st.headset, |h| h.public_name().to_string()),
         line(&st.mic, |m| format!("ALSA card {}", m.card)),
     );
     format!("{REPO}/issues/new?labels=bug&title={}&body={}", urlencoding::encode("Bug: "), urlencoding::encode(&body))
@@ -1297,6 +1300,13 @@ impl eframe::App for App {
                 });
             });
 
+        // an equalizer drag that lost its slider (headset gone, other page) never says it ended
+        #[cfg(target_os = "linux")]
+        if self.eq_draft.is_some() && !ctx.input(|i| i.pointer.any_down()) {
+            self.eq_draft = None;
+            let _ = self.w.sound.send((String::new(), sound::Cmd::Refresh));
+        }
+
         toasts(&ctx, &p, &mut st);
 
         // Saved after the State lock is released: the durable save waits on the disk.
@@ -2294,6 +2304,46 @@ impl App {
 
 // -------------------------------------------------------------- headset
 
+/// The ten band sliders plus Bass and Treble. Returns (moved, let go) over all of them.
+#[cfg(target_os = "linux")]
+fn eq_sliders(ui: &mut Ui, p: &Palette, g: &mut sound::Gains) -> (bool, bool) {
+    // `Edits`: by default egui rounds the value to the step just by showing it and calls that a
+    // change, which would turn a built-in preset with +1.3 dB into a custom one
+    fn db(v: &mut f32) -> Slider<'_> {
+        Slider::new(v, -workers::EQ_MAX..=workers::EQ_MAX).step_by(0.5).clamping(egui::SliderClamping::Edits)
+    }
+    let (mut moved, mut done) = (false, false);
+    let mut track = |r: egui::Response| {
+        moved |= r.changed();
+        done |= r.drag_stopped() || (r.changed() && !r.dragged());
+        r.changed()
+    };
+    ui.columns(10, |cols| {
+        for (i, col) in cols.iter_mut().enumerate() {
+            col.vertical_centered(|ui| {
+                ui.label(RichText::new(format!("{:+.1}", g[i])).small().color(p.sub));
+                ui.spacing_mut().slider_width = 130.0;
+                track(ui.add(db(&mut g[i]).vertical().show_value(false)));
+                ui.label(RichText::new(sound::BANDS[i].1).small());
+            });
+        }
+    });
+    ui.add_space(6.0);
+    let (mut bass, mut treble) = (g[0], g[9]);
+    egui::Grid::new("bass-treble").num_columns(2).show(ui, |ui| {
+        ui.label("Bass");
+        if track(ui.add(db(&mut bass).suffix(" dB").update_while_editing(false))) {
+            *g = sound::with_bass(*g, bass);
+        }
+        ui.end_row();
+        ui.label("Treble");
+        if track(ui.add(db(&mut treble).suffix(" dB").update_while_editing(false))) {
+            *g = sound::with_treble(*g, treble);
+        }
+    });
+    (moved, done)
+}
+
 impl App {
     fn headset(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
         let h = match &st.headset {
@@ -2475,40 +2525,7 @@ impl App {
             ui.add_space(6.0);
 
             let mut g = self.eq_draft.unwrap_or_else(|| workers::preset_gains(s, &s.eq_preset));
-            // (moved, let go) over all the sliders
-            let (mut moved, mut done) = (false, false);
-            let mut track = |r: egui::Response| {
-                moved |= r.changed();
-                done |= r.drag_stopped() || (r.changed() && !r.dragged());
-                r.changed()
-            };
-            let max = workers::EQ_MAX;
-            ui.columns(10, |cols| {
-                for (i, col) in cols.iter_mut().enumerate() {
-                    col.vertical_centered(|ui| {
-                        ui.label(RichText::new(format!("{:+.1}", g[i])).small().color(p.sub));
-                        ui.spacing_mut().slider_width = 130.0;
-                        track(ui.add(Slider::new(&mut g[i], -max..=max).vertical().step_by(0.5).show_value(false)));
-                        ui.label(RichText::new(sound::BANDS[i].1).small());
-                    });
-                }
-            });
-            ui.add_space(6.0);
-            let (mut bass, mut treble) = (g[0], g[9]);
-            fn db(v: &mut f32) -> Slider<'_> {
-                Slider::new(v, -workers::EQ_MAX..=workers::EQ_MAX).step_by(0.5).suffix(" dB").update_while_editing(false)
-            }
-            egui::Grid::new("bass-treble").num_columns(2).show(ui, |ui| {
-                ui.label("Bass");
-                if track(ui.add(db(&mut bass))) {
-                    g = sound::with_bass(g, bass);
-                }
-                ui.end_row();
-                ui.label("Treble");
-                if track(ui.add(db(&mut treble))) {
-                    g = sound::with_treble(g, treble);
-                }
-            });
+            let (moved, done) = eq_sliders(ui, p, &mut g);
             if done {
                 self.eq_draft = None;
                 if g != workers::preset_gains(s, &s.eq_preset) {
@@ -2773,7 +2790,8 @@ fn main() -> eframe::Result {
     #[cfg(unix)]
     let instance = match screenshot {
         Some(_) => None, // test runs don't take the lock
-        None => match single_instance() {
+        // only Linux can start without a window, elsewhere `--tray` is a normal launch
+        None => match single_instance(!(in_tray && cfg!(target_os = "linux"))) {
             Ok(l) => l,
             Err(()) => return Ok(()),
         },
@@ -2989,13 +3007,16 @@ mod tests {
     fn a_refused_second_launch_still_pokes_the_running_instance() {
         let path = std::env::temp_dir().join(format!("rig-hub-test-poke-{}.sock", std::process::id()));
         let lock = path.with_extension("lock");
-        let first = super::lock_socket(&path).unwrap();
+        let first = super::lock_socket(&path, true).unwrap();
         assert!(first.is_some());
         let (listener, _lockfile) = first.unwrap(); // keep the flock held for the whole test
         listener.set_nonblocking(true).unwrap();
+        // `--tray` is refused without a word: no window may pop up at login
+        assert!(super::lock_socket(&path, false).is_err());
+        assert!(listener.accept().is_err(), "a quiet launch must not poke the running app");
         // the second launch is refused, but must connect to the socket so the running
         // instance's accept loop sends TrayMsg::Show (a tray-hidden window comes back)
-        assert!(super::lock_socket(&path).is_err());
+        assert!(super::lock_socket(&path, true).is_err());
         let mut poked = false;
         for _ in 0..100 {
             match listener.accept() {
@@ -3021,7 +3042,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-nodir-{}", std::process::id()));
         let path = dir.join("rig-hub.sock");
         assert!(!dir.exists());
-        let r = super::lock_socket(&path).unwrap();
+        let r = super::lock_socket(&path, true).unwrap();
         assert!(r.is_none(), "no lock file and no live socket: start without the guard");
     }
 
@@ -3029,16 +3050,16 @@ mod tests {
     fn second_launch_is_refused() {
         let path = std::env::temp_dir().join(format!("rig-hub-test-{}.sock", std::process::id()));
         let lock = path.with_extension("lock");
-        let first = super::lock_socket(&path).unwrap();
+        let first = super::lock_socket(&path, true).unwrap();
         assert!(first.is_some());
         // the flock (not just the socket) refuses a second launch at the same moment
-        assert!(super::lock_socket(&path).is_err());
+        assert!(super::lock_socket(&path, true).is_err());
         drop(first);
         // a file left by a crash must not block the next launch (a plain file: macOS can still
         // accept connections on a just-closed listener for a moment, which made this flaky)
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "").unwrap();
-        let next = super::lock_socket(&path).unwrap();
+        let next = super::lock_socket(&path, true).unwrap();
         assert!(next.is_some());
         drop(next);
         let _ = std::fs::remove_file(&path);
@@ -3552,6 +3573,21 @@ mod status_tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn showing_a_built_in_preset_does_not_edit_it() {
+        for (name, gains) in &sound::PRESETS {
+            let ctx = egui::Context::default();
+            let mut g = *gains;
+            for _ in 0..2 {
+                run_frame(&ctx, vec![], |ui| {
+                    assert_eq!(eq_sliders(ui, &theme::by_name(""), &mut g), (false, false), "{name}");
+                });
+                assert_eq!(g, *gains, "{name}");
+            }
+        }
+    }
+
     /// Clicks the number box right of a slider, types `keys` one per frame and presses Enter,
     /// then lets a second pass. Returns everything `f` reported, in order.
     #[cfg(target_os = "linux")]
@@ -3846,6 +3882,15 @@ mod status_tests {
         assert!(decoded.contains("Cooler: unavailable (x y)"), "{decoded}");
         assert!(decoded.contains("Mic: loading"), "{decoded}");
         assert!(decoded.contains(VERSION), "{decoded}");
+    }
+
+    #[test]
+    fn a_bluetooth_headset_name_stays_out_of_the_bug_report() {
+        let headset = Dev::Ok(audio::Headset { name: "Anna's Buds".into(), bluetooth: true, ..Default::default() });
+        let url = bug_report_url(&State { headset, ..Default::default() });
+        let decoded = urlencoding::decode(&url).unwrap();
+        assert!(!decoded.contains("Anna"), "{decoded}");
+        assert!(decoded.contains("Headset: Bluetooth"), "{decoded}");
     }
 
     #[test]

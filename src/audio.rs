@@ -76,15 +76,25 @@ pub struct Headset {
     pub mic_muted: Option<bool>,
     /// USB vendor and product id, to find its sound device
     pub usb: Option<(u16, u16)>,
+    /// headsetcontrol lists more headsets than this one, so it has to be told which one to set
+    pub one_of_many: bool,
+    /// Bluetooth headsets are often named after their owner: keep the name out of bug reports
+    pub bluetooth: bool,
     /// set = the headset keeps its own settings and can be asked for them
     pub live: Option<Live>,
 }
 
+/// With several headsets listed, the first one that is on. A G535 comes last, because
+/// `g535` asks that one directly.
 pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
     let v: serde_json::Value = serde_json::from_str(json)?;
-    let Some(d) = v["devices"].as_array().and_then(|a| a.first()) else {
-        return Ok(None);
-    };
+    let all: Vec<Headset> = v["devices"].as_array().map(|a| a.iter().map(parse_device).collect()).unwrap_or_default();
+    let one_of_many = all.len() > 1;
+    let best = all.into_iter().min_by_key(|h| (h.battery == Battery::Off, h.is_g535()));
+    Ok(best.map(|h| Headset { one_of_many, ..h }))
+}
+
+fn parse_device(d: &serde_json::Value) -> Headset {
     let level = d["battery"]["level"].as_i64().and_then(|l| u8::try_from(l).ok());
     let caps: Vec<&str> = d["capabilities"]
         .as_array()
@@ -104,7 +114,7 @@ pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
         _ => Battery::Off,
     };
     let usb_id = |k: &str| u16::from_str_radix(d[k].as_str()?.strip_prefix("0x")?, 16).ok();
-    Ok(Some(Headset {
+    Headset {
         // "product" is an empty string when the receiver has no USB product name
         name: [&d["product"], &d["device"]]
             .into_iter()
@@ -120,7 +130,31 @@ pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
         mic_muted: None,
         usb: usb_id("id_vendor").zip(usb_id("id_product")),
         live: None,
-    }))
+        one_of_many: false,
+        bluetooth: false,
+    }
+}
+
+impl Headset {
+    pub fn is_g535(&self) -> bool {
+        self.usb == Some((0x046d, 0x0ac4))
+    }
+
+    /// Tells two headsets apart: by USB id, or by name when there is none.
+    pub fn id(&self) -> String {
+        self.usb.map_or_else(|| self.name.clone(), |(v, p)| format!("{v:04x}:{p:04x}"))
+    }
+
+    /// For a bug report, which is public.
+    pub fn public_name(&self) -> &str {
+        if self.bluetooth { "Bluetooth" } else { &self.name }
+    }
+
+    /// The `-d` headsetcontrol needs, which refuses a setting when it sees several headsets.
+    /// Only then, since 3.0 doesn't know `-d`.
+    pub fn selector(&self) -> Option<String> {
+        self.usb.filter(|_| self.one_of_many).map(|(v, p)| format!("0x{v:04x}:0x{p:04x}"))
+    }
 }
 
 pub fn headset() -> Result<Option<Headset>> {
@@ -137,9 +171,15 @@ fn parse_headset_output(success: bool, stdout: &str, stderr: &str) -> Result<Opt
     Ok(headset)
 }
 
-/// `flag` is "-s" (sidetone 0-128) or "-i" (auto-off minutes 0-90).
-pub fn headset_set(flag: &str, value: u32) -> Result<()> {
-    let out = device_output(command("headsetcontrol"), &[flag, &value.to_string()])?;
+/// `flag` is "-s" (sidetone 0-128) or "-i" (auto-off minutes 0-90). `device` is the
+/// headset's `selector`.
+pub fn headset_set(device: Option<&str>, flag: &str, value: u32) -> Result<()> {
+    let value = value.to_string();
+    let mut args = vec![flag, &value];
+    if let Some(d) = device {
+        args.extend(["-d", d]);
+    }
+    let out = device_output(command("headsetcontrol"), &args)?;
     parse_set_output(out.status.success(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
 }
 
@@ -572,6 +612,27 @@ mod tests {
             assert_eq!(hs80_linux_request(property), linux);
             assert_eq!(hs80_windows_request(property), windows);
         }
+    }
+
+    #[test]
+    fn of_several_headsets_the_one_that_is_on_is_picked_and_named() {
+        let dev = |vid: &str, pid: &str, status: &str| {
+            format!(r#"{{"product":"{pid}","id_vendor":"{vid}","id_product":"{pid}","battery":{{"status":"{status}","level":50}}}}"#)
+        };
+        let pick = |all: &[String]| parse_headset(&format!(r#"{{"devices":[{}]}}"#, all.join(","))).unwrap().unwrap();
+        let g535 = |status| dev("0x046d", "0x0ac4", status);
+        let other = |status| dev("0x1b1c", "0x2a02", status);
+        let (on, off) = ("BATTERY_AVAILABLE", "BATTERY_UNAVAILABLE");
+
+        // whatever the order, a headset that is off never hides one that is on
+        for all in [[g535(off), other(on)], [other(on), g535(off)], [g535(on), other(on)], [g535(off), other(off)]] {
+            let h = pick(&all);
+            assert_eq!(h.usb, Some((0x1b1c, 0x2a02)));
+            assert_eq!(h.selector().as_deref(), Some("0x1b1c:0x2a02"));
+        }
+        assert!(pick(&[g535(on), other(off)]).is_g535());
+        // alone it needs no -d, which older versions don't know
+        assert_eq!(pick(&[other(on)]).selector(), None);
     }
 
     /// A receiver that answers every GET, with `extra` reports arriving ahead of the first answer.

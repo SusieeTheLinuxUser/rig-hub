@@ -1551,7 +1551,8 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = (String::new(), Warned::No); // (headset, state)
     let mut was_ok = false;
     let mut was_off = false;
-    let mut was_name = String::new();
+    let mut was_id = String::new();
+    let mut device: Option<String> = None; // the headset the settings go to, if it must be named
     let mut resend: Vec<Resend> = Vec::new();
     // the confirmed values live in State (conf_sidetone/conf_idle), seeded from Settings at
     // startup, so a crashed-and-restarted worker (go) keeps them: a rejected command reverts
@@ -1567,10 +1568,10 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     loop {
         match recv_tick(rx, next_poll, Instant::now()) {
             Tick::Command(HeadsetCmd::Sidetone(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Sidetone, seq, v, &mut resend, audio::headset_set);
+                set_or_revert(&st, &ctx, HField::Sidetone, seq, v, &mut resend, |f, v| audio::headset_set(device.as_deref(), f, v));
             }
             Tick::Command(HeadsetCmd::Idle(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Idle, seq, v, &mut resend, audio::headset_set);
+                set_or_revert(&st, &ctx, HField::Idle, seq, v, &mut resend, |f, v| audio::headset_set(device.as_deref(), f, v));
             }
             #[cfg(target_os = "linux")]
             Tick::Command(HeadsetCmd::Live(knob, v)) => {
@@ -1618,20 +1619,23 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 // retries are deferred to later polls: the poll that just detected the (re)connect
                 // must not fire them again immediately — the headset may not take writes yet
                 // switching from one headset to another counts too: the new one was hidden so far
-                let name = dev.ok().map(|h| h.name.clone()).unwrap_or_default();
-                let came = came_back(was_ok && name == was_name, was_off, &dev);
-                was_name = name;
-                // one that keeps its own settings (live) needs nothing; the saved ones are another headset's
-                let keeps_its_own = matches!(&dev, Dev::Ok(h) if h.live.is_some());
+                let id = dev.ok().map(|h| h.id()).unwrap_or_default();
+                let came = came_back(was_ok && id == was_id, was_off, &dev);
+                was_id = id;
+                device = dev.ok().and_then(|h| h.selector());
+                let set = |f: &str, v| audio::headset_set(device.as_deref(), f, v);
+                // the G535 keeps its own settings and needs nothing; the saved ones are another
+                // headset's. Also when it was read through headsetcontrol (so without `live`)
+                let keeps_its_own = matches!(&dev, Dev::Ok(h) if h.live.is_some() || h.is_g535());
                 if keeps_its_own {
                     resend.clear();
                 } else if came {
-                    resend = reapply(&st, &ctx).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
+                    resend = reapply(&st, &ctx, set).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
                 }
                 // bounded retry of failed re-sends on later live polls while the headset stays
                 // connected; a later detected reconnect restarts the count via came above
                 if !came && usable(&dev) && !resend.is_empty() {
-                    resend = retry_round(&st, &ctx, std::mem::take(&mut resend), &audio::headset_set);
+                    resend = retry_round(&st, &ctx, std::mem::take(&mut resend), &set);
                 }
                 was_ok = matches!(&dev, Dev::Ok(_));
                 was_off = matches!(&dev, Dev::Ok(h) if h.battery == audio::Battery::Off);
@@ -1717,7 +1721,7 @@ fn bluetooth_entry(name: String, battery: Option<audio::PowerDevice>) -> audio::
             None => audio::Battery::Unknown,
         }
     });
-    audio::Headset { name, battery, ..Default::default() }
+    audio::Headset { name, battery, bluetooth: true, ..Default::default() }
 }
 
 // ------------------------------------------------------------------ sound
@@ -1833,14 +1837,11 @@ fn reapply_list(s: &State) -> Vec<(&'static str, u32, &'static str)> {
 
 /// Re-send the last confirmed sidetone/auto-off to a headset that just (re)appeared.
 /// Returns the entries that failed, for the bounded retry on later polls.
-fn reapply(st: &Shared, ctx: &Context) -> Vec<(&'static str, u32, &'static str)> {
-    reapply_with(st, ctx, audio::headset_set)
-}
-
+///
 /// The todo list is computed under the lock and the lock released before any device I/O:
 /// holding it across the loop would stall the UI during each write and deadlock the worker
 /// on the first failed re-send, when `toast` locks the same mutex. Returns the failed entries.
-fn reapply_with(
+fn reapply(
     st: &Shared,
     ctx: &Context,
     set: impl Fn(&str, u32) -> anyhow::Result<()>,
@@ -2395,7 +2396,7 @@ mod tests {
         let (done_tx, done_rx) = channel();
         let (st2, ctx2) = (st.clone(), ctx.clone());
         let failed = std::thread::spawn(move || {
-            let failed = reapply_with(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")));
+            let failed = reapply(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")));
             let _ = done_tx.send(());
             failed
         });

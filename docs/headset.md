@@ -16,7 +16,7 @@ Code: `src/g535.rs`, `src/sound.rs`, `src/audio.rs` (`headsetcontrol`, `amixer`,
 
 ## Which headset is shown
 
-- `find_headset` asks the G535 first, then headsetcontrol. A G535 that is off gives way to another headset that is on.
+- `find_headset` asks the G535 first, then headsetcontrol. A G535 that is off gives way to another headset that is on. With several headsets listed, headsetcontrol refuses a setting without `-d VID:PID`; `selector` adds it only then, because 3.0 doesn't know `-d`.
 - If none of them is on, a connected Bluetooth headset (PipeWire form factor headset or headphone, never a speaker) takes its place on the page, with UPower's battery. Settings are never re-sent to it.
 
 ## Logitech G535 (046d:0ac4, Linux)

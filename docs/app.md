@@ -38,7 +38,7 @@ Code: `src/main.rs`, `src/theme.rs`, `plasmoid/`, and `State` / `Settings` in `s
 ## Autostart
 
 - The switch in Settings is the file `~/.config/autostart/rig-hub.desktop` itself, nothing in settings.json, so it can't disagree with the desktop's own autostart page. It runs the current binary with `--tray`.
-- `--tray` waits up to 30 s for a tray host (at login the panel may come later), builds `App` with an empty egui context and goes straight to `wait_in_tray`. Without a tray host the window opens: there would be no way back in.
+- `--tray` waits up to 30 s for a tray host (at login the panel may come later), builds `App` with an empty egui context and goes straight to `wait_in_tray`. Without a tray host the window opens: there would be no way back in. If Rig Hub already runs, `--tray` exits without opening its window.
 
 ## One instance
 
