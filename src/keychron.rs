@@ -239,7 +239,7 @@ const STEPS: [&str; 8] = [
     "Click Flash Firmware and wait until it says it is done. Until then: don't touch the cable, don't close the browser, don't let the PC sleep.",
     "Pull the cable out and plug it in again. Look at your keys here. If they are gone: More, Load from a file, then Save.",
 ];
-const DFU_RULE: &str = r#"echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="df11", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/71-rig-hub-dfu.rules && sudo udevadm control --reload-rules"#;
+const DFU_RULE: &str = r#"sudo mkdir -p /run/udev/rules.d && echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="df11", TAG+="uaccess"' | sudo tee /run/udev/rules.d/71-rig-hub-dfu.rules && sudo udevadm control --reload-rules"#;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hold {
@@ -389,7 +389,10 @@ impl Panel {
         let watch = (self.tab == Tab::Test || (self.tab == Tab::Macros && self.recording.is_some())) && here;
         // also while the keyboard is gone: it is, in the middle of an update
         self.guide(ui.ctx(), p, st.keychron.ok(), shared, ctx);
-        let keychron_seen = st.keyboards.ok().is_some_and(|all| all.iter().any(|k| k.name.to_lowercase().contains("keychron")));
+        let keychrons: Vec<_> = st.keyboards.ok().into_iter().flatten().filter(|k| k.name.to_lowercase().contains("keychron")).collect();
+        let keychron_seen = !keychrons.is_empty();
+        // on the cable and still not ours. A V6 Max that was just plugged in takes a moment
+        let other_model = keychrons.iter().any(|k| k.connected && k.link == "USB" && !k.name.contains("V6 Max"));
         let State { keychron, kc_watch, kc_events, kc_firmware, .. } = st;
         let live = match keychron {
             Dev::Ok(live) => live,
@@ -400,6 +403,11 @@ impl Panel {
                 self.recording = None;
                 if !why.is_empty() {
                     card(ui, p, "Keychron", |ui| ui.label(RichText::new(why.as_str()).color(p.sub)));
+                } else if other_model {
+                    card(ui, p, "Keychron", |ui| {
+                        ui.label(RichText::new("Rig Hub can't change this Keychron yet").font(bold(15.0)));
+                        ui.label(RichText::new("Supported so far: V6 Max (ANSI, with knob).").color(p.sub));
+                    });
                 } else if keychron_seen {
                     card(ui, p, "Keychron", |ui| {
                         ui.label(RichText::new("🔌  Plug the keyboard in with its USB cable to change it").font(bold(15.0)).color(p.warn));
@@ -459,7 +467,8 @@ impl Panel {
         }
 
         // leaving ends a recording: the keys of Alt+Tab would stay down in it
-        let mut stop = !here;
+        // so does the sidebar's firmware note, which opens another tab
+        let mut stop = !here || (self.recording.is_some() && self.tab != Tab::Macros);
         card(ui, p, "", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&live.board.name).font(bold(17.0)));
@@ -1168,7 +1177,7 @@ impl Panel {
                     ui.label(RichText::new(format!("Step {}", i + 1)).font(bold(13.5)).color(p.accent));
                     ui.label(*step);
                     if i == 0 && ui.add_enabled(live.is_some(), egui::Button::new("Save to a file…")).on_disabled_hover_text("The keyboard is not connected.").clicked() && let Some(live) = live {
-                        export(live.saved.clone(), shared.clone(), wctx.clone());
+                        export(live.cfg.clone(), shared.clone(), wctx.clone());
                     }
                     if i == 2 && ui.button("Open launcher.keychron.com").clicked() {
                         crate::open_url("https://launcher.keychron.com/");
@@ -1178,7 +1187,7 @@ impl Panel {
                 ui.label(RichText::new("If it goes wrong").font(bold(13.5)).color(p.warn));
                 ui.label("It broke off, or the keyboard stays dead: start again at step 5. If Esc does nothing, pull off the space bar's cap and hold the small button left of its switch instead of Esc.");
                 ui.add_space(4.0);
-                ui.label("Match Device shows nothing on Linux: the browser has no permission yet. Unplug the keyboard and plug it in without Esc, so it types again. Run this command in a terminal, then start again at step 5. Or use a Windows PC or a Mac.");
+                ui.label("Match Device shows nothing on Linux: the browser has no permission yet. Unplug the keyboard and plug it in without Esc, so it types again. Run this command in a terminal, then start again at step 5. It lasts until you restart the PC. Or use a Windows PC or a Mac.");
                 ui.label(RichText::new(DFU_RULE).monospace().small());
                 if ui.small_button("Copy the command").clicked() {
                     ui.ctx().copy_text(DFU_RULE.into());

@@ -820,11 +820,13 @@ pub fn plugged() -> Option<(&'static Board, [u16; 3])> {
     let api = hidapi::HidApi::new().ok()?;
     api.device_list()
         .filter(|d| d.vendor_id() == VID && d.usage_page() == USAGE_PAGE && d.usage() == USAGE)
-        .find_map(|d| Some((board(d.product_id())?, usb_version(d.release_number()))))
+        .find_map(|d| Some((board(d.product_id())?, usb_version(d.release_number())?)))
 }
 
-fn usb_version(bcd: u16) -> [u16; 3] {
-    [(bcd >> 12) * 10 + (bcd >> 8 & 15), bcd >> 4 & 15, bcd & 15]
+/// Four decimal digits. None when one of them isn't.
+fn usb_version(bcd: u16) -> Option<[u16; 3]> {
+    let digits = (0..4).all(|i| bcd >> (4 * i) & 15 <= 9);
+    digits.then_some([(bcd >> 12) * 10 + (bcd >> 8 & 15), bcd >> 4 & 15, bcd & 15])
 }
 
 impl Board {
@@ -1288,7 +1290,7 @@ pub mod tests {
         assert_eq!(b.newest_firmware(br#"{"code":200,"data":null}"#), None);
         assert_eq!(b.newest_firmware(b"<html>"), None);
         assert_eq!(["v1.1.2", " 1.10.0 ", "1.1", "1.1.2.3", "1.+1.2", ""].map(version), [Some([1, 1, 2]), Some([1, 10, 0]), None, None, None, None]);
-        assert_eq!([usb_version(0x0112), usb_version(0x1203)], [[1, 1, 2], [12, 0, 3]]);
+        assert_eq!([0x0112, 0x1203, 0x01A2, 0xFFFF].map(usb_version), [Some([1, 1, 2]), Some([12, 0, 3]), None, None]);
     }
 
     #[test]
