@@ -247,6 +247,7 @@ pub struct Light {
 pub struct Part {
     pub name: String,
     pub leds: usize,
+    pub connected: usize,
     /// the user has to say how many lights are connected: (fewest, most)
     pub count: Option<(u32, u32)>,
     x: Option<Vec<f32>>,
@@ -287,7 +288,9 @@ const LIGHTS: &str = "Lights";
 fn lights(all: &[Controller]) -> Vec<Option<Light>> {
     // a mouse can be found by two of OpenRGB's drivers, over the same connection
     let port = |c: &Controller| c.location.split_whitespace().find(|w| w.starts_with("/dev/hidraw")).map(str::to_string);
-    let twice = |i: usize| port(&all[i]).is_some_and(|p| all[..i].iter().any(|c| c.name == all[i].name && port(c).as_ref() == Some(&p)));
+    let ports: Vec<_> = all.iter().map(port).collect();
+    let double: Vec<bool> = (0..all.len()).map(|i| ports[i].is_some() && (0..i).any(|j| ports[j] == ports[i] && all[j].name == all[i].name)).collect();
+    let twice = |i: usize| double[i];
     let nth = |i: usize| all[..i].iter().enumerate().filter(|(j, c)| c.name == all[i].name && !twice(*j)).count() + 1;
     // the names, still without their numbers
     let mut kinds: Vec<Option<String>> = vec![None; all.len()];
@@ -317,6 +320,7 @@ fn lights(all: &[Controller]) -> Vec<Option<Light>> {
                 parts: c.zones.iter().map(|z| Part {
                     name: z.name.trim_start_matches("Hue 2 ").to_string(),
                     leds: z.leds,
+                    connected: z.connected,
                     count: (z.min < z.max).then_some((z.min as u32, z.max.min(1000) as u32)),
                     x: z.x.clone(),
                 }).collect(),
@@ -683,7 +687,7 @@ mod tests {
     }
 
     fn device(name: &str, serial: &str, location: &str) -> Controller {
-        let zone = |leds, max| crate::openrgb::Zone { name: "Hue 2 Channel 1".into(), leds, min: 0, max, x: None };
+        let zone = |leds, max| crate::openrgb::Zone { name: "Hue 2 Channel 1".into(), leds, connected: leds, min: 0, max, x: None };
         Controller { id: 0, kind: 4, name: name.into(), serial: serial.into(), location: location.into(), zones: vec![zone(3, 40), zone(2, 0)], leds: 5, direct: None }
     }
 
@@ -704,7 +708,7 @@ mod tests {
     }
 
     fn a_device(still: bool) -> Device {
-        let part = Part { name: String::new(), leds: 2, count: None, x: None };
+        let part = Part { name: String::new(), leds: 2, connected: 2, count: None, x: None };
         let light = Light { key: "k".into(), name: String::new(), model: String::new(), icon: "", parts: vec![part], untouched: None, still };
         let from = Controller { id: 0, kind: 0, name: String::new(), serial: String::new(), location: String::new(), zones: vec![], leds: 2, direct: None };
         Device { from, light, shown: None, sent: Instant::now(), wanted: (Vec::new(), Instant::now()) }

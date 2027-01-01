@@ -218,8 +218,8 @@ impl Panel {
                 if let Some((min, max)) = part.count {
                     ui.horizontal(|ui| {
                         ui.label("Lights connected here");
-                        if let Some(n) = crate::live_slider(ui, &format!("count {} {i}", l.key), part.leds as u32, min..=max, |n| n.to_string())
-                            && n as usize != part.leds
+                        if let Some(n) = crate::live_slider(ui, &format!("count {} {i}", l.key), part.connected as u32, min..=max, |n| n.to_string())
+                            && n as usize != part.connected
                         {
                             send(Cmd::Count(l.key.clone(), i, n));
                         }

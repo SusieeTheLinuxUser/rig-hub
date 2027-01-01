@@ -50,7 +50,10 @@ pub struct Controller {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Zone {
     pub name: String,
+    /// how many colors it takes
     pub leds: usize,
+    /// how many lights are connected: more than `leds` on a strip that only shows one color
+    pub connected: usize,
     /// how many lights the user may say are connected here; the same number twice = fixed
     pub min: usize,
     pub max: usize,
@@ -84,7 +87,8 @@ impl<'a> Reader<'a> {
     fn text(&mut self) -> Result<String> {
         let n = self.u16()?;
         let b = self.take(n)?;
-        Ok(String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or_default()).trim().to_string())
+        // real names are short, and a page full of endless ones would hang
+        Ok(String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or_default()).trim().chars().take(200).collect())
     }
 }
 
@@ -128,7 +132,8 @@ fn grid(b: &[u8], leds: usize) -> Option<Vec<f32>> {
 fn zone(r: &mut Reader, version: u32) -> Result<Zone> {
     let name = r.text()?;
     r.u32()?; // type
-    let (mut min, mut max, mut leds) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
+    let (min, max, connected) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
+    let mut leds = connected;
     // the count of every light travels as 16 bits elsewhere
     if leds > usize::from(u16::MAX) {
         bail!("OpenRGB names a part with {leds} lights.");
@@ -148,7 +153,6 @@ fn zone(r: &mut Reader, version: u32) -> Result<Zone> {
     // a strip that only takes one color: OpenRGB names its real length, but has one light for it
     if version >= 5 && r.u32()? & ONE_COLOR != 0 {
         leds = leds.min(1);
-        (min, max) = (leds, leds);
     }
     if version >= 6 {
         r.u32()?; // active mode
@@ -157,7 +161,7 @@ fn zone(r: &mut Reader, version: u32) -> Result<Zone> {
         }
         r.text()?; // the name the user gave it
     }
-    Ok(Zone { name, leds, min, max, x })
+    Ok(Zone { name, leds, connected, min, max, x })
 }
 
 fn controller(id: u32, data: &[u8], version: u32) -> Result<Controller> {
@@ -483,7 +487,7 @@ pub mod tests {
         for v in OLDEST..=VERSION {
             let c = controller(9, &a_controller(v), v).unwrap();
             assert_eq!((c.id, c.kind, c.name.as_str(), c.serial.as_str(), c.leds), (9, 4, "Fans", "S1", 6), "{v}");
-            assert_eq!(c.zones[0], Zone { name: "Strip".into(), leds: 3, min: 0, max: 40, x: None });
+            assert_eq!(c.zones[0], Zone { name: "Strip".into(), leds: 3, connected: 3, min: 0, max: 40, x: None });
             assert_eq!(c.zones[1].x, Some(vec![0.0, 1.0, 1.0]));
             let d = c.direct.unwrap();
             assert_eq!((d.index, d.saves), (1, false));
@@ -507,7 +511,8 @@ pub mod tests {
             d.extend(ONE_COLOR.to_le_bytes());
             zone(&mut Reader(&d), 5).unwrap()
         };
-        assert_eq!([0, 1, 30].map(|n| (strip(n).leds, strip(n).min, strip(n).max)), [(0, 0, 0), (1, 1, 1), (1, 1, 1)]);
+        // none connected yet: the user has to be able to say how many
+        assert_eq!([0, 1, 30].map(|n| (strip(n).leds, strip(n).connected, strip(n).max)), [(0, 0, 30), (1, 1, 30), (1, 30, 30)]);
     }
 
     #[test]

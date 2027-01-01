@@ -1695,6 +1695,10 @@ fn mouse_done(st: &mut State, before: Option<&crate::mouse::Edits>, cmd: &MouseC
     if let (Dev::Ok(m), Some(edits)) = (&mut st.mouse, edits) {
         edits.apply(m);
     }
+    // the stage read before the switch is old now, and the next save must not go back to it
+    if matches!(cmd, MouseCmd::Activate(..)) {
+        st.dpi_stage = None;
+    }
     match cmd {
         MouseCmd::Save(model, _, true) => {
             let (mut undo, mut kept) = (before.clone(), edits.cloned().unwrap_or_default());
@@ -3219,6 +3223,17 @@ mod tests {
     /// Writes to the mouse that is plugged in: its last button and a DPI stage, then both back.
     /// Quit Rig Hub first: its HID++ reads can make the flash write fail.
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_switch_forgets_the_stage_read_before_it() {
+        let none = crate::mouse::Edits::default();
+        let activate = MouseCmd::Activate("m".into(), zbus::OwnedObjectPath::try_from("/r").unwrap(), "Resolution");
+        let mut st = State { dpi_stage: Some(3), ..Default::default() };
+        mouse_done(&mut st, None, &activate, None);
+        assert_eq!(st.dpi_stage, Some(3), "it was refused");
+        mouse_done(&mut st, Some(&none), &activate, None);
+        assert_eq!(st.dpi_stage, None);
+    }
+
     #[test]
     #[ignore = "writes to a real mouse"]
     fn on_a_real_mouse() {
