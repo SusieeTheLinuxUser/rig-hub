@@ -13,6 +13,8 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - Logitech G535 (Linux): Rig Hub talks to it directly, so HeadsetControl isn't needed. It shows
   the sidetone and auto-off the headset really has, offers only the timer steps it knows, and uses
   a separate battery curve while charging. Not tested on a real one yet.
+- Mouse page: the button name is on the left, and what it does on the right is the thing you click
+  to change it. Recording a key is in the same list.
 - Headset page (Linux): volume, mute, microphone level, and a 10-band equalizer with six presets,
   your own presets, bass and treble sliders, and a preset per game. It needs PipeWire with
   WirePlumber 0.5 or newer, and stops when Rig Hub does.

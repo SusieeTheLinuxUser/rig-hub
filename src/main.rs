@@ -2041,6 +2041,70 @@ fn button_name(model: &str, i: u32) -> String {
     format!("Extra button {}", i - 4)
 }
 
+/// The right side of a button's row: what it does, and the list to change it.
+/// Returns the newly picked action.
+#[cfg(target_os = "linux")]
+fn button_action(
+    ui: &mut Ui,
+    p: &Palette,
+    profile: u32,
+    b: &mouse::Button,
+    max_button: u32,
+    left_clicks: usize,
+    capture: &mut Option<(u32, usize)>,
+) -> Option<mouse::Action> {
+    use mouse::{Action, KEY, MACRO};
+
+    let index = b.index as usize;
+    let fixed = if b.action == Action::Macro || b.types == [MACRO] {
+        Some("Macros can be edited in Piper for now.")
+    } else if mouse::only_left_click(&b.action, left_clicks) {
+        // one misclick here would write a profile with no left click onto the mouse
+        Some("Your only left click, so it's locked. Give another button \"Left click\" first.")
+    } else {
+        None
+    };
+    // a recording belongs to one button on one profile: a profile switch meanwhile hides it
+    // instead of remapping the same button on the other profile
+    if fixed.is_none() && capture_target_matches(*capture, profile, index) {
+        pill(ui, "Press a key…", p.accent, theme::on(p.accent));
+        let code = ui.input(|i| keys::captured(&i.events));
+        if ui.button("Cancel").clicked() || code.is_some() {
+            *capture = None;
+        }
+        return code.map(Action::Key);
+    }
+    let mut set = None;
+    ui.add_enabled_ui(fixed.is_none(), |ui| {
+        egui::ComboBox::from_id_salt(("action", profile, index)).width(250.0).height(420.0).selected_text(b.action.label()).show_ui(ui, |ui| {
+            if b.types.contains(&KEY) {
+                if ui.selectable_label(false, "⌨  Type a key: press it…").clicked() {
+                    *capture = Some((profile, index));
+                }
+                ui.separator();
+            }
+            for a in Action::choices(&b.types, max_button) {
+                if ui.selectable_label(a == b.action, a.label()).clicked() {
+                    set = Some(a);
+                }
+            }
+            if b.types.contains(&KEY) {
+                ui.separator();
+                ui.label(RichText::new("Media and modifier keys").small().color(p.sub));
+                for (code, name) in keys::uncapturable() {
+                    if ui.selectable_label(b.action == Action::Key(code), name).clicked() {
+                        set = Some(Action::Key(code));
+                    }
+                }
+            }
+        });
+    });
+    if let Some(why) = fixed {
+        ui.label(RichText::new(why).small().color(p.sub));
+    }
+    set
+}
+
 /// Index into `allowed` for the DPI slider. An exact step wins even when the
 /// list isn't sorted; a DPI above every step stays on the highest, not the lowest.
 #[cfg(target_os = "linux")]
@@ -2063,7 +2127,7 @@ fn dpi_slider_index(allowed: &[u32], dpi: u32) -> usize {
 #[cfg(target_os = "linux")]
 impl App {
     fn mouse(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
-        use mouse::{Action, KEY, MACRO};
+        use mouse::Action;
         use workers::MouseCmd;
 
         let m = match &mut st.mouse {
@@ -2112,101 +2176,45 @@ impl App {
             return missing(ui, p, "No active profile", "ratbagd reports no active profile.", &[]);
         };
 
-        card(ui, p, "Buttons", |ui| {
-            ui.label(RichText::new("Click a button on the mouse or its label to change what it does.").color(p.sub));
-            ui.add_space(6.0);
-            let art = self.diagram.as_mut().and_then(|d| d.1.as_mut());
-            match art {
-                Some(art) => {
-                    let labels: Vec<(usize, String)> = prof.buttons.iter().map(|b| (b.index as usize, b.action.label())).collect();
-                    ui.vertical_centered(|ui| {
-                        if let Some(i) = art.show(ui, &labels, self.selected, p.accent, p.text, p.sub) {
-                            self.selected = Some(i);
-                            self.capture = None;
-                        }
-                    });
-                }
-                None => {
-                    // no artwork (Piper not installed): plain list. A timeout leaves
-                    // `diagram` empty so the next visit can retry, without the install hint.
-                    egui::Grid::new("buttons").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
-                        for b in &prof.buttons {
-                            let sel = self.selected == Some(b.index as usize);
-                            if ui.selectable_label(sel, button_name(&model, b.index)).clicked() {
-                                self.selected = Some(b.index as usize);
-                                self.capture = None;
-                            }
-                            ui.label(RichText::new(b.action.label()).color(p.sub));
-                            ui.end_row();
-                        }
-                    });
-                    if self.diagram.is_some() && !self.diagram_gave_up {
-                        ui.label(RichText::new("Install Piper to get a picture of your mouse here.").small().color(p.sub));
-                    }
-                }
-            }
-        });
-
         let max_button = prof.buttons.iter().map(|b| b.index + 1).max().unwrap_or(11);
         let left_clicks = prof.buttons.iter().filter(|b| b.action == Action::Button(1)).count();
-        if let Some(b) = self.selected.and_then(|i| prof.buttons.iter_mut().find(|b| b.index as usize == i)) {
-            let mut set = None;
-            card(ui, p, &format!("{} · button {}", button_name(&model, b.index), b.index + 1), |ui| {
-                if b.action == Action::Macro || b.types == [MACRO] {
-                    ui.label("This button runs a macro. Macros can be edited in Piper for now.");
-                    return;
-                }
-                if mouse::only_left_click(&b.action, left_clicks) {
-                    // one misclick here would write a profile with no left click onto the mouse
-                    ui.label("This is the only left click on this profile, so it can't be changed here. Set another button to \"Left click\" first.");
-                    return;
-                }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Does").color(p.sub));
-                    egui::ComboBox::from_id_salt("action").width(240.0).selected_text(b.action.label()).show_ui(ui, |ui| {
-                        for a in Action::choices(&b.types, max_button) {
-                            if ui.selectable_label(a == b.action, a.label()).clicked() {
-                                set = Some(a);
-                            }
-                        }
-                    });
-                });
-                if !b.types.contains(&KEY) {
-                    return;
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Or types").color(p.sub));
-                    if self.capture.is_some() {
-                        pill(ui, "Press a key…", p.accent, theme::on(p.accent));
-                        if let Some(code) = ui.input(|i| keys::captured(&i.events)) {
-                            // apply only if the editor still targets where recording started;
-                            // a HID++ profile switch meanwhile cancels instead of remapping
-                            // the same button index on the other profile
-                            if capture_target_matches(self.capture, prof.index, b.index as usize) {
-                                set = Some(Action::Key(code));
-                            }
-                            self.capture = None;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.capture = None;
-                        }
-                    } else if ui.button("⌨ Record a key").clicked() {
-                        self.capture = Some((prof.index, b.index as usize));
+        let mut set = None;
+        // a recording started on another profile is over
+        self.capture = self.capture.filter(|c| c.0 == prof.index);
+        card(ui, p, "Buttons", |ui| {
+            if let Some(art) = self.diagram.as_mut().and_then(|d| d.1.as_mut()) {
+                ui.label(RichText::new("Click a button in the picture to find it in the list.").color(p.sub));
+                ui.add_space(6.0);
+                let labels: Vec<(usize, String)> = prof.buttons.iter().map(|b| (b.index as usize, b.action.label())).collect();
+                ui.vertical_centered(|ui| {
+                    if let Some(i) = art.show(ui, &labels, self.selected, p.accent, p.text, p.sub) {
+                        self.selected = Some(i);
+                        self.capture = None;
                     }
-                    egui::ComboBox::from_id_salt("special-keys").selected_text("Media & modifier keys").show_ui(ui, |ui| {
-                        for (code, name) in keys::uncapturable() {
-                            if ui.selectable_label(b.action == Action::Key(code), name).clicked() {
-                                set = Some(Action::Key(code));
-                            }
+                });
+                ui.add_space(6.0);
+            }
+            egui::Grid::new("buttons").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
+                for b in &prof.buttons {
+                    let found = self.selected == Some(b.index as usize);
+                    ui.label(RichText::new(button_name(&model, b.index)).color(if found { p.accent } else { p.text }));
+                    ui.horizontal(|ui| {
+                        if let Some(a) = button_action(ui, p, prof.index, b, max_button, left_clicks, &mut self.capture) {
+                            set = Some((b.path.clone(), a));
                         }
                     });
-                });
+                    ui.end_row();
+                }
             });
-            if let Some(a) = set {
-                // the worker applies the action once ratbagd has taken it
-                let _ = self.w.mouse.send(MouseCmd::Action(model.clone(), b.path.clone(), a));
+            // no picture without Piper's artwork. A timeout leaves `diagram` empty so the next
+            // visit can retry, without the install hint.
+            if self.diagram.as_ref().is_some_and(|d| d.1.is_none()) && !self.diagram_gave_up {
+                ui.label(RichText::new("Install Piper to get a picture of your mouse here.").small().color(p.sub));
             }
+        });
+        if let Some((path, a)) = set {
+            // the worker applies the action once ratbagd has taken it
+            let _ = self.w.mouse.send(MouseCmd::Action(model.clone(), path, a));
         }
 
         card(ui, p, "DPI stages", |ui| {
