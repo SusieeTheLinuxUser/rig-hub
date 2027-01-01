@@ -565,6 +565,7 @@ impl Ratbag {
             async {
                 let rule = zbus::MatchRule::builder()
                     .msg_type(zbus::message::Type::Signal)
+                    .sender(BUS)
                     .interface(format!("{BUS}.Device"))
                     .member("Resync")
                     .path(device.as_ref())

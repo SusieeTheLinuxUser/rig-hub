@@ -32,6 +32,8 @@ type TextureKey = (u32, u32, Option<usize>, Color32);
 
 pub struct Diagram {
     tree: usvg::Tree,
+    /// which button is drawn on each pixel of the picture at its own size
+    drawn: Vec<Option<usize>>,
     texture: Option<(TextureHandle, TextureKey)>,
 }
 
@@ -74,6 +76,16 @@ fn spread(ys: &mut [f32], height: f32) {
     }
 }
 
+/// The buttons of the picture, in the order they are drawn.
+fn buttons_in(group: &usvg::Group, out: &mut Vec<usize>) {
+    for node in group.children() {
+        out.extend(node.id().strip_prefix("button").and_then(|n| n.parse::<usize>().ok()));
+        if let usvg::Node::Group(g) = node {
+            buttons_in(g, out);
+        }
+    }
+}
+
 impl Diagram {
     /// The picture for a ratbag model like "usb:046d:c08b:0", if there is one.
     pub fn of(model: &str) -> Option<Self> {
@@ -83,21 +95,63 @@ impl Diagram {
 
     pub fn new(svg: &[u8]) -> Option<Self> {
         let tree = usvg::Tree::from_data(svg, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
-        Some(Self { tree, texture: None })
+        let mut d = Self { tree, drawn: Vec::new(), texture: None };
+        d.drawn = d.draw_map();
+        Some(d)
+    }
+
+    /// Only the button, where it sits in the picture.
+    fn button_alone(&self, w: u32, h: u32, t: tiny_skia::Transform, button: usize) -> Option<tiny_skia::Pixmap> {
+        let node = self.tree.node_by_id(&format!("button{button}"))?;
+        let b = node.abs_layer_bounding_box()?;
+        let mut over = tiny_skia::Pixmap::new(w, h)?;
+        // render_node leaves out where the groups around the button put it
+        let own = if let usvg::Node::Group(g) = node { g.transform() } else { tiny_skia::Transform::identity() };
+        let parents = node.abs_transform().pre_concat(own.invert().unwrap_or_default());
+        resvg::render_node(node, t.pre_concat(parents).pre_translate(b.x(), b.y()), &mut over.as_mut());
+        Some(over)
+    }
+
+    fn map_size(&self) -> (u32, u32) {
+        let size = self.tree.size();
+        ((size.width().ceil() as u32).max(1), (size.height().ceil() as u32).max(1))
+    }
+
+    fn draw_map(&self) -> Vec<Option<usize>> {
+        let (w, h) = self.map_size();
+        let mut map = vec![None; (w * h) as usize];
+        // in the order of the picture, so the one on top wins
+        let mut order = Vec::new();
+        buttons_in(self.tree.root(), &mut order);
+        for button in order {
+            let Some(alone) = self.button_alone(w, h, tiny_skia::Transform::identity(), button) else { continue };
+            for (at, px) in map.iter_mut().zip(alone.pixels()) {
+                if px.alpha() > 127 {
+                    *at = Some(button);
+                }
+            }
+        }
+        map
+    }
+
+    /// The button at a place in the picture: the one drawn there, or else the smallest whose box
+    /// is around it (some are only outlines, or not drawn at all).
+    fn button_at(&self, at: Pos2, shapes: &[(usize, Rect)]) -> Option<usize> {
+        let (w, h) = self.map_size();
+        if at.x < 0.0 || at.y < 0.0 || at.x >= w as f32 || at.y >= h as f32 {
+            return None;
+        }
+        let drawn = self.drawn[at.y as usize * w as usize + at.x as usize];
+        drawn
+            .filter(|b| shapes.iter().any(|s| s.0 == *b))
+            .or_else(|| shapes.iter().rev().find(|s| s.1.contains(at)).map(|s| s.0))
     }
 
     fn render(&self, w: u32, h: u32, scale: f32, highlight: Option<usize>, accent: Color32) -> egui::ColorImage {
         let mut pm = tiny_skia::Pixmap::new(w, h).expect("non-zero size");
         let t = tiny_skia::Transform::from_scale(scale, scale);
         resvg::render(&self.tree, t, &mut pm.as_mut());
-        if let Some(node) = highlight.and_then(|i| self.tree.node_by_id(&format!("button{i}"))) {
-            let mut over = tiny_skia::Pixmap::new(w, h).expect("non-zero size");
-            if let Some(b) = node.abs_layer_bounding_box() {
-                // render_node leaves out where the groups around the button put it
-                let own = if let usvg::Node::Group(g) = node { g.transform() } else { tiny_skia::Transform::identity() };
-                let parents = node.abs_transform().pre_concat(own.invert().unwrap_or_default());
-                resvg::render_node(node, t.pre_concat(parents).pre_translate(b.x(), b.y()), &mut over.as_mut());
-            }
+        if let Some(over) = highlight.and_then(|i| self.button_alone(w, h, t, i)) {
             // tint the button's own pixels with the accent color
             for (dst, src) in pm.pixels_mut().iter_mut().zip(over.pixels()) {
                 if src.alpha() > 0 {
@@ -111,8 +165,8 @@ impl Diagram {
         egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], pm.data())
     }
 
-    /// Where the buttons are in the picture, the biggest first: the last one under the pointer gets
-    /// the click, and the wheel lies inside the area of the left button in many pictures.
+    /// Where the buttons are in the picture, the biggest first: the smallest one under the pointer
+    /// gets the click, and the wheel lies inside the area of the left button in many pictures.
     fn shapes(&self, buttons: impl Iterator<Item = usize>) -> Vec<(usize, Rect)> {
         let mut all: Vec<_> = buttons
             .filter_map(|i| {
@@ -162,11 +216,11 @@ impl Diagram {
         ui.painter().image(tex.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 
         // the buttons themselves are clickable too
-        let mut touched = std::collections::HashMap::new();
-        for (button, r) in self.shapes(places.iter().map(|a| labels[a.2].button)) {
-            let r = Rect::from_min_size(img_rect.min + r.min.to_vec2() * scale, r.size() * scale);
-            let shape = ui.interact(r, ui.scope_id().with(("shape", button)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            touched.insert(button, (shape.clicked(), shape.hovered()));
+        let shapes = self.shapes(places.iter().map(|a| labels[a.2].button));
+        let picture = ui.interact(img_rect, ui.scope_id().with("picture"), Sense::click());
+        let pointed = picture.hover_pos().and_then(|at| self.button_at(((at - img_rect.min) / scale).to_pos2(), &shapes));
+        if pointed.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
         let mut spots = Vec::new();
@@ -180,8 +234,8 @@ impl Diagram {
             ui.painter().line_segment([Pos2::new(from, img_rect.top() + line_y), Pos2::new(to, y)], Stroke::new(1.0, p.border));
             let hit = Rect::from_min_size(Pos2::new(x, y - 17.0), Vec2::new(width, 34.0));
             let label = ui.interact(hit, ui.scope_id().with(("btn", l.button)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let (on_clicked, on_hovered) = touched.get(&l.button).copied().unwrap_or_default();
-            let (clicked, hovered) = (label.clicked() || on_clicked, label.hovered() || on_hovered);
+            let on_it = pointed == Some(l.button);
+            let (clicked, hovered) = (label.clicked() || on_it && picture.clicked(), label.hovered() || on_it);
             let on = hovered || lit == Some(l.button);
             let edge = if on || l.changed { p.accent } else { p.border };
             ui.painter().rect(hit, 8.0, if on { p.surface2 } else { p.bg }, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
@@ -225,11 +279,27 @@ mod tests {
             let shapes = d.shapes(0..3);
             let Some((_, wheel)) = shapes.iter().find(|s| s.0 == 2) else { continue };
             wheels += 1;
-            if shapes.iter().rev().find(|s| s.1.contains(wheel.center())).unwrap().0 != 2 {
+            if d.button_at(wheel.center(), &shapes) != Some(2) {
                 wrong.push(svg);
             }
         }
         assert!(wheels > 50 && wrong.is_empty(), "{wheels} {wrong:?}");
+    }
+
+    #[test]
+    fn a_click_is_for_the_button_drawn_there() {
+        // small buttons inside the box of a neighbour
+        for (svg, buttons) in [("logitech-g700.svg", [4, 5]), ("logitech-g600.svg", [4, 5])] {
+            let d = Diagram::new(ART.get_file(svg).unwrap().contents()).unwrap();
+            let shapes = d.shapes(0..32);
+            let (w, h) = d.map_size();
+            for b in buttons {
+                let alone = d.button_alone(w, h, tiny_skia::Transform::identity(), b).unwrap();
+                let own: Vec<usize> = (0..alone.pixels().len()).filter(|i| alone.pixels()[*i].alpha() > 127).collect();
+                let hits = own.iter().filter(|i| d.button_at(Pos2::new((**i % w as usize) as f32, (**i / w as usize) as f32), &shapes) == Some(b)).count();
+                assert!(hits * 10 > own.len() * 8, "{svg} button {b}: {hits} of {}", own.len());
+            }
+        }
     }
 
     #[test]
