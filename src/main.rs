@@ -3,13 +3,19 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod audio;
+#[cfg(target_os = "linux")]
+mod autostart;
 mod diagram;
+#[cfg(target_os = "linux")]
+mod g535;
 mod keys;
 mod kraken;
 #[cfg(target_os = "linux")]
 mod keyboard;
 #[cfg(target_os = "linux")]
 mod mouse;
+#[cfg(target_os = "linux")]
+mod sound;
 mod theme;
 mod workers;
 
@@ -24,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{Palette, bold};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use workers::{lock_state, set_toast, toast_expired, CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Workers};
+use workers::{lock_state, set_toast, toast_expired, CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, UpdateCheck, Workers};
 
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -103,12 +109,13 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// One window only: a second launch pokes the running app to show itself and exits.
+/// One window only: a second launch pokes the running app to show itself and exits. Without
+/// `poke` (autostart while the app already runs) it exits quietly.
 /// The held lock file is `None` when it couldn't be opened (e.g. a read-only runtime
 /// dir): the app then runs without an flock, best effort, like on Windows.
 #[cfg(unix)]
-fn single_instance() -> Result<Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>, ()> {
-    lock_socket(&socket_path())
+fn single_instance(poke: bool) -> Result<Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>, ()> {
+    lock_socket(&socket_path(), poke)
 }
 
 /// The single-instance socket. Prefer the per-user runtime/cache dir: on macOS
@@ -132,7 +139,7 @@ fn socket_path_in(private: Option<PathBuf>, temp: PathBuf) -> PathBuf {
 /// (e.g. a read-only runtime dir) is not a running instance, so startup then continues
 /// without the flock, best effort.
 #[cfg(unix)]
-fn lock_socket(path: &Path) -> Result<Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>, ()> {
+fn lock_socket(path: &Path, poke: bool) -> Result<Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>, ()> {
     use std::os::unix::net::{UnixListener, UnixStream};
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -146,7 +153,9 @@ fn lock_socket(path: &Path) -> Result<Option<(std::os::unix::net::UnixListener, 
         Some(_) => {
             // the lock file opened but is held: another instance — poke its socket
             // first, so it shows its window (even when hidden in the tray) before exit
-            let _ = UnixStream::connect(path);
+            if poke {
+                let _ = UnixStream::connect(path);
+            }
             return Err(());
         }
         // The lock file itself couldn't be opened (e.g. a read-only runtime dir): no
@@ -244,7 +253,7 @@ fn bug_report_url(st: &State) -> String {
         std::env::consts::ARCH,
         kernel.trim(),
         line(&st.cooler, |c| c.name.to_string()),
-        line(&st.headset, |h| h.name.clone()),
+        line(&st.headset, |h| h.public_name().to_string()),
         line(&st.mic, |m| format!("ALSA card {}", m.card)),
     );
     format!("{REPO}/issues/new?labels=bug&title={}&body={}", urlencoding::encode("Bug: "), urlencoding::encode(&body))
@@ -542,6 +551,39 @@ fn missing(ui: &mut Ui, p: &Palette, what: &str, why: &str, help: &[&str]) {
             ui.label(RichText::new(*h).monospace().color(p.text));
         }
     });
+}
+
+/// /etc/os-release, "" when there is none (Windows, macOS).
+fn os_release() -> String {
+    std::fs::read_to_string("/etc/os-release").unwrap_or_default()
+}
+
+/// How to get HeadsetControl on this system. Only commands that are known to work; the
+/// project's own downloads (.deb, .rpm, AppImage, installers) cover the rest.
+fn headsetcontrol_help(os_release: &str) -> Vec<&'static str> {
+    const DOWNLOAD: &str = "  Downloads for every system: github.com/Sapd/HeadsetControl/releases";
+    let field = |k: &str| os_release.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").trim_matches('"').to_ascii_lowercase();
+    // ID first, then what it is based on ("ubuntu debian"), nearest first
+    let ids = format!("{} {}", field("ID="), field("ID_LIKE="));
+    let command: &[&str] = ids
+        .split_whitespace()
+        .find_map(|id| {
+            Some(match id {
+                "arch" | "cachyos" | "manjaro" | "endeavouros" => &["  sudo pacman -S headsetcontrol"][..],
+                "ubuntu" => &["  sudo add-apt-repository ppa:sapd/headsetcontrol", "  sudo apt install headsetcontrol"],
+                "debian" => &["  Get the .deb below, then: sudo apt install ./headsetcontrol*.deb"],
+                "fedora" => &["  sudo dnf copr enable thesapd/headsetcontrol", "  sudo dnf install headsetcontrol"],
+                "suse" | "opensuse" => &["  Get the .rpm or the AppImage below"],
+                "nixos" => &["  Add pkgs.headsetcontrol to environment.systemPackages and services.udev.packages"],
+                "gentoo" => &["  sudo emerge -a headsetcontrol"],
+                "altlinux" => &["  sudo apt-get install headsetcontrol"],
+                "chimera" => &["  doas apk add headsetcontrol"],
+                "guix" => &["  guix install headsetcontrol"],
+                _ => return None,
+            })
+        })
+        .unwrap_or_default();
+    command.iter().copied().chain([DOWNLOAD]).collect()
 }
 
 fn loading(ui: &mut Ui, p: &Palette) {
@@ -922,6 +964,15 @@ struct App {
     draft_angle: Option<f32>,
     pick: bool,
     screenshot: Option<(PathBuf, Instant)>,
+    /// an equalizer slider being dragged: saved when let go
+    #[cfg(target_os = "linux")]
+    eq_draft: Option<sound::Gains>,
+    /// the name field next to the presets
+    #[cfg(target_os = "linux")]
+    eq_name: String,
+    /// read from the autostart folder when the Settings page opens
+    #[cfg(target_os = "linux")]
+    autostart: Option<bool>,
     /// holds the single-instance flock for as long as the app runs (never read, only kept)
     #[cfg(unix)]
     _instance_lock: Option<std::fs::File>,
@@ -929,12 +980,11 @@ struct App {
 
 impl App {
     fn new(
-        cc: &eframe::CreationContext,
+        ctx: &egui::Context,
         page: Page,
         screenshot: Option<PathBuf>,
         #[cfg(unix)] instance: Option<(std::os::unix::net::UnixListener, Option<std::fs::File>)>,
     ) -> Self {
-        let ctx = &cc.egui_ctx;
         setup_fonts(ctx);
         let settings = Settings::load();
         theme::apply(ctx, &theme::by_name(&settings.theme));
@@ -979,6 +1029,12 @@ impl App {
             draft_angle: None,
             pick: false,
             screenshot: screenshot.map(|p| (p, Instant::now())),
+            #[cfg(target_os = "linux")]
+            eq_draft: None,
+            #[cfg(target_os = "linux")]
+            eq_name: String::new(),
+            #[cfg(target_os = "linux")]
+            autostart: None,
             #[cfg(unix)]
             _instance_lock: instance_lock,
         }
@@ -1032,6 +1088,10 @@ impl App {
     #[cfg(target_os = "linux")]
     fn wait_in_tray(&mut self) {
         self.repaint.set(&egui::Context::default());
+        // closed while an equalizer slider was held: back to what is saved
+        if self.eq_draft.take().is_some() {
+            let _ = self.w.sound.send((String::new(), sound::Cmd::Refresh));
+        }
         loop {
             if let Some(t) = &mut self.tray {
                 t.refresh(&lock_state(&self.st));
@@ -1071,6 +1131,19 @@ fn tray_host_running() -> bool {
         let _ = tx.send(found.unwrap_or(false));
     });
     rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+}
+
+/// Autostart can be quicker than the panel with the tray in it, so give that a moment.
+#[cfg(target_os = "linux")]
+fn wait_for_tray_host() -> bool {
+    let start = Instant::now();
+    while !tray_host_running() {
+        if start.elapsed() > Duration::from_secs(30) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    true
 }
 
 /// Windows and macOS always have a tray (notification area, menu bar).
@@ -1281,6 +1354,13 @@ impl eframe::App for App {
                 });
             });
 
+        // an equalizer drag that lost its slider (headset gone, other page) never says it ended
+        #[cfg(target_os = "linux")]
+        if self.eq_draft.is_some() && !ctx.input(|i| i.pointer.any_down()) {
+            self.eq_draft = None;
+            let _ = self.w.sound.send((String::new(), sound::Cmd::Refresh));
+        }
+
         toasts(&ctx, &p, &mut st);
 
         // Saved after the State lock is released: the durable save waits on the disk.
@@ -1290,6 +1370,11 @@ impl eframe::App for App {
         if let Some(page) = self.pending_page.take() {
             self.page = page;
             self.capture = None;
+            // The desktop has its own autostart page, so look again.
+            #[cfg(target_os = "linux")]
+            {
+                self.autostart = None;
+            }
         }
     }
 }
@@ -2308,6 +2393,49 @@ impl App {
 
 // -------------------------------------------------------------- headset
 
+/// The ten band sliders plus Bass and Treble. Returns (moved, let go) over all of them.
+#[cfg(target_os = "linux")]
+fn eq_sliders(ui: &mut Ui, p: &Palette, g: &mut sound::Gains) -> (bool, bool) {
+    // `Edits`: by default egui rounds the value to the step just by showing it and calls that a
+    // change, which would turn a built-in preset with +1.3 dB into a custom one
+    fn db(v: &mut f32) -> Slider<'_> {
+        Slider::new(v, -workers::EQ_MAX..=workers::EQ_MAX).step_by(0.5).clamping(egui::SliderClamping::Edits)
+    }
+    let (mut moved, mut done) = (false, false);
+    let mut track = |r: egui::Response| {
+        moved |= r.changed();
+        done |= r.drag_stopped() || (r.changed() && !r.dragged());
+        r.changed()
+    };
+    ui.columns(10, |cols| {
+        for (i, col) in cols.iter_mut().enumerate() {
+            col.vertical_centered(|ui| {
+                ui.label(RichText::new(format!("{:+.1}", g[i])).small().color(p.sub));
+                ui.spacing_mut().slider_width = 130.0;
+                track(ui.add(db(&mut g[i]).vertical().show_value(false)));
+                ui.label(RichText::new(sound::BANDS[i].1).small());
+            });
+        }
+    });
+    ui.add_space(6.0);
+    let (mut bass, mut treble) = (g[0], g[9]);
+    // leaving the number box rounds to the nearest step even when nothing was typed, and Bass and
+    // Treble move four bands each: up to half a step is rounding, not an edit
+    let edited = |new: f32, old: f32| (new - old).abs() > 0.25;
+    egui::Grid::new("bass-treble").num_columns(2).show(ui, |ui| {
+        ui.label("Bass");
+        if track(ui.add(db(&mut bass).suffix(" dB").update_while_editing(false))) && edited(bass, g[0]) {
+            *g = sound::with_bass(*g, bass);
+        }
+        ui.end_row();
+        ui.label("Treble");
+        if track(ui.add(db(&mut treble).suffix(" dB").update_while_editing(false))) && edited(treble, g[9]) {
+            *g = sound::with_treble(*g, treble);
+        }
+    });
+    (moved, done)
+}
+
 impl App {
     fn headset(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
         let h = match &st.headset {
@@ -2315,19 +2443,19 @@ impl App {
             Dev::Loading => return loading(ui, p),
             Dev::Missing(why) => {
                 header(ui, p, "Headset", "");
-                return missing(ui, p, "No headset found", why, if cfg!(target_os = "linux") {
-                    &[
-                        "  sudo pacman -S headsetcontrol      # Arch / CachyOS",
-                        "  sudo apt install headsetcontrol    # Debian / Ubuntu",
-                    ]
-                } else {
-                    &["Install HeadsetControl from https://github.com/Sapd/HeadsetControl"]
-                });
+                // with HeadsetControl there and no headset, installing it again won't help
+                let help = if why == workers::NO_HEADSET { Vec::new() } else { headsetcontrol_help(&os_release()) };
+                return missing(ui, p, "No headset found", why, &help);
             }
         };
         header(ui, p, "Headset", &h.name);
 
-        let (value, sub, level) = battery_text(&h.battery);
+        #[allow(unused_mut)]
+        let (value, mut sub, level) = battery_text(&h.battery);
+        #[cfg(target_os = "linux")]
+        if let (true, audio::Battery::Level(n)) = (h.live.is_some(), &h.battery) {
+            sub += &format!("  ·  about {} h left", g535::hours_left(*n));
+        }
         let color = battery_color(p, level);
         card(ui, p, "Battery", |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -2342,6 +2470,19 @@ impl App {
                 ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(w, rect.height())), 5.0, color);
             }
         });
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(s) = st.sound.clone() {
+                self.headset_sound(ui, p, &s);
+            }
+            if let Some(live) = h.live {
+                self.g535_settings(ui, p, live);
+            }
+            if st.sound.is_some() {
+                self.equalizer(ui, p, st);
+            }
+        }
 
         let s = &mut st.settings;
         if h.sidetone {
@@ -2370,6 +2511,179 @@ impl App {
                     let _ = self.w.headset.send(HeadsetCmd::Idle(seq, v));
                 }
             });
+        }
+    }
+
+    /// Volume, mic and Bluetooth codec. They show what PipeWire has, so the desktop's own
+    /// volume keys move them too.
+    #[cfg(target_os = "linux")]
+    fn headset_sound(&self, ui: &mut Ui, p: &Palette, s: &sound::Sound) {
+        let send = |cmd| _ = self.w.sound.send((s.out.id.clone(), cmd));
+        let percent = |v: u32| format!("{v}%");
+        card(ui, p, "Volume", |ui| {
+            if let Some(v) = live_slider(ui, &format!("volume-{}", s.out.id), s.out.percent, 0..=100, percent) {
+                send(sound::Cmd::Volume(v));
+            }
+            let mut on = !s.out.muted;
+            if toggle(ui, p, &mut on, "Sound on", "") {
+                send(sound::Cmd::Mute(!on));
+            }
+        });
+        if let Some(m) = &s.mic {
+            card(ui, p, "Headset microphone", |ui| {
+                ui.label(RichText::new("How loud you are to others.").color(p.sub));
+                if let Some(v) = live_slider(ui, &format!("mic-{}", m.id), m.percent, 0..=100, percent) {
+                    send(sound::Cmd::MicVolume(v));
+                }
+                let mut on = !m.muted;
+                if toggle(ui, p, &mut on, "Microphone on", "") {
+                    send(sound::Cmd::MicMute(!on));
+                }
+            });
+        }
+        if let Some(c) = s.card.as_ref().filter(|c| c.profiles.len() > 1) {
+            card(ui, p, "Bluetooth sound quality", |ui| {
+                ui.label(RichText::new("The music modes sound best. The call modes add the microphone but sound worse. If the sound stutters, try AAC or SBC.").color(p.sub));
+                let now = c.profiles.iter().find(|(id, _)| *id == c.active).map_or(c.active.as_str(), |(_, l)| l);
+                egui::ComboBox::from_id_salt("codec").selected_text(now).width(240.0).show_ui(ui, |ui| {
+                    for (id, label) in &c.profiles {
+                        if ui.selectable_label(*id == c.active, label).clicked() {
+                            send(sound::Cmd::Profile(id.clone()));
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    /// The G535 keeps these itself and is asked for them, so nothing is stored here.
+    #[cfg(target_os = "linux")]
+    fn g535_settings(&self, ui: &mut Ui, p: &Palette, live: audio::Live) {
+        let send = |knob, v| _ = self.w.headset.send(HeadsetCmd::Live(knob, v));
+        if let Some(now) = live.sidetone {
+            card(ui, p, "Sidetone", |ui| {
+                ui.label(RichText::new("Hear your own voice in the headset while you talk.").color(p.sub));
+                if let Some(v) = live_slider(ui, "g535-sidetone", now.into(), 0..=100, |v| if v == 0 { "off".into() } else { format!("{v}%") }) {
+                    send(g535::Knob::Sidetone, v as u8);
+                }
+            });
+        }
+        if let Some(now) = live.idle {
+            card(ui, p, "Auto power-off", |ui| {
+                ui.label(RichText::new("Turn the headset off after this long without sound.").color(p.sub));
+                let label = |v: u8| if v == 0 { "never".to_string() } else { format!("{v} min") };
+                ui.horizontal_wrapped(|ui| {
+                    for v in g535::TIMER_STEPS {
+                        if ui.selectable_label(v == now, label(v)).clicked() && v != now {
+                            send(g535::Knob::Timer, v);
+                        }
+                    }
+                });
+                if !g535::TIMER_STEPS.contains(&now) {
+                    ui.label(RichText::new(format!("Now: {}", label(now))).color(p.sub));
+                }
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn equalizer(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
+        let (s, playing, error) = (&mut st.settings, &st.playing, &st.eq_error);
+        let before = s.clone();
+        let active = workers::active_preset(s, playing).to_string();
+        let names: Vec<String> =
+            sound::PRESETS.iter().map(|(n, _)| n.to_string()).chain(s.eq_custom.iter().map(|c| c.name.clone())).collect();
+
+        card(ui, p, "Equalizer", |ui| {
+            toggle(ui, p, &mut s.eq_on, "Use the equalizer", "Runs on this PC while Rig Hub is open or in the tray.");
+            if !s.eq_on {
+                return;
+            }
+            if let Some(e) = error {
+                ui.label(RichText::new(e).color(p.bad));
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for n in &names {
+                    if ui.selectable_label(*n == s.eq_preset, n).clicked() {
+                        s.eq_preset = n.clone();
+                        self.eq_draft = None;
+                    }
+                }
+            });
+            if active != s.eq_preset {
+                ui.label(RichText::new(format!("{active} is on right now, for the program that is playing.")).color(p.accent));
+            }
+            ui.add_space(6.0);
+
+            let mut g = self.eq_draft.unwrap_or_else(|| workers::preset_gains(s, &s.eq_preset));
+            let (moved, done) = eq_sliders(ui, p, &mut g);
+            if done {
+                self.eq_draft = None;
+                if g != workers::preset_gains(s, &s.eq_preset) {
+                    workers::edit_preset(s, g);
+                }
+                // also when nothing changed in the end: it stops the preview
+                let _ = self.w.sound.send((String::new(), sound::Cmd::Refresh));
+            } else if moved {
+                self.eq_draft = Some(g);
+                let _ = self.w.sound.send((String::new(), sound::Cmd::Preview(g)));
+            }
+
+            ui.add_space(6.0);
+            let own = s.eq_custom.iter().position(|c| c.name == s.eq_preset);
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.eq_name).hint_text("Preset name").desired_width(170.0).char_limit(40));
+                let named = !self.eq_name.trim().is_empty();
+                if ui.add_enabled(named, egui::Button::new("Save as new")).clicked() {
+                    let name = workers::free_preset_name(s, &self.eq_name);
+                    s.eq_custom.push(workers::Preset { name: name.clone(), gains: g });
+                    s.eq_preset = name;
+                    self.eq_name.clear();
+                }
+                let Some(i) = own else { return };
+                if ui.add_enabled(named, egui::Button::new("Rename")).clicked() {
+                    let (old, new) = (s.eq_preset.clone(), workers::free_preset_name(s, &self.eq_name));
+                    s.eq_custom[i].name.clone_from(&new);
+                    s.eq_apps.values_mut().filter(|v| **v == old).for_each(|v| v.clone_from(&new));
+                    s.eq_preset = new;
+                    self.eq_name.clear();
+                }
+                if ui.button("Delete").clicked() {
+                    let gone = s.eq_custom.remove(i).name;
+                    s.eq_apps.retain(|_, v| *v != gone);
+                    s.eq_preset = "Flat".into();
+                }
+            });
+            ui.label(RichText::new("Moving a slider on a built-in preset makes your own copy. Boosts turn the rest down a little, so loud parts don't crackle.").small().color(p.sub));
+        });
+
+        if s.eq_on {
+            card(ui, p, "Equalizer per game", |ui| {
+                ui.label(RichText::new("While a program on this list plays sound, its preset is used. Start the game to see it here.").color(p.sub));
+                let mut apps: Vec<String> = s.eq_apps.keys().chain(playing).cloned().collect();
+                apps.sort();
+                apps.dedup();
+                for app in apps {
+                    let now = s.eq_apps.get(&app).cloned();
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("eq-app", &app)).selected_text(now.as_deref().unwrap_or("–")).width(170.0).show_ui(ui, |ui| {
+                            if ui.selectable_label(now.is_none(), "–").clicked() {
+                                s.eq_apps.remove(&app);
+                            }
+                            for n in &names {
+                                if ui.selectable_label(now.as_ref() == Some(n), n).clicked() {
+                                    s.eq_apps.insert(app.clone(), n.clone());
+                                }
+                            }
+                        });
+                        ui.label(&app);
+                    });
+                }
+            });
+        }
+        if *s != before {
+            let _ = self.w.sound.send((String::new(), sound::Cmd::Refresh));
         }
     }
 
@@ -2469,13 +2783,47 @@ impl App {
                 }
             });
         });
+        #[cfg(target_os = "linux")]
+        let mut failed = None;
         card(ui, p, "Behaviour", |ui| {
+            #[cfg(target_os = "linux")]
+            {
+                let on = self.autostart.get_or_insert_with(autostart::is_on);
+                if toggle(ui, p, on, "Start with the computer", "Starts in the tray, without opening the window.")
+                    && let Err(e) = autostart::set(*on)
+                {
+                    *on = !*on;
+                    failed = Some(format!("Autostart: {e:#}"));
+                }
+            }
             toggle(ui, p, &mut s.close_to_tray, "Keep running in the tray when closed", "Battery, temps and DPI stay one click away in the system tray.");
             toggle(ui, p, &mut s.notify_dpi, "Notify when DPI changes", "Pop up the new DPI when you press the DPI buttons on your mouse.");
-            toggle(ui, p, &mut s.notify_battery, "Warn when headset battery is low", "At 15% and below.");
+            toggle(ui, p, &mut s.notify_battery, "Warn when headset battery is low", "At 15%, and again at 5%.");
         });
+        #[cfg(target_os = "linux")]
+        if let Some(e) = failed {
+            set_toast(st, e, true);
+        }
         card(ui, p, "About", |ui| {
             ui.label(format!("Rig Hub {VERSION}  ·  GPL-3.0-or-later"));
+            ui.horizontal(|ui| {
+                let running = st.update_check == UpdateCheck::Running;
+                if ui.add_enabled(!running, egui::Button::new("Check for updates")).clicked() {
+                    st.update_check = UpdateCheck::Running;
+                    let (st, ctx) = (self.st.clone(), self.repaint.clone());
+                    std::thread::spawn(move || workers::check_update(&st, &ctx));
+                }
+                match (&st.update, st.update_check) {
+                    (_, UpdateCheck::Running) => _ = ui.spinner(),
+                    (Some(v), _) => {
+                        if ui.button(format!("⬆  Get {v}")).on_hover_text("Opens the release page").clicked() {
+                            open_url(&format!("{REPO}/releases/latest"));
+                        }
+                    }
+                    (None, UpdateCheck::Done) => _ = ui.label(RichText::new("You have the newest version.").color(p.good)),
+                    (None, UpdateCheck::Failed) => _ = ui.label(RichText::new("Couldn't check. Are you online?").color(p.warn)),
+                }
+            });
             ui.label(RichText::new("Thanks to libratbag, Piper, liquidctl and HeadsetControl, which this app builds on.").color(p.sub));
             ui.horizontal(|ui| {
                 if ui.button("🐞  Report a bug").clicked() {
@@ -2496,18 +2844,19 @@ impl App {
 // -------------------------------------------------------------------- main
 
 /// What `rig-hub` prints for bad flags. Keep in sync with `parse_args` below.
-const USAGE: &str = "usage: rig-hub [--page overview|cooler|mouse|keyboard|headset|mic|settings] [--screenshot <file>] [--version]";
+const USAGE: &str = "usage: rig-hub [--page overview|cooler|mouse|keyboard|headset|mic|settings] [--screenshot <file>] [--tray] [--version]";
 
-/// What the command line asks for: run (with an optional start page and screenshot file),
+/// What the command line asks for: run (with an optional start page, screenshot file and
+/// "start in the tray"),
 /// print the version, or print the usage line.
 enum Cli {
-    Run(Page, Option<PathBuf>),
+    Run(Page, Option<PathBuf>, bool),
     Version,
     Usage,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Cli {
-    let (mut page, mut screenshot) = (Page::Overview, None);
+    let (mut page, mut screenshot, mut tray) = (Page::Overview, None, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--page" => {
@@ -2522,16 +2871,17 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Cli {
                 }
             }
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
+            "--tray" => tray = true,
             "--version" => return Cli::Version,
             _ => return Cli::Usage,
         }
     }
-    Cli::Run(page, screenshot)
+    Cli::Run(page, screenshot, tray)
 }
 
 fn main() -> eframe::Result {
-    let (page, screenshot) = match parse_args(std::env::args().skip(1)) {
-        Cli::Run(page, screenshot) => (page, screenshot),
+    let (page, screenshot, in_tray) = match parse_args(std::env::args().skip(1)) {
+        Cli::Run(page, screenshot, tray) => (page, screenshot, tray),
         Cli::Version => {
             println!("rig-hub {VERSION}");
             return Ok(());
@@ -2545,7 +2895,8 @@ fn main() -> eframe::Result {
     #[cfg(unix)]
     let instance = match screenshot {
         Some(_) => None, // test runs don't take the lock
-        None => match single_instance() {
+        // only Linux can start without a window, elsewhere `--tray` is a normal launch
+        None => match single_instance(!(in_tray && cfg!(target_os = "linux"))) {
             Ok(l) => l,
             Err(()) => return Ok(()),
         },
@@ -2567,12 +2918,22 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     #[cfg(not(target_os = "linux"))]
-    return eframe::run_native("Rig Hub", options, Box::new(move |cc| Ok(Box::new(App::new(cc, page, screenshot, #[cfg(unix)] instance)))));
+    let _ = in_tray; // only Linux can run without a window
+    #[cfg(not(target_os = "linux"))]
+    return eframe::run_native("Rig Hub", options, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, page, screenshot, #[cfg(unix)] instance)))));
 
     #[cfg(target_os = "linux")]
     {
         let app = std::rc::Rc::new(std::cell::RefCell::new(None::<App>));
         let (mut screenshot, mut instance) = (screenshot, instance);
+        if in_tray && screenshot.is_none() && wait_for_tray_host() {
+            let mut hidden = App::new(&egui::Context::default(), page, None, instance.take());
+            // no icon would mean no way back in, so then the window opens after all
+            if hidden.tray.is_some() {
+                hidden.wait_in_tray();
+            }
+            *app.borrow_mut() = Some(hidden);
+        }
         loop {
             let (a, screenshot, instance) = (app.clone(), screenshot.take(), instance.take());
             eframe::run_native(
@@ -2582,7 +2943,7 @@ fn main() -> eframe::Result {
                     let mut slot = a.borrow_mut();
                     match slot.as_mut() {
                         Some(app) => app.attach(&cc.egui_ctx),
-                        None => *slot = Some(App::new(cc, page, screenshot, instance)),
+                        None => *slot = Some(App::new(&cc.egui_ctx, page, screenshot, instance)),
                     }
                     drop(slot);
                     Ok(Box::new(Shell(a)))
@@ -2690,7 +3051,7 @@ mod arg_tests {
 
     fn run(args: &[&str]) -> (Page, Option<PathBuf>) {
         match parse_args(args.iter().map(|s| s.to_string())) {
-            Cli::Run(p, s) => (p, s),
+            Cli::Run(p, s, _) => (p, s),
             Cli::Version => panic!("--version is not a Run"),
             Cli::Usage => panic!("usage is not a Run"),
         }
@@ -2722,8 +3083,24 @@ mod arg_tests {
     }
 
     #[test]
+    fn the_install_help_fits_the_distro() {
+        let first = |os: &str| super::headsetcontrol_help(os)[0].to_string();
+        assert!(first("NAME=x\nID=cachyos\nID_LIKE=arch\n").contains("pacman"));
+        // derivatives go by what they are based on, the nearest first
+        assert!(first("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n").contains("ppa:"));
+        assert!(first("ID=debian\n").contains(".deb"));
+        assert!(first("ID=nobara\nID_LIKE=\"rhel centos fedora\"").contains("copr"));
+        assert!(first("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"").contains(".rpm"));
+        // unknown or no Linux at all: the download page, never a wrong command
+        for os in ["", "ID=void", "ID_LIKE=", "garbage"] {
+            assert_eq!(super::headsetcontrol_help(os).len(), 1);
+            assert!(first(os).contains("releases"));
+        }
+    }
+
+    #[test]
     fn the_usage_line_names_every_flag() {
-        for flag in ["--page", "--screenshot", "--version"] {
+        for flag in ["--page", "--screenshot", "--tray", "--version"] {
             assert!(super::USAGE.contains(flag), "the usage line is missing {flag}: {}", super::USAGE);
         }
     }
@@ -2735,13 +3112,16 @@ mod tests {
     fn a_refused_second_launch_still_pokes_the_running_instance() {
         let path = std::env::temp_dir().join(format!("rig-hub-test-poke-{}.sock", std::process::id()));
         let lock = path.with_extension("lock");
-        let first = super::lock_socket(&path).unwrap();
+        let first = super::lock_socket(&path, true).unwrap();
         assert!(first.is_some());
         let (listener, _lockfile) = first.unwrap(); // keep the flock held for the whole test
         listener.set_nonblocking(true).unwrap();
+        // `--tray` is refused without a word: no window may pop up at login
+        assert!(super::lock_socket(&path, false).is_err());
+        assert!(listener.accept().is_err(), "a quiet launch must not poke the running app");
         // the second launch is refused, but must connect to the socket so the running
         // instance's accept loop sends TrayMsg::Show (a tray-hidden window comes back)
-        assert!(super::lock_socket(&path).is_err());
+        assert!(super::lock_socket(&path, true).is_err());
         let mut poked = false;
         for _ in 0..100 {
             match listener.accept() {
@@ -2767,7 +3147,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-nodir-{}", std::process::id()));
         let path = dir.join("rig-hub.sock");
         assert!(!dir.exists());
-        let r = super::lock_socket(&path).unwrap();
+        let r = super::lock_socket(&path, true).unwrap();
         assert!(r.is_none(), "no lock file and no live socket: start without the guard");
     }
 
@@ -2775,16 +3155,16 @@ mod tests {
     fn second_launch_is_refused() {
         let path = std::env::temp_dir().join(format!("rig-hub-test-{}.sock", std::process::id()));
         let lock = path.with_extension("lock");
-        let first = super::lock_socket(&path).unwrap();
+        let first = super::lock_socket(&path, true).unwrap();
         assert!(first.is_some());
         // the flock (not just the socket) refuses a second launch at the same moment
-        assert!(super::lock_socket(&path).is_err());
+        assert!(super::lock_socket(&path, true).is_err());
         drop(first);
         // a file left by a crash must not block the next launch (a plain file: macOS can still
         // accept connections on a just-closed listener for a moment, which made this flaky)
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "").unwrap();
-        let next = super::lock_socket(&path).unwrap();
+        let next = super::lock_socket(&path, true).unwrap();
         assert!(next.is_some());
         drop(next);
         let _ = std::fs::remove_file(&path);
@@ -3013,7 +3393,7 @@ mod status_tests {
                 battery: audio::Battery::Level(42),
                 sidetone: true,
                 inactive_time: false,
-                mic_muted: None,
+                ..Default::default()
             }),
             batteries: vec![audio::PowerDevice {
                 name: "G305".into(),
@@ -3083,7 +3463,7 @@ mod status_tests {
                 battery: audio::Battery::Off,
                 sidetone: false,
                 inactive_time: false,
-                mic_muted: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -3296,6 +3676,80 @@ mod status_tests {
             assert!(slider(ui, &mut a).changed());
             assert_eq!(a % 15.0, 0.0);
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn showing_a_built_in_preset_does_not_edit_it() {
+        for (name, gains) in &sound::PRESETS {
+            let ctx = egui::Context::default();
+            let mut g = *gains;
+            for _ in 0..2 {
+                run_frame(&ctx, vec![], |ui| {
+                    assert_eq!(eq_sliders(ui, &theme::by_name(""), &mut g), (false, false), "{name}");
+                });
+                assert_eq!(g, *gains, "{name}");
+            }
+        }
+    }
+
+    /// Clicks into the Bass and Treble number boxes and out again, typing `text` in between.
+    #[cfg(target_os = "linux")]
+    fn visit_bass_and_treble(start: sound::Gains, text: &str) -> sound::Gains {
+        let ctx = egui::Context::default();
+        let mut g = start;
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.5;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 400.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut end = egui::Pos2::ZERO;
+            ctx.run_ui(raw, |ui| {
+                eq_sliders(ui, &theme::by_name(""), &mut g);
+                end = ui.cursor().min;
+            })
+            .textures_delta
+            .clear();
+            end
+        };
+        frame(vec![]);
+        let bottom = frame(vec![]).y;
+        let click = |pos, pressed| {
+            let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            vec![egui::Event::PointerMoved(pos), button]
+        };
+        let mut focused = 0;
+        // both rows, from the bottom up: the boxes are right of their 100 wide sliders
+        for up in [14.0, 36.0] {
+            let at = egui::pos2(185.0, bottom - up);
+            frame(click(at, true));
+            frame(click(at, false));
+            frame(vec![]);
+            focused += ctx.memory(|m| m.focused().is_some()) as u32;
+            if !text.is_empty() {
+                frame(vec![egui::Event::Text(text.into())]);
+            }
+            let away = egui::pos2(850.0, 390.0);
+            frame(click(away, true));
+            frame(click(away, false));
+            frame(vec![]);
+        }
+        assert_eq!(focused, 2, "the clicks must land in both number boxes");
+        g
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn looking_into_a_number_box_does_not_edit_a_preset() {
+        for (name, gains) in &sound::PRESETS {
+            assert_eq!(visit_bass_and_treble(*gains, ""), *gains, "{name}");
+            let typed = visit_bass_and_treble(*gains, "-7");
+            assert_eq!((typed[0], typed[9]), (-7.0, -7.0), "{name}: a typed value still counts");
+        }
     }
 
     /// Clicks the number box right of a slider, types `keys` one per frame and presses Enter,
@@ -3712,7 +4166,7 @@ mod status_tests {
                 battery: audio::Battery::Level(42),
                 sidetone: true,
                 inactive_time: false,
-                mic_muted: None,
+                ..Default::default()
             }),
             cooler: Dev::Missing("x y".into()),
             ..Default::default()
@@ -3727,6 +4181,15 @@ mod status_tests {
         assert!(decoded.contains("Cooler: unavailable (x y)"), "{decoded}");
         assert!(decoded.contains("Mic: loading"), "{decoded}");
         assert!(decoded.contains(VERSION), "{decoded}");
+    }
+
+    #[test]
+    fn a_bluetooth_headset_name_stays_out_of_the_bug_report() {
+        let headset = Dev::Ok(audio::Headset { name: "Anna's Buds".into(), bluetooth: true, ..Default::default() });
+        let url = bug_report_url(&State { headset, ..Default::default() });
+        let decoded = urlencoding::decode(&url).unwrap();
+        assert!(!decoded.contains("Anna"), "{decoded}");
+        assert!(decoded.contains("Headset: Bluetooth"), "{decoded}");
     }
 
     #[test]

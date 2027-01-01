@@ -64,6 +64,17 @@ DESKTOP
       sudo udevadm control --reload-rules && sudo udevadm trigger
     fi
   fi
+
+  # The Logitech G535 works without HeadsetControl, whose package brings the same rule.
+  rule=/etc/udev/rules.d/71-rig-hub-g535.rules
+  if grep -qs 0ac4 /sys/bus/usb/devices/*/idProduct && ! grep -qs 0ac4 /etc/udev/rules.d/*.rules /usr/lib/udev/rules.d/*.rules; then
+    printf 'Allow Rig Hub to control your Logitech G535 without root? Installs %s (needs sudo) [y/N] ' "$rule"
+    read -r answer < /dev/tty || answer=n
+    if [ "$answer" = y ] || [ "$answer" = Y ]; then
+      echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="0ac4", TAG+="uaccess"' | sudo tee "$rule" >/dev/null
+      sudo udevadm control --reload-rules && sudo udevadm trigger
+    fi
+  fi
 fi
 
 echo
