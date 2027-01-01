@@ -1759,9 +1759,9 @@ fn select_usb_headset(s: &mut State, h: &audio::Headset, id: &str) {
     if uses_saved_settings(h) {
         s.select_headset(id);
     }
-    // An off receiver may lose to Bluetooth. Until that lookup completes,
-    // keep the current controls and the sound worker's target together.
-    if h.battery != audio::Battery::Off {
+    // Keep Bluetooth visible during the fallback lookup, but switch USB
+    // controls in the same update as the settings they edit.
+    if h.battery != audio::Battery::Off || s.headset.ok().is_some_and(|now| !now.bluetooth) {
         s.headset = Dev::Ok(h.clone());
     }
 }
@@ -2645,6 +2645,23 @@ mod tests {
         let (back, dropped) = Settings::parse_fields(map);
         assert!(back.eq_on && !dropped);
         assert_eq!(back.eq_custom[0].gains[..3], [12.0, -12.0, 1.5]);
+    }
+
+    #[test]
+    fn usb_sliders_and_settings_switch_together_even_when_the_new_headset_is_off() {
+        let first = audio::Headset {
+            name: "First".into(), battery: audio::Battery::Level(75), sidetone: true,
+            ..Default::default()
+        };
+        let second = audio::Headset { name: "Second".into(), battery: audio::Battery::Off, ..first.clone() };
+        let mut s = State::new(Settings { sidetone: Some(64), ..Default::default() });
+        select_usb_headset(&mut s, &first, &first.id());
+        select_usb_headset(&mut s, &second, &second.id());
+
+        // The UI can draw here while the worker is still checking Bluetooth.
+        assert_eq!(s.headset.ok(), Some(&second));
+        assert_eq!(s.settings.headset_name, Some(second.id()));
+        assert_eq!(s.settings.sidetone, None);
     }
 
     #[cfg(target_os = "linux")]
