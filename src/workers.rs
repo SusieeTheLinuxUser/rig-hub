@@ -42,6 +42,8 @@ pub struct Settings {
     pub eq_custom: Vec<Preset>,
     /// program name -> preset while that program plays sound
     pub eq_apps: BTreeMap<String, String>,
+    /// what the user switched on or off in the tray menu, by row key; the rest is up to the row
+    pub tray_rows: BTreeMap<String, bool>,
 }
 
 /// One of the user's own equalizer presets: dB for each of the ten bands.
@@ -75,6 +77,7 @@ impl Default for Settings {
             eq_preset: "Flat".into(),
             eq_custom: Vec::new(),
             eq_apps: BTreeMap::new(),
+            tray_rows: BTreeMap::new(),
         }
     }
 }
@@ -166,6 +169,7 @@ impl Settings {
         field!(eq_preset);
         field!(eq_custom);
         field!(eq_apps);
+        field!(tray_rows);
         // A damaged model name is not a legacy file. Its values cannot
         // safely be assigned to whichever headset is detected next.
         if map.get("headset_name").is_some_and(|v| !v.is_null() && !v.is_string()) {
@@ -194,6 +198,7 @@ impl Settings {
         field!(eq_preset);
         field!(eq_custom);
         field!(eq_apps);
+        field!(tray_rows);
         // A second instance may be editing a different headset. Compare
         // values for the same model before deciding which fields changed.
         if incoming.headset_name == baseline.headset_name
@@ -3907,7 +3912,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-fields-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
-        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","headset_name":5,"other_headsets":1,"sidetone":-1,"idle_minutes":"x","eq_on":1,"eq_preset":5,"eq_custom":5,"eq_apps":5}"#;
+        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","headset_name":5,"other_headsets":1,"sidetone":-1,"idle_minutes":"x","eq_on":1,"eq_preset":5,"eq_custom":5,"eq_apps":5,"tray_rows":5}"#;
         std::fs::write(&p, bad).unwrap();
         let s = Settings::load_from(&p);
         assert!(s == Settings::default(), "no good field is left, so all defaults");

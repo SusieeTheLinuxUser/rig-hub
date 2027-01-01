@@ -20,6 +20,8 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - "Start with the computer" in Settings (Linux), and `--tray` to start without a window.
 - A second battery warning at 5%.
 - "Check for updates" in Settings. Rig Hub also looks once a day now, not only when it starts.
+- Settings has a switch for every line of the tray menu and the KDE widget. By default they now show
+  only batteries and what is charging, no longer temperatures, fan speeds and DPI.
 - Keyboard page (Linux): which keyboards are connected, how, and their battery where Linux
   reports one. On KDE Plasma 6 (Wayland) it can also give Caps Lock, left Alt and Windows,
   and the Menu key another job. One button puts every key back to normal. The change is a
