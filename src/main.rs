@@ -1057,13 +1057,28 @@ enum Page {
     Settings,
 }
 
+enum Destination {
+    Page(Page),
+    #[cfg(target_os = "linux")]
+    Firmware,
+}
+
+#[cfg(target_os = "linux")]
+fn firmware_shortcut(ui: &mut Ui, version: &str, pending: &mut Option<Destination>) -> egui::Response {
+    let r = ui.small_button(format!("⬆  Keyboard firmware {version}")).on_hover_text("Shows what it is and how to update");
+    if r.clicked() {
+        *pending = Some(Destination::Firmware);
+    }
+    r
+}
+
 struct App {
     st: Shared,
     w: Workers,
     repaint: workers::Context,
     page: Page,
     /// applied after the current page is drawn, so a slider can commit on lost focus
-    pending_page: Option<Page>,
+    pending_page: Option<Destination>,
     saved: Settings,
     /// a settings save already failed and the user has been told; stay quiet until one works again
     save_failed: bool,
@@ -1519,8 +1534,16 @@ impl eframe::App for App {
         }
         save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
         set_slider_flush(&ctx, false);
-        if let Some(page) = self.pending_page.take() {
-            self.page = page;
+        if let Some(destination) = self.pending_page.take() {
+            self.page = match destination {
+                Destination::Page(page) => page,
+                #[cfg(target_os = "linux")]
+                Destination::Firmware => {
+                    // The old slider can be on another tab of Keyboard itself.
+                    self.keychron.show_firmware();
+                    Page::Keyboard
+                }
+            };
             // The desktop has its own autostart page, so look again.
             #[cfg(target_os = "linux")]
             {
@@ -1680,7 +1703,7 @@ impl App {
                 _ => false,
             };
             if nav_item(ui, p, icon, label, self.page == page, status, edited) {
-                self.pending_page = Some(page);
+                self.pending_page = Some(Destination::Page(page));
             }
         }
 
@@ -1694,12 +1717,8 @@ impl App {
                 open_url(&format!("{REPO}/releases/latest"));
             }
             #[cfg(target_os = "linux")]
-            if let Some(v) = st.kc_firmware.as_ref().and_then(|f| f.newer())
-                && ui.small_button(format!("⬆  Keyboard firmware {v}")).on_hover_text("Shows what it is and how to update").clicked()
-            {
-                self.page = Page::Keyboard;
-                self.mouse.stop_recording();
-                self.keychron.show_firmware();
+            if let Some(v) = st.kc_firmware.as_ref().and_then(|f| f.newer()) {
+                firmware_shortcut(ui, &v, &mut self.pending_page);
             }
             if let Some(h) = st.headset.ok() {
                 let text = match h.battery {
@@ -1841,7 +1860,7 @@ impl App {
             }
         });
         if let Some(page) = go {
-            self.pending_page = Some(page);
+            self.pending_page = Some(Destination::Page(page));
         }
     }
 
@@ -4141,6 +4160,28 @@ mod status_tests {
             run_frame(ctx, events, |ui| clicked = f(ui));
         }
         clicked
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn firmware_shortcut_commits_the_number_before_changing_tabs() {
+        let ctx = egui::Context::default();
+        let mut pending = None;
+        let mut sent = Vec::new();
+        let mut draw = |ui: &mut Ui| {
+            let link = firmware_shortcut(ui, "2.0", &mut pending);
+            set_slider_flush(&ctx, pending.is_some());
+            let slider = ui.scope(|ui| live_slider(ui, "gain", 10, 0..=100, |v| format!("{v}%")));
+            sent.extend(slider.inner);
+            (link.rect.center(), slider.response.rect.right_center() - vec2(12.0, 0.0))
+        };
+        let mut positions = Default::default();
+        run_frame(&ctx, vec![], |ui| positions = draw(ui));
+        click_reports(&ctx, positions.1, |ui| { draw(ui); false });
+        run_frame(&ctx, vec![egui::Event::Text("50".into())], |ui| { draw(ui); });
+        click_reports(&ctx, positions.0, |ui| { draw(ui); false });
+        assert!(matches!(pending, Some(Destination::Firmware)));
+        assert_eq!(sent, [50]);
     }
 
     #[cfg(target_os = "linux")]
