@@ -23,6 +23,11 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
+    /// Listed as a keyboard while it is plugged in, also when its keyboard is on the cable.
+    pub fn is_keychron_receiver(&self) -> bool {
+        self.name == "Keychron Link"
+    }
+
     pub fn battery<'a>(&self, all: &'a [PowerDevice]) -> Option<&'a PowerDevice> {
         // Bluetooth addresses are lower case in the kernel and upper case in UPower
         all.iter().find(|b| self.connected && !self.uniq.is_empty() && b.serial.eq_ignore_ascii_case(&self.uniq))
@@ -462,6 +467,13 @@ mod tests {
                 ("Keychron K2".to_string(), "Bluetooth"),
             ]
         );
+    }
+
+    #[test]
+    fn only_the_keychron_receiver_is_no_keyboard() {
+        let receiver = |name: &str| Keyboard { name: name.into(), link: "Wireless receiver", connected: true, uniq: String::new() }.is_keychron_receiver();
+        assert!(receiver("Keychron Link"));
+        assert!(!receiver("Logitech K270") && !receiver("Keychron K2"));
     }
 
     #[test]

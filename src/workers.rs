@@ -508,7 +508,8 @@ pub fn set_toast(s: &mut State, text: impl Into<String>, error: bool) {
     let text = text.into();
     match &mut s.toast {
         Some(t) if t.error && (!t.shown || t.at.elapsed() < ERROR_READ) => {
-            if !t.text.contains(&text) {
+            // errors can pile up for hours while the window is hidden
+            if t.text.len() < 2000 && !t.text.contains(&text) {
                 t.text.push_str("; ");
                 t.text.push_str(&text);
                 t.shown = false;
@@ -2674,6 +2675,14 @@ mod tests {
         let s = lock_state(&st);
         let t = s.toast.as_ref().unwrap();
         assert!(t.error && t.text.contains("Mic is not connected"), "{}", t.text);
+    }
+
+    #[test]
+    fn unseen_errors_stop_piling_up() {
+        let mut s = State::default();
+        (0..10_000).for_each(|i| set_toast(&mut s, format!("error {i}"), true));
+        let text = s.toast.unwrap().text;
+        assert!(text.starts_with("error 0; error 1;") && text.len() < 2100);
     }
 
     #[test]

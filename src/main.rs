@@ -365,8 +365,8 @@ impl StatusRow {
 fn kde_keys_needed(st: &State) -> bool {
     !matches!(st.keychron, Dev::Ok(_))
         || matches!(&st.xkb, Dev::Ok(o) if o.iter().any(|o| keyboard::ours(o)))
-        // a second Keychron counts too: only one of them has our card
-        || matches!(&st.keyboards, Dev::Ok(all) if all.iter().filter(|k| k.connected).count() > 1)
+        // a second Keychron counts too: only one of them has our card. A Keychron's own receiver is no keyboard
+        || matches!(&st.keyboards, Dev::Ok(all) if all.iter().filter(|k| k.connected && !k.is_keychron_receiver()).count() > 1)
 }
 
 /// A square picture cut to a circle. Cut, not covered up: what lies around it stays as it is.
