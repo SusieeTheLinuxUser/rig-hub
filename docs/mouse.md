@@ -20,7 +20,7 @@ HID++ is Logitech's own USB protocol. Rig Hub reads the live DPI stage and profi
 
 ## HID++ replies
 
-- An error report is shifted by one byte: `[id, dev, 0x8F|0xFF, feature, function|swid, code]`. Match it on byte 3 = feature and byte 4 = our software id (`mouse::reply`).
+- An error report is shifted by one byte: `[id, dev, 0x8F|0xFF, feature, function|swid, code]`. Match it on byte 3 = feature and byte 4 = function and our software id (`mouse::reply`).
 - When HID++ reads stop, the worker clears `dpi_stage`, so the UI falls back to ratbagd's active stage instead of an old one.
 
 ## Retry times
