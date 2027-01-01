@@ -109,6 +109,19 @@ impl Edits {
         self.dpi.retain(|&(p, r), dpi| m.stage(p, r).is_some_and(|x| x.dpi != *dpi));
     }
 
+    /// Swap DPI values that ratbagd wouldn't take for the closest it does, and name those.
+    pub fn settle_dpi(&mut self, m: &Mouse) -> Vec<(u32, u32)> {
+        let mut moved = Vec::new();
+        for (&(p, r), dpi) in &mut self.dpi {
+            let near = m.stage(p, r).map_or(*dpi, |s| nearest_dpi(&s.allowed, *dpi));
+            if near != *dpi {
+                moved.push((*dpi, near));
+                *dpi = near;
+            }
+        }
+        moved
+    }
+
     /// Put them into our copy of the mouse, after it took them.
     pub fn apply(&self, m: &mut Mouse) {
         for p in &mut m.profiles {
@@ -645,6 +658,11 @@ fn reply(r: &[u8], feature: u8) -> Option<std::result::Result<(), u8>> {
     }
 }
 
+/// The closest value ratbagd takes: it drops one it doesn't list, without an error.
+pub fn nearest_dpi(allowed: &[u32], dpi: u32) -> u32 {
+    allowed.iter().copied().min_by_key(|a| a.abs_diff(dpi)).unwrap_or(dpi)
+}
+
 /// The steps a DPI slider offers: what ratbagd allows, and what the mouse has now. The mouse can
 /// be on a value ratbagd doesn't list (a G502 HERO on 6400), and the next one up would be a lie.
 pub fn dpi_steps(allowed: &[u32], now: u32) -> Vec<u32> {
@@ -666,6 +684,7 @@ mod tests {
         assert_eq!(dpi_steps(&[6300, 6500], 6400), [6300, 6400, 6500]);
         assert_eq!(dpi_steps(&[100, 200], 200), [100, 200]);
         assert_eq!(dpi_steps(&[100, 200], 300), [100, 200, 300]);
+        assert_eq!([nearest_dpi(&[6300, 6490], 6400), nearest_dpi(&[100, 200], 200), nearest_dpi(&[], 700)], [6490, 200, 700]);
     }
 
     #[test]

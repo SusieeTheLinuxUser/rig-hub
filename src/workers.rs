@@ -1093,11 +1093,12 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     }
                 }
                 update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
-                let edits = match (&cmd, trial) {
+                let mut edits = match (&cmd, trial) {
                     (MouseCmd::Save(_, edits, _), _) => Some(edits.clone()),
                     (MouseCmd::Undo, Some(t)) => Some(t.undo),
                     _ => None,
                 };
+                let moved = edits.as_mut().and_then(|e| Some(e.settle_dpi(lock_state(&st).mouse.ok()?))).unwrap_or_default();
                 let r = match (&edits, &cmd) {
                     (Some(edits), _) => save_mouse(&st, &rb, &device, edits),
                     (None, MouseCmd::Activate(_, path, iface)) => {
@@ -1125,7 +1126,11 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                 // and a failure only surfaces later as a Resync, so this can't be confirmed
                 // here — say "sent", not "saved", and re-read the state once more after a
                 // few seconds to pick up the post-commit values
-                report(&st, &ctx, r.map(|_| ()), if undoing { "Sent the old buttons and DPI back to the mouse" } else { "Sent to the mouse" });
+                let mut sent = if undoing { "Sent the old buttons and DPI back to the mouse" } else { "Sent to the mouse" }.to_string();
+                for (old, near) in moved {
+                    sent += &format!(". {old} DPI can't be set again, so it is {near} now");
+                }
+                report(&st, &ctx, r.map(|_| ()), &sent);
                 reload = true;
                 if ok {
                     recheck_at = Some(Instant::now() + Duration::from_secs(3));

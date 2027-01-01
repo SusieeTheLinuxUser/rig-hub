@@ -93,7 +93,10 @@ impl Diagram {
         if let Some(node) = highlight.and_then(|i| self.tree.node_by_id(&format!("button{i}"))) {
             let mut over = tiny_skia::Pixmap::new(w, h).expect("non-zero size");
             if let Some(b) = node.abs_layer_bounding_box() {
-                resvg::render_node(node, t.pre_translate(b.x(), b.y()), &mut over.as_mut());
+                // render_node leaves out where the groups around the button put it
+                let own = if let usvg::Node::Group(g) = node { g.transform() } else { tiny_skia::Transform::identity() };
+                let parents = node.abs_transform().pre_concat(own.invert().unwrap_or_default());
+                resvg::render_node(node, t.pre_concat(parents).pre_translate(b.x(), b.y()), &mut over.as_mut());
             }
             // tint the button's own pixels with the accent color
             for (dst, src) in pm.pixels_mut().iter_mut().zip(over.pixels()) {
@@ -106,6 +109,19 @@ impl Diagram {
             }
         }
         egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], pm.data())
+    }
+
+    /// Where the buttons are in the picture, the biggest first: the last one under the pointer gets
+    /// the click, and the wheel lies inside the area of the left button in many pictures.
+    fn shapes(&self, buttons: impl Iterator<Item = usize>) -> Vec<(usize, Rect)> {
+        let mut all: Vec<_> = buttons
+            .filter_map(|i| {
+                let b = self.tree.node_by_id(&format!("button{i}"))?.abs_bounding_box()?;
+                Some((i, Rect::from_min_size(Pos2::new(b.x(), b.y()), Vec2::new(b.width(), b.height()))))
+            })
+            .collect();
+        all.sort_by(|a, b| b.1.area().total_cmp(&a.1.area()));
+        all
     }
 
     /// Draws the mouse with one label per button. Labels without a place in the picture are left out.
@@ -145,6 +161,14 @@ impl Diagram {
         let tex = &self.texture.as_ref().unwrap().0;
         ui.painter().image(tex.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 
+        // the buttons themselves are clickable too
+        let mut touched = std::collections::HashMap::new();
+        for (button, r) in self.shapes(places.iter().map(|a| labels[a.2].button)) {
+            let r = Rect::from_min_size(img_rect.min + r.min.to_vec2() * scale, r.size() * scale);
+            let shape = ui.interact(r, ui.scope_id().with(("shape", button)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            touched.insert(button, (shape.clicked(), shape.hovered()));
+        }
+
         let mut spots = Vec::new();
         for ((left, line_y, n), y) in places.into_iter().zip(ys) {
             let l = &labels[n];
@@ -156,17 +180,8 @@ impl Diagram {
             ui.painter().line_segment([Pos2::new(from, img_rect.top() + line_y), Pos2::new(to, y)], Stroke::new(1.0, p.border));
             let hit = Rect::from_min_size(Pos2::new(x, y - 17.0), Vec2::new(width, 34.0));
             let label = ui.interact(hit, ui.scope_id().with(("btn", l.button)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let (mut clicked, mut hovered) = (label.clicked(), label.hovered());
-            // the button itself is clickable too
-            if let Some(bb) = self.tree.node_by_id(&format!("button{}", l.button)).and_then(|n| n.abs_bounding_box()) {
-                let r = Rect::from_min_size(
-                    img_rect.min + Vec2::new(bb.x() * scale, bb.y() * scale),
-                    Vec2::new(bb.width() * scale, bb.height() * scale),
-                );
-                let shape = ui.interact(r, ui.scope_id().with(("shape", l.button)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                clicked |= shape.clicked();
-                hovered |= shape.hovered();
-            }
+            let (on_clicked, on_hovered) = touched.get(&l.button).copied().unwrap_or_default();
+            let (clicked, hovered) = (label.clicked() || on_clicked, label.hovered() || on_hovered);
             let on = hovered || lit == Some(l.button);
             let edge = if on || l.changed { p.accent } else { p.border };
             ui.painter().rect(hit, 8.0, if on { p.surface2 } else { p.bg }, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
@@ -199,6 +214,37 @@ mod tests {
             assert!(g502.tree.node_by_id(&format!("button{i}-leader")).is_some_and(|n| n.abs_bounding_box().is_some()), "button {i}");
         }
         assert!(Diagram::of("usb:0000:0000:0").is_none());
+    }
+
+    #[test]
+    fn a_click_on_the_wheel_is_for_the_wheel() {
+        let ini = ART.get_file("svg-lookup.ini").unwrap().contents_utf8().unwrap();
+        let (mut wheels, mut wrong) = (0, Vec::new());
+        for svg in ini.lines().filter_map(|l| l.strip_prefix("Svg=")) {
+            let d = Diagram::new(ART.get_file(svg.trim()).unwrap().contents()).unwrap();
+            let shapes = d.shapes(0..3);
+            let Some((_, wheel)) = shapes.iter().find(|s| s.0 == 2) else { continue };
+            wheels += 1;
+            if shapes.iter().rev().find(|s| s.1.contains(wheel.center())).unwrap().0 != 2 {
+                wrong.push(svg);
+            }
+        }
+        assert!(wheels > 50 && wrong.is_empty(), "{wheels} {wrong:?}");
+    }
+
+    #[test]
+    fn a_lit_button_lights_up_where_it_is() {
+        let d = Diagram::of("usb:046d:c08b:0").unwrap();
+        let (w, h) = (d.tree.size().width() as u32, d.tree.size().height() as u32);
+        let plain = d.render(w, h, 1.0, None, Color32::RED);
+        for (i, r) in d.shapes(0..11) {
+            let lit = d.render(w, h, 1.0, Some(i), Color32::RED);
+            let changed: Vec<Pos2> = (0..lit.pixels().len())
+                .filter(|p| lit.pixels()[*p] != plain.pixels()[*p])
+                .map(|p| Pos2::new((p % w as usize) as f32, (p / w as usize) as f32))
+                .collect();
+            assert!(!changed.is_empty() && changed.iter().all(|p| r.expand(3.0).contains(*p)), "button {i}: {} pixels", changed.len());
+        }
     }
 
     #[test]

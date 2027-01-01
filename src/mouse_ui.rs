@@ -198,7 +198,12 @@ impl Panel {
                         ui.label(format!("{} DPI", r.dpi));
                     }
                     if self.draft.1.dpi.contains_key(&key) {
-                        ui.label(RichText::new(format!("was {}", r.dpi)).small().color(p.accent));
+                        // libratbag refuses a value it doesn't list, so there is no way back to one
+                        if r.allowed.contains(&r.dpi) {
+                            ui.label(RichText::new(format!("was {}", r.dpi)).small().color(p.accent));
+                        } else {
+                            ui.label(RichText::new(format!("was {}, only Throw away brings that back", r.dpi)).small().color(p.warn));
+                        }
                     }
                     if r.default {
                         ui.label(RichText::new("default").small().color(p.sub));
