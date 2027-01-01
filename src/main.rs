@@ -10,6 +10,12 @@ mod diagram;
 #[cfg(target_os = "linux")]
 mod g535;
 mod keys;
+#[cfg(target_os = "linux")]
+mod keychron;
+#[cfg(target_os = "linux")]
+mod keycodes;
+#[cfg(target_os = "linux")]
+mod via;
 mod kraken;
 #[cfg(target_os = "linux")]
 mod keyboard;
@@ -989,6 +995,9 @@ struct App {
     /// the name field next to the presets
     #[cfg(target_os = "linux")]
     eq_name: String,
+    /// the Keychron part of the Keyboard page
+    #[cfg(target_os = "linux")]
+    keychron: keychron::Panel,
     /// read from the autostart folder when the Settings page opens
     #[cfg(target_os = "linux")]
     autostart: Option<bool>,
@@ -1046,6 +1055,8 @@ impl App {
             eq_draft: None,
             #[cfg(target_os = "linux")]
             eq_name: String::new(),
+            #[cfg(target_os = "linux")]
+            keychron: Default::default(),
             #[cfg(target_os = "linux")]
             autostart: None,
             #[cfg(unix)]
@@ -1508,20 +1519,29 @@ impl App {
         #[cfg(not(target_os = "linux"))]
         let keyboard_dot = mouse_dot;
         #[cfg(target_os = "linux")]
-        let mouse_name = if self.mouse.unsaved() { "Mouse · edited" } else { "Mouse" };
+        let mouse_edited = self.mouse.unsaved();
         #[cfg(not(target_os = "linux"))]
-        let mouse_name = "Mouse";
+        let mouse_edited = false;
+        #[cfg(target_os = "linux")]
+        let keyboard_edited = self.keychron.unsaved(st);
+        #[cfg(not(target_os = "linux"))]
+        let keyboard_edited = false;
         let items = [
             (Page::Overview, "🏠", "Overview", None),
             (Page::Cooler, "❄", "Cooler", Some(dot(&st.cooler, p))),
-            (Page::Mouse, "🖱", mouse_name, Some(mouse_dot)),
+            (Page::Mouse, "🖱", "Mouse", Some(mouse_dot)),
             (Page::Keyboard, "⌨", "Keyboard", Some(keyboard_dot)),
             (Page::Headset, "🎧", "Headset", Some(dot(&st.headset, p))),
             (Page::Mic, "🎤", "Microphone", Some(dot(&st.mic, p))),
             (Page::Settings, "⚙", "Settings", None),
         ];
         for (page, icon, label, status) in items {
-            if nav_item(ui, p, icon, label, self.page == page, status) {
+            let edited = match page {
+                Page::Mouse => mouse_edited,
+                Page::Keyboard => keyboard_edited,
+                _ => false,
+            };
+            if nav_item(ui, p, icon, label, self.page == page, status, edited) {
                 self.page = page;
                 // the desktop has its own autostart page, so look again
                 #[cfg(target_os = "linux")]
@@ -1990,7 +2010,7 @@ fn dot<T>(d: &Dev<T>, p: &Palette) -> Color32 {
     }
 }
 
-fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, status: Option<Color32>) -> bool {
+fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, status: Option<Color32>, edited: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     let painter = ui.painter();
     let fill = if selected {
@@ -2009,6 +2029,9 @@ fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, s
     painter.text(rect.left_center() + vec2(46.0, 0.0), Align2::LEFT_CENTER, label, if selected { bold(15.0) } else { FontId::proportional(15.0) }, color);
     if let Some(c) = status {
         painter.circle_filled(rect.right_center() - vec2(16.0, 0.0), 4.0, c);
+    }
+    if edited {
+        painter.text(rect.right_center() - vec2(28.0, 0.0), Align2::RIGHT_CENTER, "edited", FontId::proportional(12.0), p.accent);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
@@ -2083,9 +2106,6 @@ fn keyboard_dot(st: &State, p: &Palette) -> Color32 {
 #[cfg(target_os = "linux")]
 impl App {
     fn keyboard(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
-        use keyboard::KEYS;
-        use workers::KeyboardCmd;
-
         header(ui, p, "Keyboard", "");
         card(ui, p, "Keyboards", |ui| match &st.keyboards {
             Dev::Loading => loading(ui, p),
@@ -2106,6 +2126,17 @@ impl App {
                 }
             }
         });
+
+        self.keychron.show(ui, p, st, &self.st, &self.w.keychron, &self.repaint);
+        self.change_keys(ui, p, st);
+        self.keychron.bar(ui, p, st, &self.w.keychron);
+    }
+
+    /// KDE's own key options, for every keyboard.
+    fn change_keys(&mut self, ui: &mut Ui, p: &Palette, st: &State) {
+        use keyboard::KEYS;
+        use workers::KeyboardCmd;
+
 
         // shown without a keyboard too: undoing a change must never depend on us recognizing one
         card(ui, p, "Change keys", |ui| {
