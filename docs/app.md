@@ -35,6 +35,11 @@ Code: `src/main.rs`, `src/theme.rs`, `plasmoid/`, and `State` / `Settings` in `s
 - Closing hides to the tray only while a tray host (`org.kde.StatusNotifierWatcher`) is on the session bus (`tray_host_running`, checked at close). `tray.is_some()` is not enough: tray-icon builds the icon even with no host, and on stock GNOME the window would be gone for good.
 - `MenuEvent::set_event_handler` needs an `Arc` closure; `TrayIconEvent::set_event_handler` takes a plain one.
 
+## Autostart
+
+- The switch in Settings is the file `~/.config/autostart/rig-hub.desktop` itself, nothing in settings.json, so it can't disagree with the desktop's own autostart page. It runs the current binary with `--tray`.
+- `--tray` waits up to 30 s for a tray host (at login the panel may come later), builds `App` with an empty egui context and goes straight to `wait_in_tray`. Without a tray host the window opens: there would be no way back in. If Rig Hub already runs, `--tray` exits without opening its window.
+
 ## One instance
 
 - Unix only: an flock on `rig-hub.lock` next to the socket `rig-hub.sock`, in the private folder (see below), or the system temp folder if there is none. The lock picks one winner even when two start at once.
@@ -50,8 +55,8 @@ Code: `src/main.rs`, `src/theme.rs`, `plasmoid/`, and `State` / `Settings` in `s
 
 ## Update notice
 
-- At startup a thread runs `curl -sSI --max-time 10 <repo>/releases/latest` and reads the tag from the `location:` header. Not the GitHub API: that allows only 60 requests an hour.
-- A newer tag shows a "⬆ Rig Hub X is out" button that opens the release page. Nothing is downloaded, and failures are silent.
+- At startup, once a day, and on "Check for updates" in Settings, a thread runs `curl -sSI --max-time 10 <repo>/releases/latest` and reads the tag from the `location:` header. Not the GitHub API: that allows only 60 requests an hour.
+- A newer tag shows a "⬆ Rig Hub X is out" button that opens the release page. Nothing is downloaded. A failed check shows only on the Settings page, and never as "newest version".
 - It understands `X.Y.Z` plus an optional `-alpha`, `-beta` or `-rc`, each with an optional `.N` (a missing number counts as 0). Anything else counts as "no update".
 
 ## Check by hand

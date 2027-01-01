@@ -32,7 +32,7 @@ nice -n 19 env CARGO_BUILD_JOBS=4 cargo clippy --all-targets -- -D warnings
 - Parsers of outside data (USB replies, command output, `/proc`, settings.json, …) also have `proptest` tests, which try random input, in `mod prop_tests`. The rule: never panic, and odd input reads as "unknown", not as a wrong value. Commit the failing seeds it saves in `proptest-regressions/`; CI replays them.
 - CodeRabbit's clippy is off on purpose (`.coderabbit.yaml`): its sandbox can't build hidapi.
 
-Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--version`, and `--screenshot <file>` (saves the window after about 4 s and exits; no tray, no lock).
+Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--tray` (Linux: start without a window), `--version`, and `--screenshot <file>` (saves the window after about 4 s and exits; no tray, no lock).
 
 **Starting the app touches the real devices, with `--screenshot` too.** All workers start, saved sidetone and auto-off are sent to the headset if it is on, and on KDE the widget files are updated.
 
@@ -41,6 +41,7 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--version`
 - `dev` is the default branch. Branch from `origin/dev` and open PRs into `dev` (`gh pr create --base dev`).
 - `main` is prod. A release is a PR from `dev` into `main`, merged with a merge commit.
 - The ruleset "Protect dev and prod" covers both: no deletion, no force push, PRs only, and the three CI `test (…)` jobs must pass.
+- Reviews: OpenBot (`openbotgit[bot]`, its "## Change review" comment) must say OK TO MERGE for the latest commit ("on hold" is not a review); comment `@openbotgit` after each later push. Wait for CodeRabbit too while it has reviews left. When it is out (limit reached, rate limited, crashed, or it skipped the PR), OpenBot's review is enough: don't wait for CodeRabbit to come back.
 - Delete a feature branch once its PR is merged (`gh pr merge --delete-branch`). Never pass `--delete-branch` on a release PR: its head branch is `dev`.
 
 ## Releases
@@ -62,6 +63,9 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--version`
 | `src/mouse.rs`, `src/diagram.rs`, `src/keys.rs` | ratbagd + HID++, the clickable mouse picture, key codes ↔ names (codes are positions, so `captured` takes the physical key) |
 | `src/kraken.rs` | Kraken sensors (hwmon) and LCD protocol (USB) |
 | `src/audio.rs` | `headsetcontrol`, `amixer`, `upower`, HS80 MAX reads |
+| `src/g535.rs` | Logitech G535 over HID++ (Linux) |
+| `src/sound.rs` | Headset volume, mic, Bluetooth codec, equalizer (Linux, `pactl` + a PipeWire filter) |
+| `src/autostart.rs` | The autostart entry (Linux) |
 | `src/keyboard.rs` | Keyboard list, remaps through KDE's settings |
 | `src/theme.rs` | Color themes; all colors come from its `Palette` |
 | `plasmoid/` | KDE widget, built into the binary |
@@ -73,6 +77,7 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--version`
 - **Kraken LCD:** keep `upload_gate` (it refuses the Kraken 2023 with firmware 2.x or unknown). Reuse a memory slot only when the upload fits; a wrong overlap check once wiped other stored screens.
 - **HS80 MAX:** Windows GETs start with report ID `02` (64 bytes). Keep the leading `00` on Linux (65 bytes). Rig Hub's own reads never send the software-mode switch (`02 08 01 03 00 02`), never write to a HID collection with another usage, and never leave a second answer in the queue. Replies don't say which property they answer.
 - **Headset:** send only values the user set or the headset confirmed. Never push defaults, and never clamp an out-of-range saved value: it loads as "never set".
+- **G535:** it keeps its own settings. Never send it the saved `sidetone` / `idle_minutes`; those belong to headsets that can't be asked.
 - **Mouse:** never let the user remove the profile's only left click. ratbagd's `Commit()` says OK before the flash is written, so the toast says "Sent to the mouse", not "Saved".
 - **Keyboard:** remaps only switch on KDE's own key options. Never grab an input device, write own XKB files or add a root daemon: a hang there means a keyboard that doesn't type. Letters, digits, Enter, Space, Shift and right Alt are never part of a remap. Leave options that are not in `KEYS` alone; Reset removes every one that is, whoever set it.
 
@@ -96,6 +101,8 @@ Unit tests and CI can't cover these. They need a hand test; say in the PR what w
 | Mouse: remaps, DPI, profiles, unplug and replug | Logitech G502 HERO |
 | Cooler: readings, LCD upload, rotation, brightness | Kraken Elite 2024 (Kraken Z, the 2023 models and LCD on Windows/macOS are untested) |
 | Headset: battery, charging, boom mute, sidetone, auto-off, reconnect | Corsair HS80 MAX |
+| Headset G535: everything in docs/headset.md | Logitech G535 (ordered, never tested yet) |
+| Bluetooth headset: battery, codec, equalizer | Xiaomi OpenWear Stereo Pro |
 | Mic: mute sync, gain, monitoring | Blue Yeti |
 | Keyboard: list, live remap, lock screen, new login, reset | Corsair K70 CORE RGB |
 | Tray, widget, window raise | KDE Plasma 6 Wayland |

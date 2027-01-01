@@ -22,7 +22,7 @@ resvg = { version = "0.51", default-features = false, features = ["text"] }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 urlencoding = "2"
 webbrowser = "1"
 
