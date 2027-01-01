@@ -194,8 +194,10 @@ impl Panel {
                     if r.allowed.len() > 1 {
                         let allowed = mouse::dpi_steps(&r.allowed, r.dpi);
                         let at = dpi_slider_index(&allowed, now) as u32;
-                        // the id carries the profile, so a pending keyboard edit can never land on another profile
-                        let new = live_slider(ui, &format!("dpi{}-{i}", prof.index), at, 0..=allowed.len() as u32 - 1, |n| format!("{} DPI", allowed[n as usize]));
+                        // Scope both egui’s number box and the pending arrow edit to this stage.
+                        let new = ui.push_id((m.model.as_str(), prof.index, r.index), |ui| {
+                            live_slider(ui, "dpi", at, 0..=allowed.len() as u32 - 1, |n| format!("{} DPI", allowed[n as usize]))
+                        }).inner;
                         if let Some(dpi) = new.map(|n| allowed[n as usize]) {
                             self.draft.1.dpi.insert(key, dpi);
                         }

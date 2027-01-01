@@ -313,7 +313,8 @@ impl<T> Dev<T> {
 
 pub struct Cooler {
     pub name: &'static str,
-    pub brightness: u8,
+    /// None = lcd_info failed; the slider must not invent 100%
+    pub brightness: Option<u8>,
 }
 
 pub struct Mic {
@@ -388,6 +389,14 @@ pub struct State {
     /// everything else with a battery, from UPower
     pub batteries: Vec<audio::PowerDevice>,
     pub mic: Dev<Mic>,
+    /// optimistic mute the UI already showed; polls must not overwrite it until amixer finishes
+    pub mic_mute_pending: Option<bool>,
+    /// newest mute click; an older mic_done must not clear mic_mute_pending
+    pub mic_mute_seq: u64,
+    /// last capture-switch value amixer confirmed (poll or accepted write). A refused mute
+    /// goes back here, not to `!want` of the last click: two failed clicks would otherwise
+    /// leave the UI showing Muted while the mic is still live.
+    pub mic_mute_confirmed: Option<bool>,
     pub busy: Option<&'static str>,
     /// an LCD image/rotation upload is queued or running. Set by the UI when it sends one,
     /// cleared by the cooler worker in the same update that stores the result, so rotation
@@ -586,6 +595,8 @@ pub struct MicCmd {
     pub control: &'static str,
     pub direction: &'static str,
     pub value: String,
+    /// mute clicks only: the newest click's number, so an older command cannot clear a later pending mute
+    pub seq: u64,
 }
 
 #[derive(Clone)]
@@ -610,6 +621,13 @@ const LCD_BUSY: &str = "Uploading to the LCD…";
 const MOUSE_BUSY: &str = "Saving to the mouse…";
 #[cfg(target_os = "linux")]
 const KEYCHRON_BUSY: &str = "Saving to the keyboard…";
+
+#[cfg(target_os = "linux")]
+fn finish_keychron_save(s: &mut State) {
+    if s.busy == Some(KEYCHRON_BUSY) {
+        s.busy = s.lcd_running.then_some(LCD_BUSY);
+    }
+}
 
 /// One device worker thread. Only the worker ever moves its device out of `Loading`, so a
 /// panic in it would leave that page on "Looking for the device…" forever: the run is
@@ -682,7 +700,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
             s.dpi_stage = None; // the next mouse may not report one
             s.hid_profile = None;
             if s.busy == Some(MOUSE_BUSY) {
-                s.busy = None;
+                s.busy = s.lcd_running.then_some(LCD_BUSY);
             }
         },
         mouse,
@@ -704,9 +722,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         &ctx,
         |s| {
             s.keychron = Dev::Missing("The Keychron worker crashed.".into());
-            if s.busy == Some(KEYCHRON_BUSY) {
-                s.busy = None;
-            }
+            finish_keychron_save(s);
         },
         keychron,
     );
@@ -736,6 +752,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         &ctx,
         |s| {
             s.mic = Dev::Missing("The microphone worker crashed; restarting it.".into());
+            s.mic_mute_pending = None;
         },
         mic,
     );
@@ -826,6 +843,8 @@ fn sensors(st: Shared, ctx: Context, _: &Receiver<()>) {
 fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
     let mut api = hidapi::HidApi::new().ok();
     let mut kraken: Option<kraken::Kraken> = None;
+    let mut lcd_retry_fails = 0u32;
+    let mut lcd_retry_at: Option<Instant> = None;
     loop {
         if kraken.is_none() {
             let mut why = "No NZXT Kraken Z / Elite / Plus found.".to_string();
@@ -836,11 +855,16 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                     Err(e) => why = cant_open(&e),
                 }
             }
+            let brightness = kraken.as_ref().and_then(|k| k.lcd_info().ok().map(|i| i.0));
+            if kraken.is_some() && brightness.is_none() {
+                lcd_retry_fails = 1;
+                lcd_retry_at = Some(Instant::now() + lcd_info_backoff(lcd_retry_fails));
+            } else {
+                lcd_retry_fails = 0;
+                lcd_retry_at = None;
+            }
             let dev = match &kraken {
-                Some(k) => Dev::Ok(Cooler {
-                    name: k.name,
-                    brightness: k.lcd_info().map(|i| i.0).unwrap_or(100),
-                }),
+                Some(k) => Dev::Ok(Cooler { name: k.name, brightness }),
                 None => Dev::Missing(why),
             };
             update(&st, &ctx, |s| s.cooler = dev);
@@ -856,6 +880,30 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                 };
                 if gone {
                     kraken = None; // reopen (and mark Missing) on the next round
+                    lcd_retry_fails = 0;
+                    lcd_retry_at = None;
+                } else if let Some(k) = &kraken
+                    && matches!(&lock_state(&st).cooler, Dev::Ok(c) if c.brightness.is_none())
+                    && lcd_retry_at.is_none_or(|t| Instant::now() >= t)
+                {
+                    // a transient lcd_info failure must not hide the slider until reopen.
+                    // a hung read can take 12 s, so failed retries wait 30 s, then 60 s:
+                    // otherwise uploads and unplug checks sit behind that wait every idle tick
+                    match k.lcd_info() {
+                        Ok((b, _)) => {
+                            lcd_retry_fails = 0;
+                            lcd_retry_at = None;
+                            update(&st, &ctx, |s| {
+                                if let Dev::Ok(c) = &mut s.cooler {
+                                    c.brightness = Some(b);
+                                }
+                            });
+                        }
+                        Err(_) => {
+                            lcd_retry_fails = lcd_retry_fails.saturating_add(1);
+                            lcd_retry_at = Some(Instant::now() + lcd_info_backoff(lcd_retry_fails));
+                        }
+                    }
                 }
                 continue;
             }
@@ -878,7 +926,10 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             }
             CoolerCmd::Show(path, angle) => {
                 update(&st, &ctx, |s| {
-                    s.busy = Some(LCD_BUSY);
+                    // Mouse and keyboard saves hand the spinner back when they finish.
+                    if s.busy.is_none() || s.busy == Some(LCD_BUSY) {
+                        s.busy = Some(LCD_BUSY);
+                    }
                     s.lcd_running = true;
                 });
                 let up = if kraken::is_gif(&path) { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
@@ -910,6 +961,8 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             Err(e) => {
                 toast(&st, &ctx, format!("Cooler: {e:#}"), true);
                 kraken = None; // reopen next round in case it was unplugged
+                lcd_retry_fails = 0;
+                lcd_retry_at = None;
             }
         }
     }
@@ -921,7 +974,7 @@ fn brightness_done(st: &mut State, r: &anyhow::Result<()>, pct: u8) {
     if r.is_ok()
         && let Dev::Ok(c) = &mut st.cooler
     {
-        c.brightness = pct;
+        c.brightness = Some(pct);
     }
 }
 
@@ -1125,7 +1178,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             // edits with that. Only our own marker: an LCD upload may have set it meanwhile
             update(&st, &ctx, |s| {
                 if s.busy == Some(MOUSE_BUSY) {
-                    s.busy = None;
+                    s.busy = s.lcd_running.then_some(LCD_BUSY);
                 }
             });
         }
@@ -1528,6 +1581,11 @@ fn hidpp_backoff(fails: u32) -> Duration {
     Duration::from_secs((1u64 << fails.clamp(1, 5)).min(30))
 }
 
+/// Wait after `fails` failed background `lcd_info` reads: 30 s, then 60 s.
+fn lcd_info_backoff(fails: u32) -> Duration {
+    Duration::from_secs(if fails <= 1 { 30 } else { 60 })
+}
+
 /// The mouse keeps a change only when ratbagd took it (`before` is what was there then); the UI
 /// reads `State`, so it never shows a button or DPI the mouse refused.
 #[cfg(target_os = "linux")]
@@ -1750,7 +1808,8 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 if keeps_its_own {
                     resend.clear();
                 } else if came {
-                    resend = reapply(&st, &ctx, set).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
+                    let caps = dev.ok().map(|h| (h.sidetone, h.inactive_time)).unwrap_or_default();
+                    resend = reapply_with(&st, &ctx, set, caps).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
                 }
                 // bounded retry of failed re-sends on later live polls while the headset stays
                 // connected; a later detected reconnect restarts the count via came above
@@ -1769,13 +1828,16 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                     if warned.0 != h.name {
                         warned = (h.name.clone(), Warned::No);
                     }
-                    let (now, after) = battery_warn(&h.battery, warned.1);
-                    warned.1 = after;
-                    if let (Some(now), audio::Battery::Level(p)) = (now, &h.battery)
-                        && lock_state(&st).settings.notify_battery
-                    {
-                        let title = if now == Warned::Critical { "Headset battery critical" } else { "Headset battery low" };
-                        notify(title, &format!("{} is at {p}%", plain(&h.name)));
+                    // Turning warnings off must not consume the next low battery alert.
+                    if lock_state(&st).settings.notify_battery {
+                        let (now, after) = battery_warn(&h.battery, warned.1);
+                        warned.1 = after;
+                        if let (Some(now), audio::Battery::Level(p)) = (now, &h.battery) {
+                            let title = if now == Warned::Critical { "Headset battery critical" } else { "Headset battery low" };
+                            notify(title, &format!("{} is at {p}%", plain(&h.name)));
+                        }
+                    } else {
+                        warned.1 = Warned::No;
                     }
                 }
                 update(&st, &ctx, |s| {
@@ -1955,20 +2017,24 @@ fn reapply_list(s: &State) -> Vec<(&'static str, u32, &'static str)> {
     v
 }
 
-/// Re-send the last confirmed sidetone/auto-off to a headset that just (re)appeared.
-/// Returns the entries that failed, for the bounded retry on later polls.
-///
 /// The todo list is computed under the lock and the lock released before any device I/O:
 /// holding it across the loop would stall the UI during each write and deadlock the worker
 /// on the first failed re-send, when `toast` locks the same mutex. Returns the failed entries.
-fn reapply(
+/// `caps` is the headset that just became usable, not `State.headset` (still the previous poll).
+fn reapply_with(
     st: &Shared,
     ctx: &Context,
     set: impl Fn(&str, u32) -> anyhow::Result<()>,
+    caps: (bool, bool),
 ) -> Vec<(&'static str, u32, &'static str)> {
     let todo = reapply_list(&lock_state(st));
+    let (sidetone, idle) = caps;
     let mut failed = Vec::new();
     for (flag, value, name) in todo {
+        // a headset that cannot do sidetone or auto-off must not get the previous one's values
+        if (flag == "-s" && !sidetone) || (flag == "-i" && !idle) {
+            continue;
+        }
         if let Err(e) = set(flag, value) {
             toast(st, ctx, format!("Headset: couldn't re-apply {name}: {e:#}"), true);
             failed.push((flag, value, name));
@@ -1996,6 +2062,12 @@ impl HField {
         match self {
             Self::Sidetone => "Sidetone set",
             Self::Idle => "Auto-off set",
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sidetone => "sidetone",
+            Self::Idle => "auto-off",
         }
     }
     fn value(self, s: &mut State) -> &mut Option<u32> {
@@ -2032,12 +2104,21 @@ fn set_or_revert(
     set: impl Fn(&str, u32) -> anyhow::Result<()>,
 ) {
     let r = set(f.flag(), v);
-    if r.is_ok() {
-        // a newer write succeeded: its field no longer needs a re-send retry
+    let timed_out = r.as_ref().err().is_some_and(helper_timed_out);
+    if r.is_ok() || timed_out {
+        // a newer write, even one that timed out, must not leave an older retry queued:
+        // that retry would put the previous value back on the headset
         resend.retain(|(flag, ..)| *flag != f.flag());
+        if timed_out {
+            resend.push((f.flag(), v, f.name(), 1));
+        }
     }
     update(st, ctx, |s| {
         if r.is_ok() {
+            *f.conf(s) = Some(v);
+        } else if timed_out {
+            // the helper may have applied the value after the deadline; keep the
+            // user's edit and treat it as the reconnect baseline until proven otherwise
             *f.conf(s) = Some(v);
         } else {
             let c = *f.conf(s);
@@ -2201,9 +2282,7 @@ fn keychron(st: Shared, ctx: Context, rx: &Receiver<KeychronCmd>) {
                     update(&st, &ctx, |s| s.busy = Some(KEYCHRON_BUSY));
                     let r = put(live, e.cfg.clone()).and_then(|()| via::save(&c.dev, &live.cfg, live.macro_space, &mut unsaved));
                     update(&st, &ctx, |s| {
-                        if s.busy == Some(KEYCHRON_BUSY) {
-                            s.busy = None;
-                        }
+                        finish_keychron_save(s);
                         if let (Ok(()), Dev::Ok(now)) = (&r, &mut s.keychron) {
                             now.saved = e.cfg;
                             now.macros_off = false;
@@ -2302,7 +2381,21 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
             None => Dev::Missing("No Blue Yeti found.".into()),
         };
         let card = dev.ok().map(|m| m.card.clone());
-        update(&st, &ctx, |s| s.mic = dev);
+        update(&st, &ctx, |s| {
+            let pending = s.mic_mute_pending;
+            s.mic = dev;
+            if let Dev::Ok(m) = &s.mic
+                && let Some(g) = &m.gain
+            {
+                s.mic_mute_confirmed = Some(g.on);
+            }
+            if let Some(want) = pending
+                && let Dev::Ok(m) = &mut s.mic
+                && let Some(g) = &mut m.gain
+            {
+                g.on = want;
+            }
+        });
 
         // short poll: the mute button on the mic flips the capture switch
         match rx.recv_timeout(Duration::from_secs(3)) {
@@ -2315,7 +2408,10 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
                             toast(&st, &ctx, format!("Mic: {e:#}"), true);
                         }
                     }
-                    None => not_connected(&st, &ctx, "Mic"),
+                    None => {
+                        update(&st, &ctx, |s| drop_mic_cmd(s, &cmd));
+                        not_connected(&st, &ctx, "Mic");
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -2326,8 +2422,57 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
 
 /// The Yeti's controls change in `State` only when amixer took the value; the UI reads
 /// `State`, so it never shows a switch or level the mic refused.
+/// A mute click whose command never reached amixer must not keep overriding later polls.
+/// An older dropped click must not clear a newer pending one.
+fn drop_mic_cmd(st: &mut State, cmd: &MicCmd) {
+    let mute = matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap"));
+    if mute && cmd.seq == st.mic_mute_seq {
+        st.mic_mute_pending = None;
+    }
+}
+
+fn helper_timed_out(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut))
+        || format!("{e:#}").contains("timed out")
+}
+
 fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
-    if r.is_err() {
+    let mute = matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap"));
+    if mute && r.is_ok() {
+        st.mic_mute_confirmed = Some(cmd.value == "cap");
+    }
+    if mute && cmd.seq != st.mic_mute_seq {
+        // an older click finished after a newer one: keep showing the newer intent
+        if let Some(want) = st.mic_mute_pending
+            && let Dev::Ok(m) = &mut st.mic
+            && let Some(g) = &mut m.gain
+        {
+            g.on = want;
+        }
+        return;
+    }
+    if mute {
+        let pending = st.mic_mute_pending.take();
+        if let Err(e) = r {
+            // a timeout is not a refusal: amixer may already have flipped the switch.
+            // leave the optimistic value until the next poll reads the mixer.
+            if helper_timed_out(e) {
+                return;
+            }
+            // the click already flipped the switch; put back what amixer last confirmed.
+            // `!want` is wrong when the click before this one failed too.
+            if let Dev::Ok(m) = &mut st.mic
+                && let Some(g) = &mut m.gain
+            {
+                if let Some(c) = st.mic_mute_confirmed {
+                    g.on = c;
+                } else if let Some(want) = pending {
+                    g.on = !want;
+                }
+            }
+            return;
+        }
+    } else if r.is_err() {
         return;
     }
     let Dev::Ok(m) = &mut st.mic else { return };
@@ -2466,6 +2611,21 @@ mod tests {
         assert_eq!(Settings::load_quiet(&p), Some(Settings { theme: "Nord".into(), ..Default::default() }));
         assert!(!dir.join("settings.json.bad").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keychron_save_hands_the_spinner_back_to_a_running_upload() {
+        let mut s = State { busy: Some(KEYCHRON_BUSY), lcd_running: true, ..Default::default() };
+        finish_keychron_save(&mut s);
+        assert_eq!(s.busy, Some(LCD_BUSY));
+        s.busy = Some(MOUSE_BUSY);
+        finish_keychron_save(&mut s);
+        assert_eq!(s.busy, Some(MOUSE_BUSY));
+        s.busy = Some(KEYCHRON_BUSY);
+        s.lcd_running = false;
+        finish_keychron_save(&mut s);
+        assert_eq!(s.busy, None);
     }
 
     #[test]
@@ -2678,11 +2838,20 @@ mod tests {
 
     #[test]
     fn a_failed_reapply_toasts_and_never_holds_the_lock_across_device_io() {
-        let st: Shared = Arc::new(Mutex::new(State::new(Settings {
+        let mut state = State::new(Settings {
             sidetone: Some(64),
             idle_minutes: Some(30),
             ..Default::default()
-        })));
+        });
+        state.headset = Dev::Ok(audio::Headset {
+            name: "HS80".into(),
+            battery: audio::Battery::Level(80),
+            sidetone: true,
+            inactive_time: true,
+            mic_muted: None,
+            ..Default::default()
+        });
+        let st: Shared = Arc::new(Mutex::new(state));
         let ctx = Context::default();
         // run reapply on a thread with a timeout: if the todo list were computed in the for
         // head, the guard would live across the loop and the first failed re-send would
@@ -2690,12 +2859,25 @@ mod tests {
         let (done_tx, done_rx) = channel();
         let (st2, ctx2) = (st.clone(), ctx.clone());
         let failed = std::thread::spawn(move || {
-            let failed = reapply(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")));
+            let failed = reapply_with(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")), (true, true));
             let _ = done_tx.send(());
             failed
         });
         assert!(done_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "reapply deadlocked on the state lock");
         let failed = failed.join().unwrap();
+        // startup: State.headset is still Loading, but the freshly polled headset can take both
+        let loading: Shared = Arc::new(Mutex::new(State::new(Settings {
+            sidetone: Some(64),
+            idle_minutes: Some(30),
+            ..Default::default()
+        })));
+        let sent = std::cell::RefCell::new(Vec::new());
+        let none_failed = reapply_with(&loading, &Context::default(), |flag, _| {
+            sent.borrow_mut().push(flag.to_string());
+            Ok(())
+        }, (true, true));
+        assert!(none_failed.is_empty());
+        assert_eq!(*sent.borrow(), vec!["-s".to_string(), "-i".to_string()]);
         let s = lock_state(&st);
         let t = s.toast.as_ref().expect("a failed re-send must raise an error toast");
         assert!(t.error);
@@ -2742,6 +2924,12 @@ mod tests {
         let mut resend: Vec<Resend> = vec![("-s", 64, "sidetone", 2)];
         set_or_revert(&st, &ctx, HField::Sidetone, 1, 100, &mut resend, |_, _| Ok(()));
         assert!(resend.is_empty(), "a newer successful write cancels the field's retry");
+        assert_eq!(lock_state(&st).conf_sidetone, Some(100));
+        // a timed-out newer edit must replace the old retry, or the next poll would send 64
+        let mut resend: Vec<Resend> = vec![("-s", 64, "sidetone", 2)];
+        let timeout = |_: &str, _: u32| Err(anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)));
+        set_or_revert(&st, &ctx, HField::Sidetone, 2, 100, &mut resend, timeout);
+        assert_eq!(resend, vec![("-s", 100, "sidetone", 1)], "a timed-out edit replaces the old retry");
         assert_eq!(lock_state(&st).conf_sidetone, Some(100));
         // later poll 2: auto-off recovers, nothing left pending
         let still = retry_round(&st, &ctx, still, &set);
@@ -2922,6 +3110,13 @@ mod tests {
     }
 
     #[test]
+    fn lcd_info_backoff_waits_30s_then_60s() {
+        assert_eq!(lcd_info_backoff(1).as_secs(), 30);
+        assert_eq!(lcd_info_backoff(2).as_secs(), 60);
+        assert_eq!(lcd_info_backoff(9).as_secs(), 60);
+    }
+
+    #[test]
     fn old_settings_files_with_plain_sidetone_values_load_as_set() {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-hs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3033,13 +3228,13 @@ mod tests {
 
     #[test]
     fn brightness_sticks_only_when_the_device_takes_it() {
-        let mut st = State { cooler: Dev::Ok(Cooler { name: "Kraken Elite", brightness: 30 }), ..Default::default() };
+        let mut st = State { cooler: Dev::Ok(Cooler { name: "Kraken Elite", brightness: Some(30) }), ..Default::default() };
         // refused: the slider keeps the value the cooler still runs at
         brightness_done(&mut st, &Err(anyhow::anyhow!("unplugged")), 80);
-        assert!(st.cooler.ok().unwrap().brightness == 30, "a refused brightness must not move the slider");
+        assert!(st.cooler.ok().unwrap().brightness == Some(30), "a refused brightness must not move the slider");
         // accepted: now it moves
         brightness_done(&mut st, &Ok(()), 80);
-        assert!(st.cooler.ok().unwrap().brightness == 80);
+        assert!(st.cooler.ok().unwrap().brightness == Some(80));
     }
 
     #[test]
@@ -3419,16 +3614,145 @@ mod tests {
             ..Default::default()
         };
         // refused mute: the switch stays where the mic has it
-        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into() };
+        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused mute must not flip the switch");
         // accepted mute: now it flips
         mic_done(&mut st, &Ok(()), &mute);
         assert!(!st.mic.ok().unwrap().gain.as_ref().unwrap().on);
         // and back the other way
-        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into() };
+        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 0 };
         mic_done(&mut st, &Ok(()), &unmute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
+        // the click already showed muted; a refused write must put Live back
+        st.mic_mute_confirmed = Some(true);
+        st.mic_mute_pending = Some(false);
+        if let Dev::Ok(m) = &mut st.mic
+            && let Some(g) = &mut m.gain
+        {
+            g.on = false;
+        }
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused optimistic mute must not stay muted");
+        assert_eq!(st.mic_mute_pending, None);
+    }
+
+    #[test]
+    fn two_failed_mute_clicks_go_back_to_what_amixer_confirmed() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: true }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            mic_mute_confirmed: Some(true),
+            ..Default::default()
+        };
+        // live, then mute, then unmute, both writes fail: `!want` of the last click
+        // would show Muted while the mic is still live
+        st.mic_mute_seq = 1;
+        st.mic_mute_pending = Some(false);
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = false;
+        }
+        st.mic_mute_seq = 2;
+        st.mic_mute_pending = Some(true);
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = true;
+        }
+        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
+        assert_eq!(st.mic_mute_pending, Some(true), "the newer click must stay pending");
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &unmute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "both writes failed: stay at the last confirmed Live");
+        assert_eq!(st.mic_mute_pending, None);
+
+        // first click taken, second refused: hardware is muted, so show Muted
+        st.mic_mute_confirmed = Some(true);
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = true;
+        }
+        st.mic_mute_seq = 3;
+        st.mic_mute_pending = Some(false);
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = false;
+        }
+        st.mic_mute_seq = 4;
+        st.mic_mute_pending = Some(true);
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = true;
+        }
+        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 3 };
+        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 4 };
+        mic_done(&mut st, &Ok(()), &mute);
+        assert_eq!(st.mic_mute_confirmed, Some(false));
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &unmute);
+        assert!(!st.mic.ok().unwrap().gain.as_ref().unwrap().on, "the accepted mute is what amixer confirmed");
+    }
+
+    #[test]
+    fn a_mute_timeout_does_not_restore_the_old_confirmed_state() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: false }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            mic_mute_confirmed: Some(false),
+            mic_mute_seq: 1,
+            mic_mute_pending: Some(true),
+            ..Default::default()
+        };
+        if let Dev::Ok(m) = &mut st.mic {
+            m.gain.as_mut().unwrap().on = true; // optimistic unmute
+        }
+        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 1 };
+        let timeout = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)).context("amixer");
+        mic_done(&mut st, &Err(timeout), &unmute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a timeout must not show Muted after an unmute that may have landed");
+        assert_eq!(st.mic_mute_pending, None);
+        assert_eq!(st.mic_mute_confirmed, Some(false), "confirmed stays until the next mixer poll");
+    }
+
+    #[test]
+    fn an_older_mute_command_does_not_clear_a_newer_pending_click() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: true }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            mic_mute_seq: 2,
+            mic_mute_pending: Some(true),
+            ..Default::default()
+        };
+        let older = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        mic_done(&mut st, &Ok(()), &older);
+        assert_eq!(st.mic_mute_pending, Some(true), "the newer click must stay pending");
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "the older mute must not flip the switch back");
+        let newer = MicCmd { control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
+        mic_done(&mut st, &Ok(()), &newer);
+        assert_eq!(st.mic_mute_pending, None);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
+    }
+
+    #[test]
+    fn a_dropped_mute_does_not_stick_after_the_yeti_is_gone() {
+        let mut st = State {
+            mic_mute_seq: 2,
+            mic_mute_pending: Some(false),
+            ..Default::default()
+        };
+        let older = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        drop_mic_cmd(&mut st, &older);
+        assert_eq!(st.mic_mute_pending, Some(false), "an older dropped click must not clear a newer pending one");
+        let newest = MicCmd { control: "Mic", direction: "capture", value: "nocap".into(), seq: 2 };
+        drop_mic_cmd(&mut st, &newest);
+        assert_eq!(st.mic_mute_pending, None, "the dropped latest click must not keep overriding later polls");
     }
 
     #[test]
@@ -3443,19 +3767,19 @@ mod tests {
             ..Default::default()
         };
         // refused gain: the slider keeps what the mic still runs at
-        let gain = MicCmd { control: "Mic", direction: "capture", value: "80".into() };
+        let gain = MicCmd { control: "Mic", direction: "capture", value: "80".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &gain);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 60, "a refused gain must not move the slider");
         // accepted gain: now it moves
         mic_done(&mut st, &Ok(()), &gain);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 80);
         // monitor and headphone jack volume: same rule
-        let mon = MicCmd { control: "Mic", direction: "playback", value: "40".into() };
+        let mon = MicCmd { control: "Mic", direction: "playback", value: "40".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mon);
         assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 0);
         mic_done(&mut st, &Ok(()), &mon);
         assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 40);
-        let spk = MicCmd { control: "Speaker", direction: "playback", value: "25".into() };
+        let spk = MicCmd { control: "Speaker", direction: "playback", value: "25".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &spk);
         assert!(st.mic.ok().unwrap().speaker.as_ref().unwrap().value == 10);
         mic_done(&mut st, &Ok(()), &spk);
@@ -3523,7 +3847,7 @@ mod tests {
             if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
                 panic!("first run dies");
             }
-            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: Some(1) }));
             let _ = rx.recv(); // stay until the test drops the sender
         }
         fn reset(s: &mut State) {
@@ -3571,7 +3895,7 @@ mod tests {
             if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
                 update(&st, &ctx, |_| panic!("boom while holding the lock"));
             }
-            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: Some(1) }));
             let _ = rx.recv(); // stay until the test drops the sender
         }
         fn reset(s: &mut State) {
