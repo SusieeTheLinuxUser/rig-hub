@@ -3740,7 +3740,7 @@ mod status_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn button_names_are_common_then_model_specific_then_numbered() {
-        let common = ["Left click", "Right click", "Wheel click", "Back (thumb)", "Forward (thumb)"];
+        let common = ["Left button", "Right button", "Wheel click", "Back (thumb)", "Forward (thumb)"];
         for (i, name) in common.iter().enumerate() {
             // the first five buttons are the same for every model
             assert_eq!(button_name("usb:046d:c08b:0", i as u32), *name);
