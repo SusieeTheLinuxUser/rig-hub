@@ -76,13 +76,13 @@ DESKTOP
     fi
   fi
 
-  # Keychron keyboards: changing keys and lights.
+  # Keychron V6 Max: changing keys and lights. Only its settings channel, not the ones it types on.
   rule=/etc/udev/rules.d/71-rig-hub-keychron.rules
-  if grep -qs 3434 /sys/bus/usb/devices/*/idVendor && [ ! -e "$rule" ]; then
-    printf 'Allow Rig Hub to change your Keychron keyboard without root? Installs %s (needs sudo) [y/N] ' "$rule"
+  if grep -qs 3434:00000960 /sys/class/hidraw/*/device/uevent && [ ! -e "$rule" ]; then
+    printf 'Allow Rig Hub to change your Keychron V6 Max without root? Programs you run can then also see which keys are pressed on it. Installs %s (needs sudo) [y/N] ' "$rule"
     read -r answer < /dev/tty || answer=n
     if [ "$answer" = y ] || [ "$answer" = Y ]; then
-      echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="3434", TAG+="uaccess"' | sudo tee "$rule" >/dev/null
+      echo 'KERNEL=="hidraw*", DEVPATH=="*:1.1/0003:3434:0960.*", TAG+="uaccess"' | sudo tee "$rule" >/dev/null
       sudo udevadm control --reload-rules && sudo udevadm trigger
     fi
   fi

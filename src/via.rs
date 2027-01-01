@@ -176,6 +176,8 @@ pub struct Live {
     pub base: Option<u8>,
     /// bytes for all macros together
     pub macro_space: usize,
+    /// a macro write broke off: the keyboard plays none until the next Save writes them again
+    pub macros_off: bool,
     /// which light sits under which key, [row * cols + col]
     pub leds: Vec<Option<u8>>,
     /// what the keyboard keeps when it is unplugged
@@ -184,7 +186,28 @@ pub struct Live {
     pub cfg: Config,
 }
 
+impl Live {
+    pub fn unsaved(&self) -> bool {
+        self.cfg != self.saved || self.macros_off
+    }
+}
+
 impl Config {
+    /// Takes out the keys that `fits` refuses, for the backup: they were there before Rig Hub,
+    /// and the rest must still come back. True when there were any.
+    pub fn without_dangerous(&mut self, now: &Config) -> bool {
+        let mut any = false;
+        let new = self.layers.iter_mut().flatten().chain(self.knobs.iter_mut().flatten());
+        let old = now.layers.iter().flatten().chain(now.knobs.iter().flatten());
+        for (new, old) in new.zip(old) {
+            if new != old && crate::keycodes::dangerous(*new) {
+                *new = *old;
+                any = true;
+            }
+        }
+        any
+    }
+
     /// These settings with the lights of `other`.
     pub fn with_lights(&self, other: &Config) -> Config {
         Config { light: other.light, paint: other.paint.clone(), locks: other.locks, ..self.clone() }
@@ -406,6 +429,11 @@ fn get_buffer(dev: &impl Port, cmd: u8, len: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The layer the Mac/Windows switch is on.
+pub fn base(dev: &impl Port) -> Result<Option<u8>> {
+    Ok(ask(dev, &[0xA3], 1, WAIT)?.map(|r| r[1]))
+}
+
 pub fn read(dev: &impl Port, board: &'static Board) -> Result<Live> {
     let version = via(dev, &[0x01], 1)?;
     if u16::from_be_bytes([version[1], version[2]]) < 0x000C {
@@ -415,7 +443,7 @@ pub fn read(dev: &impl Port, board: &'static Board) -> Result<Live> {
         let text: Vec<u8> = r[1..].iter().copied().take_while(|b| b.is_ascii_graphic()).collect();
         String::from_utf8_lossy(&text).into_owned()
     });
-    let base = ask(dev, &[0xA3], 1, WAIT)?.map(|r| r[1]);
+    let base = base(dev)?;
     let layers = usize::from(via(dev, &[0x11], 1)?[1]);
     let per_layer = board.rows * board.cols;
     if !(1..=32).contains(&layers) {
@@ -434,6 +462,7 @@ pub fn read(dev: &impl Port, board: &'static Board) -> Result<Live> {
     let r = via(dev, &[0x0D], 1)?;
     let macro_space = usize::from(u16::from_be_bytes([r[1], r[2]]));
     let buf = get_buffer(dev, 0x0E, macro_space)?;
+    let macros_off = buf.last().is_some_and(|b| *b != 0);
     let mut macros: Vec<Vec<u8>> = buf.split(|b| *b == 0).take(count).map(<[u8]>::to_vec).collect();
     macros.resize(count, Vec::new());
 
@@ -517,7 +546,7 @@ pub fn read(dev: &impl Port, board: &'static Board) -> Result<Live> {
         debounce,
         sleep,
     };
-    Ok(Live { board, firmware, base, macro_space, leds, saved: cfg.clone(), cfg })
+    Ok(Live { board, firmware, base, macro_space, macros_off, leds, saved: cfg.clone(), cfg })
 }
 
 /// A Keychron question this firmware said it knows.
@@ -574,13 +603,16 @@ pub fn write(dev: &impl Port, has: &Config, want: &Config, macro_space: usize, u
         }
     }
     if has.macros != want.macros {
-        write_macros(dev, &has.macros, &want.macros, macro_space)?;
+        write_macros(dev, Some(&has.macros), &want.macros, macro_space)?;
     }
 
     // while the zones run, the firmware puts their speed and color over the normal ones
     let after_zones = has.light.effect == ZONES && want.light.effect != ZONES;
-    for id in 1..=4 {
-        if light_value(&has.light, id) != light_value(&want.light, id) || (after_zones && id > 2) {
+    // while the lights are off it ignores the other values, and still says OK
+    let wakes = has.light.effect == 0 && want.light.effect != 0;
+    let order = if want.light.effect == 0 { [1, 3, 4, 2] } else { [2, 1, 3, 4] };
+    for id in order {
+        if light_value(&has.light, id) != light_value(&want.light, id) || (after_zones && id > 2) || (wakes && id != 2) {
             unsaved.light |= 1 << id;
             set_light(dev, &want.light, id)?;
         }
@@ -654,14 +686,20 @@ fn set_light(dev: &impl Port, l: &Light, id: u8) -> Result<()> {
     via(dev, &[0x07, RGB, id, a, b], 3).map(|_| ())
 }
 
-/// Keep the lights after unplugging.
-pub fn save(dev: &impl Port, light: &Light, unsaved: &mut Unsaved) -> Result<()> {
+/// Keep the lights after unplugging, and repair macros that a broken-off write switched off.
+pub fn save(dev: &impl Port, cfg: &Config, macro_space: usize, unsaved: &mut Unsaved) -> Result<()> {
+    if macro_space > 0 {
+        let [hi, lo] = ((macro_space - 1) as u16).to_be_bytes();
+        if via(dev, &[0x0E, hi, lo, 1], 4)?[4] != 0 {
+            write_macros(dev, None, &cfg.macros, macro_space)?;
+        }
+    }
     if unsaved.light != 0 {
         // Keychron's firmware saves only when exactly one value was set since the last save,
         // and otherwise silently nothing. The first save clears its notes.
         via(dev, &[0x09, RGB], 2)?;
         for id in (1..=4).filter(|id| unsaved.light & 1 << id != 0) {
-            set_light(dev, light, id)?;
+            set_light(dev, &cfg.light, id)?;
             via(dev, &[0x09, RGB], 2)?;
         }
         unsaved.light = 0;
@@ -686,9 +724,10 @@ fn runs<T: PartialEq>(old: &[T], new: &[T], max: usize) -> Vec<(usize, usize)> {
 }
 
 /// While the last byte isn't zero the firmware plays no macro, so a half-written one never runs.
-fn write_macros(dev: &impl Port, old: &[Vec<u8>], new: &[Vec<u8>], space: usize) -> Result<()> {
+/// `old`: what is there for sure, None = write everything.
+fn write_macros(dev: &impl Port, old: Option<&[Vec<u8>]>, new: &[Vec<u8>], space: usize) -> Result<()> {
     let new = macro_buffer(new, space)?;
-    let old = macro_buffer(old, space).unwrap_or_default();
+    let old = old.and_then(|o| macro_buffer(o, space).ok()).unwrap_or_default();
     let put = |at: usize, bytes: &[u8]| {
         let [hi, lo] = (at as u16).to_be_bytes();
         let req = [&[0x0F, hi, lo, bytes.len() as u8], bytes].concat();
@@ -857,6 +896,7 @@ mod tests {
                 (4, _) => a[4..6].copy_from_slice(&self.keys.borrow()[key..key + 2]),
                 (5, _) => self.keys.borrow_mut()[key..key + 2].copy_from_slice(&q[4..6]),
                 (6, _) => self.keys.borrow_mut().fill(0),
+                (7, 3) if q[2] != 2 && self.light.borrow()[2][0] == 0 => {} // off: ignored, but OK
                 (7, 3) => {
                     self.light.borrow_mut()[usize::from(q[2])] = [q[3], if q[2] == 4 { q[4] } else { 0 }];
                     self.set_since_save.set(self.set_since_save.get() | 1 << q[2]);
@@ -994,7 +1034,7 @@ mod tests {
         assert!(unsaved.any() && !dev.saved_paint.get());
 
         // the firmware saves one light value at a time
-        save(&dev, &want.light, &mut unsaved).unwrap();
+        save(&dev, &want, SPACE, &mut unsaved).unwrap();
         assert_eq!(*dev.flash.borrow(), *dev.light.borrow());
         assert!(dev.saved_paint.get() && !unsaved.any());
     }
@@ -1012,6 +1052,52 @@ mod tests {
         want.light.effect = 1;
         write(&dev, &zones, &want, SPACE, &mut Default::default()).unwrap();
         assert_eq!(dev.live().cfg.light, want.light);
+    }
+
+    #[test]
+    fn what_changed_while_the_lights_were_off_arrives_with_the_lights() {
+        let dev = Fake::new();
+        let on = dev.live().cfg;
+        let mut off = on.clone();
+        off.light.effect = 0;
+        dev.apply(&off);
+        let mut dim = off.clone();
+        dim.light.brightness = 60;
+        write(&dev, &off, &dim, SPACE, &mut Default::default()).unwrap();
+        assert_eq!(dev.live().cfg.light.brightness, 255);
+        let want = Config { light: Light { effect: 1, ..dim.light }, ..dim.clone() };
+        let mut unsaved = Unsaved::default();
+        write(&dev, &dim, &want, SPACE, &mut unsaved).unwrap();
+        assert_eq!(dev.live().cfg.light, want.light);
+        save(&dev, &want, SPACE, &mut unsaved).unwrap();
+        assert_eq!(*dev.flash.borrow(), *dev.light.borrow());
+    }
+
+    #[test]
+    fn a_save_repairs_macros_that_were_switched_off() {
+        let dev = Fake::new();
+        let mut want = dev.live().cfg;
+        want.macros[0] = b"abc".to_vec();
+        dev.apply(&want);
+        assert!(!dev.live().unsaved());
+        dev.macros.borrow_mut()[SPACE - 1] = 0xFF;
+        let live = dev.live();
+        assert!(live.macros_off && live.unsaved() && live.cfg == live.saved);
+        save(&dev, &live.cfg, SPACE, &mut Default::default()).unwrap();
+        assert!(!dev.live().macros_off);
+        assert_eq!(dev.live().cfg, want);
+    }
+
+    #[test]
+    fn the_backup_comes_back_without_its_dangerous_keys() {
+        let now = Fake::new().live().cfg;
+        let mut old = now.clone();
+        (old.layers[0][0], old.layers[0][1], old.knobs[1][0]) = (0x7C00, 9, 0x7C03);
+        assert!(old.fits(&now, SPACE).is_err());
+        assert!(old.without_dangerous(&now));
+        old.fits(&now, SPACE).unwrap();
+        assert_eq!((old.layers[0][0], old.layers[0][1], old.knobs[1][0]), (now.layers[0][0], 9, now.knobs[1][0]));
+        assert!(!old.without_dangerous(&now));
     }
 
     #[test]
@@ -1108,7 +1194,7 @@ mod tests {
             let now = read(&c.dev, c.board)?;
             let mut unsaved = Unsaved::default();
             write(&c.dev, &now.cfg, want, now.macro_space, &mut unsaved)?;
-            save(&c.dev, &want.light, &mut unsaved)?;
+            save(&c.dev, want, now.macro_space, &mut unsaved)?;
             Ok(read(&c.dev, c.board)?.cfg)
         };
         // the firmware rounds the brightness, and reports the running zone's speed and color

@@ -8,7 +8,7 @@ use crate::workers::{self, Dev, KeychronCmd as Cmd, Shared, State, lock_state, s
 use crate::{Bar, card, live_slider, modal, pill, save_bar, toggle};
 use eframe::egui::{self, Align2, Color32, Event, Rect, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use std::collections::HashSet;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const EFFECTS: [&str; 25] = [
@@ -202,6 +202,10 @@ pub struct Panel {
     held: HashSet<usize>,
     seen: HashSet<usize>,
     undo: Vec<Config>,
+    /// what was there before a file was loaded, from the thread that loads it
+    loaded: (Sender<Config>, Receiver<Config>),
+    /// when the keyboard was last asked where its Mac/Windows switch is
+    asked_switch: Option<Instant>,
     /// (what was edited, when): a drag through a color picker is one step back, not fifty
     last_edit: Option<(&'static str, Instant)>,
     sure: Option<Big>,
@@ -243,6 +247,8 @@ impl Default for Panel {
             held: HashSet::new(),
             seen: HashSet::new(),
             undo: Vec::new(),
+            loaded: std::sync::mpsc::channel(),
+            asked_switch: None,
             last_edit: None,
             sure: None,
             warn: false,
@@ -279,21 +285,25 @@ impl Panel {
     }
 
     pub fn unsaved(&self, st: &State) -> bool {
-        st.keychron.ok().is_some_and(|l| l.cfg != l.saved)
+        st.keychron.ok().is_some_and(Live::unsaved)
     }
 
     /// The Save bar and its warning, below everything else on the page.
     pub fn bar(&mut self, ui: &mut Ui, p: &Palette, st: &mut State, tx: &Sender<Cmd>) {
         let busy = st.busy.is_some();
         let Dev::Ok(live) = &mut st.keychron else { return };
-        if live.cfg == live.saved {
+        if !live.unsaved() {
             self.warn = false;
             return;
         }
         let problem = live.cfg.fits(&live.saved, live.macro_space).err().map(|e| e.to_string());
         let lost = lost(live);
         let preview = !live.cfg.same_lights(&live.saved);
-        let text = if preview { "Not saved yet. The lights are a preview." } else { "Not saved yet" };
+        let text = match (live.macros_off, preview) {
+            (true, _) => "Saving the macros broke off, so none of them works. Save again.",
+            (_, true) => "Not saved yet. The lights are a preview.",
+            _ => "Not saved yet",
+        };
         let recording = self.recording.is_some();
         match save_bar(ui, p, text, problem.as_deref().or(recording.then_some("Stop the recording first.")), busy) {
             Bar::Nothing => {}
@@ -337,7 +347,13 @@ impl Panel {
             self.asked = true;
             let _ = tx.send(Cmd::Load);
         }
-        let watch = self.tab == Tab::Test || (self.tab == Tab::Macros && self.recording.is_some());
+        for old in self.loaded.1.try_iter() {
+            self.undo.push(old);
+            self.recording = None;
+            self.last_edit = None;
+        }
+        // not while another window has the focus: a password typed there is not for a macro
+        let watch = (self.tab == Tab::Test || (self.tab == Tab::Macros && self.recording.is_some())) && ui.input(|i| i.focused);
         let State { keychron, kc_watch, kc_events, .. } = st;
         let live = match keychron {
             Dev::Ok(live) => live,
@@ -352,7 +368,16 @@ impl Panel {
                 return;
             }
         };
-        let events = std::mem::take(kc_events);
+        if self.asked_switch.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+            self.asked_switch = Some(Instant::now());
+            let _ = tx.send(Cmd::Watch);
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
+        let mut events = std::mem::take(kc_events);
+        if !watch {
+            events.clear();
+            self.held.clear();
+        }
         if watch {
             if kc_watch.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) {
                 let _ = tx.send(Cmd::Watch);
@@ -628,11 +653,14 @@ impl Panel {
                 self.edit(e, "effect", |c| c.light.effect = n);
             }
             ui.end_row();
-            ui.label("Brightness");
-            if let Some(v) = live_slider(ui, "kc-bright", percent(l.brightness), 0..=100, |v| format!("{v}%")) {
-                self.edit(e, "brightness", |c| c.light.brightness = byte(v));
+            // the keyboard ignores it while the lights are off
+            if l.effect != 0 {
+                ui.label("Brightness");
+                if let Some(v) = live_slider(ui, "kc-bright", percent(l.brightness), 0..=100, |v| format!("{v}%")) {
+                    self.edit(e, "brightness", |c| c.light.brightness = byte(v));
+                }
+                ui.end_row();
             }
-            ui.end_row();
             if l.effect > 1 && l.effect != via::ZONES {
                 ui.label("Speed");
                 if let Some(v) = live_slider(ui, "kc-speed", percent(l.speed), 0..=100, |v| format!("{v}%")) {
@@ -825,7 +853,8 @@ impl Panel {
         }
         let mut gone = None;
         for (i, s) in steps.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
+            // wrapped, so all of a long text can be seen: it may come from somebody else's file
+            ui.horizontal_wrapped(|ui| {
                 if ui.small_button("🗑").on_hover_text("Remove this step").clicked() {
                     gone = Some(i);
                 }
@@ -839,7 +868,7 @@ impl Panel {
                     }
                     Step::Text(t) => {
                         ui.label("Type");
-                        ui.label(RichText::new(t.replace('\n', "⏎").replace('\t', "⇥")).monospace())
+                        ui.label(RichText::new(shown(t)).monospace())
                     }
                 };
             });
@@ -986,7 +1015,7 @@ impl Panel {
                 export(e.live.cfg.clone(), shared.clone(), ctx.clone());
             }
             if ui.button("Load from a file…").clicked() {
-                import(e.tx.clone(), shared.clone(), ctx.clone());
+                import(e.tx.clone(), self.loaded.0.clone(), shared.clone(), ctx.clone());
             }
             if ui.button("Read the keyboard again").on_hover_text("After changing something on launcher.keychron.com. Edits you didn't save are gone.").clicked() {
                 self.undo.clear();
@@ -1015,7 +1044,7 @@ impl Panel {
                         }
                         Big::Before => {
                             let path = workers::keychron_backup(e.live.board.pid);
-                            load(path, e.tx.clone(), shared.clone(), ctx.clone());
+                            load(path, true, e.tx.clone(), self.loaded.0.clone(), shared.clone(), ctx.clone());
                         }
                     }
                 }
@@ -1048,16 +1077,47 @@ fn export(cfg: Config, shared: Shared, ctx: workers::Context) {
     });
 }
 
-fn import(tx: Sender<Cmd>, shared: Shared, ctx: workers::Context) {
+fn import(tx: Sender<Cmd>, undo: Sender<Config>, shared: Shared, ctx: workers::Context) {
     std::thread::spawn(move || {
         let path = rfd::FileDialog::new().set_title("Load keyboard settings").add_filter("Keyboard settings", &["json"]).pick_file();
         if path.is_some() {
-            load(path, tx, shared, ctx);
+            load(path, false, tx, undo, shared, ctx);
         }
     });
 }
 
-fn load(path: Option<std::path::PathBuf>, tx: Sender<Cmd>, shared: Shared, ctx: workers::Context) {
+/// The macros a file would change, by name. One that can't be shown is refused: pressing its key
+/// would type something nobody could look at first.
+fn new_macros(new: &Config, now: &Config) -> anyhow::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for (i, m) in new.macros.iter().enumerate().filter(|(i, m)| now.macros.get(*i) != Some(*m)) {
+        if via::parse_macro(m).is_none() {
+            anyhow::bail!("Macro M{} in this file can't be shown, so the file was not loaded.", i + 1);
+        }
+        if !m.is_empty() {
+            names.push(format!("M{}", i + 1));
+        }
+    }
+    Ok(names)
+}
+
+/// Puts a file's settings in the draft. `backup`: it is our own, from before the first edit.
+/// Returns what to tell the user, and the settings that were there.
+fn take(mut new: Config, live: &mut Live, backup: bool) -> anyhow::Result<(String, Config)> {
+    let skipped = backup && new.without_dangerous(&live.cfg);
+    new.fits(&live.cfg, live.macro_space)?;
+    let macros = if backup { Vec::new() } else { new_macros(&new, &live.cfg)? };
+    let text = if skipped {
+        "Loaded, except keys that would erase the keyboard. Look it over, then press Save.".into()
+    } else if macros.is_empty() {
+        "Loaded. Look it over, then press Save.".into()
+    } else {
+        format!("Loaded. Check what these macros type before you save: {}", macros.join(", "))
+    };
+    Ok((text, std::mem::replace(&mut live.cfg, new)))
+}
+
+fn load(path: Option<std::path::PathBuf>, backup: bool, tx: Sender<Cmd>, undo: Sender<Config>, shared: Shared, ctx: workers::Context) {
     std::thread::spawn(move || {
         let read = || -> anyhow::Result<Config> {
             let path = path.ok_or_else(|| anyhow::anyhow!("There is no config folder."))?;
@@ -1066,13 +1126,14 @@ fn load(path: Option<std::path::PathBuf>, tx: Sender<Cmd>, shared: Shared, ctx: 
         let new = read();
         let mut st = lock_state(&shared);
         let r = new.and_then(|new| match &mut st.keychron {
-            Dev::Ok(live) => new.fits(&live.cfg, live.macro_space).map(|()| live.cfg = new),
+            Dev::Ok(live) => take(new, live, backup),
             _ => Err(anyhow::anyhow!("The keyboard is not connected; nothing was changed.")),
         });
         match r {
-            Ok(()) => {
+            Ok((text, old)) => {
+                let _ = undo.send(old);
                 let _ = tx.send(Cmd::Preview);
-                set_toast(&mut st, "Loaded. Look it over, then press Save.", false);
+                set_toast(&mut st, text, false);
             }
             Err(e) => set_toast(&mut st, format!("{e:#}"), true),
         }
@@ -1134,7 +1195,34 @@ fn base_code(live: &Live, key: usize) -> Option<u8> {
         kc::PASS => layers[0][key],
         code => code,
     };
-    u8::try_from(code).ok().filter(|c| *c > 3)
+    plain(code)
+}
+
+fn plain(code: u16) -> Option<u8> {
+    // Keychron's own codes for Option and Command on the Mac layers
+    match code {
+        0x7E00 => Some(0xE2),
+        0x7E01 => Some(0xE6),
+        0x7E02 => Some(0xE3),
+        0x7E03 => Some(0xE7),
+        _ => u8::try_from(code).ok().filter(|c| *c > 3),
+    }
+}
+
+/// A macro's text with the invisible parts made visible.
+fn shown(text: &str) -> String {
+    let mut out = String::new();
+    for part in text.split_inclusive(|c| c != ' ') {
+        let word = part.trim_start_matches(' ');
+        let n = part.len() - word.len();
+        if n > 3 {
+            out += &format!("[{n} spaces]");
+        } else {
+            out += &part[..n];
+        }
+        out += word;
+    }
+    out.replace('\n', "⏎").replace('\t', "⇥")
 }
 
 fn key_cap(live: &Live, key: usize) -> String {
@@ -1250,6 +1338,21 @@ mod tests {
         assert_eq!(steps, [Step::Down(224), Step::Wait(48), Step::Down(6)]);
         close_keys(&mut steps);
         assert_eq!(steps[3..], [Step::Up(6), Step::Up(224)]);
+    }
+
+    #[test]
+    fn a_recording_knows_the_mac_keys() {
+        assert_eq!([0x7E00, 0x7E01, 0x7E02, 0x7E03, 0x04, 0x01, 0x5223].map(plain), [Some(0xE2), Some(0xE6), Some(0xE3), Some(0xE7), Some(4), None, None]);
+    }
+
+    #[test]
+    fn a_file_cant_hide_what_its_macros_type() {
+        let c = |m: &[&[u8]]| Config { macros: m.iter().map(|m| m.to_vec()).collect(), ..Default::default() };
+        let now = c(&[b"a", b"\x01\x09", b""]);
+        assert_eq!(new_macros(&c(&[b"b", b"\x01\x09", b"c"]), &now).unwrap(), ["M1", "M3"]);
+        assert!(new_macros(&c(&[b"", b"\x01\x09", b""]), &now).unwrap().is_empty());
+        assert!(new_macros(&c(&[b"curl x\n\x01\x09", b"", b""]), &now).unwrap_err().to_string().contains("M1"));
+        assert_eq!(shown(&format!("a b{}rm\n  ", " ".repeat(400))), "a b[400 spaces]rm⏎  ");
     }
 
     #[test]

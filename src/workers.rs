@@ -2199,13 +2199,14 @@ fn keychron(st: Shared, ctx: Context, rx: &Receiver<KeychronCmd>) {
                 }
                 (Some(KeychronCmd::Save), Some(e)) => {
                     update(&st, &ctx, |s| s.busy = Some(KEYCHRON_BUSY));
-                    let r = put(live, e.cfg.clone()).and_then(|()| via::save(&c.dev, &live.cfg.light, &mut unsaved));
+                    let r = put(live, e.cfg.clone()).and_then(|()| via::save(&c.dev, &live.cfg, live.macro_space, &mut unsaved));
                     update(&st, &ctx, |s| {
                         if s.busy == Some(KEYCHRON_BUSY) {
                             s.busy = None;
                         }
                         if let (Ok(()), Dev::Ok(now)) = (&r, &mut s.keychron) {
                             now.saved = e.cfg;
+                            now.macros_off = false;
                             set_toast(s, "Saved on the keyboard", false);
                         }
                     });
@@ -2223,6 +2224,18 @@ fn keychron(st: Shared, ctx: Context, rx: &Receiver<KeychronCmd>) {
                 _ => Ok(()),
             };
             let r = r.and_then(|()| {
+                // the Mac/Windows switch can move while the page is open
+                if matches!(cmd, Some(KeychronCmd::Watch)) && !reread {
+                    let base = via::base(&c.dev)?;
+                    if base != live.base {
+                        live.base = base;
+                        update(&st, &ctx, |s| {
+                            if let Dev::Ok(now) = &mut s.keychron {
+                                now.base = base;
+                            }
+                        });
+                    }
+                }
                 if !watching || reread {
                     return Ok(());
                 }
