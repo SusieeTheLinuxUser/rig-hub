@@ -1755,6 +1755,17 @@ fn uses_saved_settings(h: &audio::Headset) -> bool {
     !h.is_g535() && h.live.is_none() && !h.bluetooth
 }
 
+fn select_usb_headset(s: &mut State, h: &audio::Headset, id: &str) {
+    if uses_saved_settings(h) {
+        s.select_headset(id);
+    }
+    // An off receiver may lose to Bluetooth. Until that lookup completes,
+    // keep the current controls and the sound worker's target together.
+    if h.battery != audio::Battery::Off {
+        s.headset = Dev::Ok(h.clone());
+    }
+}
+
 fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = (String::new(), Warned::No); // (headset, state)
     let mut was_ok = false;
@@ -1853,12 +1864,7 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 let device = dev.ok().and_then(|h| h.selector());
                 let set = |f: &str, v| audio::headset_set(device.as_deref(), f, v);
                 if let Dev::Ok(h) = &dev {
-                    update(&st, &ctx, |s| {
-                        if uses_saved_settings(h) {
-                            s.select_headset(&id);
-                        }
-                        s.headset = Dev::Ok(h.clone());
-                    });
+                    update(&st, &ctx, |s| select_usb_headset(s, h, &id));
                     if !uses_saved_settings(h) {
                         resend.clear();
                     } else if came {
@@ -2639,6 +2645,24 @@ mod tests {
         let (back, dropped) = Settings::parse_fields(map);
         assert!(back.eq_on && !dropped);
         assert_eq!(back.eq_custom[0].gains[..3], [12.0, -12.0, 1.5]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_off_usb_receiver_does_not_displace_bluetooth_mid_poll() {
+        let buds = bluetooth_entry("Buds".into(), None);
+        let mut s = State { headset: Dev::Ok(buds.clone()), ..Default::default() };
+        let mut usb = audio::Headset {
+            name: "HS80 MAX".into(), usb: Some((0x1b1c, 0x0a97)), battery: audio::Battery::Off,
+            ..Default::default()
+        };
+        select_usb_headset(&mut s, &usb, &usb.id());
+        assert_eq!(s.headset.ok(), Some(&buds));
+        assert_eq!(s.settings.headset_name, Some(usb.id()));
+
+        usb.battery = audio::Battery::Level(75);
+        select_usb_headset(&mut s, &usb, &usb.id());
+        assert_eq!(s.headset.ok(), Some(&usb));
     }
 
     #[cfg(target_os = "linux")]

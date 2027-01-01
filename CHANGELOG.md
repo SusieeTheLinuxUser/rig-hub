@@ -58,9 +58,9 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
   longer clears the LCD upload spinner.
 - Overview cards show the real missing reason (HeadsetControl error, ratbagd, …)
   instead of a generic "Needs HeadsetControl". The KDE widget shows charging with ⚡.
-- Clicking another page after typing a slider value keeps that value. A mic mute
-  click flips at once so a second click toggles back. Settings save while the window
-  sits in the tray on Windows and macOS.
+- Clicking another page after typing a slider value keeps that value. Mic and Overview
+  show “Muting…” or “Unmuting…” until the mixer confirms the change. A second click
+  reverses the request. Settings save while the window sits in the tray on Windows and macOS.
 - Two failed mute clicks in a row put the mic back to the last state amixer
   confirmed, so it no longer shows Muted while it is still live. A typed DPI stays
   on the profile and stage where it was typed. An arrow-key slider edit is sent
