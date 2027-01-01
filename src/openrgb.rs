@@ -21,7 +21,7 @@ const NAME: u32 = 50;
 const LIST_UPDATED: u32 = 100;
 const DETECTION_COMPLETE: u32 = 103;
 const RESCAN: u32 = 140;
-const RESIZE_ZONE: u32 = 1000;
+pub const RESIZE_ZONE: u32 = 1000;
 const UPDATE_LEDS: u32 = 1050;
 const UPDATE_MODE: u32 = 1101;
 
@@ -262,8 +262,8 @@ pub enum Event {
     List,
     /// the search for lights is over
     Found,
-    /// it refused what we sent for this device
-    Refused(u32),
+    /// it refused what we sent: the device and the kind of packet
+    Refused(u32, u32),
 }
 
 pub struct Client {
@@ -289,6 +289,8 @@ impl Client {
         if c.version < OLDEST {
             bail!("This OpenRGB is too old. Version 1.0 or newer works best.");
         }
+        // said before we knew the version; the list is read now anyway
+        c.missed = None;
         c.send(0, NAME, b"Rig Hub\0")?;
         Ok(Some(c))
     }
@@ -320,6 +322,11 @@ impl Client {
         }
     }
 
+    /// Before protocol 6 nothing says that a search is over, so any new list may be from one.
+    fn list_updated(&self) -> Event {
+        if self.version < 6 { Event::Found } else { Event::List }
+    }
+
     /// The answer to a question. `event` tells what the server said in between about the list.
     fn wait(&mut self, id: u32, device: u32) -> Result<Vec<u8>> {
         let end = Instant::now() + Duration::from_secs(5);
@@ -329,7 +336,12 @@ impl Client {
                 // no such device any more: the list just changed
                 Some(p) if p.id == ACK && p.device == device && refused(&p.data) == Some(id) => break,
                 Some(p) if p.id == DETECTION_COMPLETE => self.missed = Some(Event::Found),
-                Some(p) if p.id == LIST_UPDATED => _ = self.missed.get_or_insert(Event::List),
+                Some(p) if p.id == LIST_UPDATED => {
+                    let e = self.list_updated();
+                    if self.missed != Some(Event::Found) {
+                        self.missed = Some(e);
+                    }
+                }
                 _ => {}
             }
         }
@@ -376,9 +388,9 @@ impl Client {
         loop {
             let Some(p) = self.recv(end.saturating_duration_since(Instant::now()))? else { return Ok(None) };
             match p.id {
-                LIST_UPDATED => return Ok(Some(Event::List)),
+                LIST_UPDATED => return Ok(Some(self.list_updated())),
                 DETECTION_COMPLETE => return Ok(Some(Event::Found)),
-                ACK if refused(&p.data).is_some() => return Ok(Some(Event::Refused(p.device))),
+                ACK if let Some(what) = refused(&p.data) => return Ok(Some(Event::Refused(p.device, what))),
                 // a steady stream of these must not hold us here
                 _ if Instant::now() >= end => return Ok(None),
                 _ => {}
@@ -541,6 +553,31 @@ pub mod tests {
         assert_eq!((p.device, p.id, p.data.len()), (3, UPDATE_LEDS, 10));
         assert_eq!(buf, b"ORGB");
         assert!(next_packet(&mut b"HTTP/1.1 400 Bad Request".to_vec()).is_err());
+    }
+
+    #[test]
+    fn a_server_says_what_it_refused_and_when_to_send_all_again() {
+        for (version, want) in [(5u32, Event::Found), (6, Event::List)] {
+            let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = server.local_addr().unwrap().port();
+            let t = std::thread::spawn(move || {
+                let (mut s, _) = server.accept().unwrap();
+                s.write_all(&packet(0, PROTOCOL, &version.to_le_bytes())).unwrap();
+                s.write_all(&packet(0, LIST_UPDATED, &[])).unwrap();
+                for id in [RESIZE_ZONE, UPDATE_LEDS] {
+                    s.write_all(&packet(3, ACK, &[id.to_le_bytes(), 1u32.to_le_bytes()].concat())).unwrap();
+                }
+                // stay until the client is gone
+                _ = s.read_to_end(&mut Vec::new());
+            });
+            let mut c = Client::connect(port).unwrap().unwrap();
+            let mut next = || c.event(Duration::from_secs(5)).unwrap();
+            assert_eq!(next(), Some(want));
+            assert_eq!(next(), Some(Event::Refused(3, RESIZE_ZONE)));
+            assert_eq!(next(), Some(Event::Refused(3, UPDATE_LEDS)));
+            drop(c);
+            t.join().unwrap();
+        }
     }
 
     /// Needs a running server. Only asks, sends no colors.

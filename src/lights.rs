@@ -1,6 +1,6 @@
 //! All lights of the PC: our own effects, and the worker that sends them through a hidden OpenRGB.
 
-use crate::openrgb::{Client, Controller, Event, PORT, Rgb};
+use crate::openrgb::{Client, Controller, Event, PORT, RESIZE_ZONE, Rgb};
 use crate::workers::{Context, Shared, lock_state, toast, update};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -582,7 +582,6 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
     // ask for the list once it was quiet this long: OpenRGB reports every device it finds
     let mut list_at = Some(Instant::now());
     let mut find: Option<(String, Instant)> = None;
-    let mut counted: Option<u32> = None;
     // the devices were searched again, which can reset their lights
     let mut searched = false;
     let (mut clock, mut awake) = (SystemTime::now(), Instant::now());
@@ -599,7 +598,6 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
             Ok(Cmd::Count(key, part, n)) => match devices.iter().find(|d| d.light.key == key) {
                 Some(d) => {
                     c.resize(d.from.id, part as u32, n)?;
-                    counted = Some(d.from.id);
                     list_at = Some(Instant::now() + Duration::from_millis(300));
                 }
                 None => toast(st, ctx, "That device is gone; the number was not changed.", true),
@@ -693,11 +691,9 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
                     searched |= e == Event::Found;
                     list_at = Some(Instant::now() + Duration::from_millis(300));
                 }
-                Event::Refused(id) if counted == Some(id) => {
-                    counted = None;
-                    toast(st, ctx, "OpenRGB refused that number of lights.", true);
-                }
-                Event::Refused(id) => {
+                Event::Refused(_, RESIZE_ZONE) => toast(st, ctx, "OpenRGB refused that number of lights.", true),
+                // also the last picture with the old number of lights, right after a new number
+                Event::Refused(id, _) => {
                     if let Some(d) = devices.iter_mut().find(|d| d.from.id == id)
                         && d.refuse(Instant::now())
                     {
@@ -937,7 +933,7 @@ mod tests {
             }
             frames += 1;
             while let Some(e) = c.event(Duration::from_millis(33)).unwrap() {
-                refused += usize::from(matches!(e, Event::Refused(_)));
+                refused += usize::from(matches!(e, Event::Refused(..)));
             }
         }
         println!("{} devices, {frames} frames, {refused} refused", mine.len());
