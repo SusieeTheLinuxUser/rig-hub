@@ -252,6 +252,24 @@ pub struct Part {
     x: Option<Vec<f32>>,
 }
 
+impl About {
+    /// For a device that stores every color: processor heat changes by itself too.
+    pub fn for_still(&self) -> bool {
+        !self.moves && self.effect != Effect::Temperature
+    }
+}
+
+impl Light {
+    /// What becomes of a look on this device.
+    pub fn shows(&self, look: &Look) -> Look {
+        let mut look = look.clone();
+        if self.still && !look.effect.about().for_still() {
+            look.effect = Effect::Solid;
+        }
+        look
+    }
+}
+
 impl Part {
     pub fn x(&self, i: usize) -> f32 {
         match &self.x {
@@ -332,10 +350,7 @@ fn frame(settings: &Lights, light: &Light, leds: usize, t: f64, cpu: Option<f32>
     }
     let mut out = Vec::with_capacity(leds);
     for (p, part) in light.parts.iter().enumerate() {
-        let mut look = settings.look_of(&light.key, p)?.clone();
-        if light.still && look.effect.about().moves {
-            look.effect = Effect::Solid;
-        }
+        let look = light.shows(settings.look_of(&light.key, p)?);
         out.extend((0..part.leds).map(|i| color(&look, t, part.x(i), i, cpu)));
     }
     out.resize(leds, [0; 3]);
@@ -414,7 +429,8 @@ fn running() -> Vec<u32> {
         .collect()
 }
 
-const ARGS: [&str; 2] = ["--server", "--noautoconnect"];
+/// Before 1.0 it listens to the whole network without the address.
+const ARGS: [&str; 4] = ["--server", "--server-host", "127.0.0.1", "--noautoconnect"];
 
 /// Is this the command line of an OpenRGB that Rig Hub started, now or before its last restart?
 fn is_ours(cmdline: &[u8]) -> bool {
@@ -515,6 +531,21 @@ struct Device {
     /// what it shows now; None = it has to be switched to our colors first
     shown: Option<Vec<Rgb>>,
     sent: Instant,
+    /// the colors it should get, and since when
+    wanted: (Vec<Rgb>, Instant),
+}
+
+/// A device that stores every color gets one only once it stayed the same this long: dragging in
+/// the color picker would be 30 writes a second.
+const SETTLED: Duration = Duration::from_millis(500);
+
+impl Device {
+    fn settled(&mut self, colors: &[Rgb], now: Instant) -> bool {
+        if self.wanted.0 != colors {
+            self.wanted = (colors.to_vec(), now);
+        }
+        !self.light.still || now.duration_since(self.wanted.1) >= SETTLED
+    }
 }
 
 /// Send the effects until the lights are switched off (Ok) or OpenRGB is gone (Err).
@@ -561,7 +592,7 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
             let all = c.list()?;
             let found = lights(&all);
             devices = all.into_iter().zip(found)
-                .filter_map(|(from, light)| Some(Device { light: light?, from, shown: None, sent: Instant::now() }))
+                .filter_map(|(from, light)| Some(Device { light: light?, from, shown: None, sent: Instant::now(), wanted: (Vec::new(), Instant::now()) }))
                 .collect();
             // still searching: an empty list would read as "no lights"
             if !devices.is_empty() || awake.elapsed() > Duration::from_secs(20) {
@@ -596,10 +627,10 @@ fn drive(st: &Shared, ctx: &Context, rx: &Receiver<Cmd>, c: &mut Client) -> Resu
                 continue;
             };
             if let Some((_, since)) = find.as_ref().filter(|(key, _)| *key == d.light.key) {
-                let lit = since.elapsed().as_millis() / 400 % 2 == 0;
+                let lit = since.elapsed().as_millis() / if d.light.still { 1000 } else { 400 } % 2 == 0;
                 colors.fill(if lit { [255; 3] } else { [0; 3] });
             }
-            if colors.is_empty() || d.shown.as_ref() == Some(&colors) {
+            if !d.settled(&colors, Instant::now()) || colors.is_empty() || d.shown.as_ref() == Some(&colors) {
                 continue;
             }
             // the memory shares a slow line with its temperature sensors
@@ -640,9 +671,9 @@ mod tests {
     #[test]
     fn only_our_own_openrgb_is_stopped() {
         let ours = |c: &str| super::is_ours(c.replace(' ', "\0").as_bytes());
-        assert!(ours("openrgb --server --noautoconnect "));
-        assert!(ours("/usr/bin/openrgb --server --noautoconnect"));
-        for other in ["", "openrgb", "openrgb --server", "openrgb --server --noautoconnect --profile Blue", "openrgb --startminimized"] {
+        assert!(ours("openrgb --server --server-host 127.0.0.1 --noautoconnect "));
+        assert!(ours("/usr/bin/openrgb --server --server-host 127.0.0.1 --noautoconnect"));
+        for other in ["", "openrgb", "openrgb --server", "openrgb --server --server-host 127.0.0.1 --noautoconnect --profile Blue", "openrgb --startminimized"] {
             assert!(!ours(other), "{other}");
         }
     }
@@ -672,6 +703,33 @@ mod tests {
             let at = |t: f64| (0..20).map(|i| color(&look(a.effect), t, i as f32 / 20.0, i, Some(50.0))).collect::<Vec<_>>();
             assert_eq!((0..40).any(|s| at(1e9) != at(1e9 + f64::from(s) * 0.25)), a.moves, "{}", a.name);
         }
+    }
+
+    fn a_device(still: bool) -> Device {
+        let part = Part { name: String::new(), leds: 2, count: None, x: None };
+        let light = Light { key: "k".into(), name: String::new(), model: String::new(), icon: "", parts: vec![part], untouched: None, still };
+        let from = Controller { id: 0, kind: 0, name: String::new(), serial: String::new(), location: String::new(), zones: vec![], leds: 2, direct: None };
+        Device { from, light, shown: None, sent: Instant::now(), wanted: (Vec::new(), Instant::now()) }
+    }
+
+    #[test]
+    fn processor_heat_writes_nothing_to_a_device_that_stores_its_colors() {
+        let set = Lights { look: look(Effect::Temperature), ..Default::default() };
+        let at = |still, cpu| frame(&set, &a_device(still).light, 2, 0.0, Some(cpu));
+        assert_eq!(at(true, 50.0), at(true, 60.0));
+        assert_ne!(at(false, 50.0), at(false, 60.0));
+    }
+
+    #[test]
+    fn a_device_that_stores_its_colors_gets_only_the_last_one_of_a_drag() {
+        let t = Instant::now();
+        let sent = |still| {
+            let mut d = a_device(still);
+            (0..40u32).filter(|i| d.settled(&[[(*i).min(20) as u8; 3]], t + Duration::from_millis(33) * *i)).count()
+        };
+        assert_eq!(sent(false), 40);
+        // the drag ends at step 20, half a second later it may go out
+        assert_eq!(sent(true), 4);
     }
 
     #[test]

@@ -6,7 +6,7 @@ OpenRGB is only the driver: it knows about 1900 devices, and some are risky to w
 
 ## The hidden OpenRGB
 
-- The worker first connects to `127.0.0.1:6742`. If nothing answers it starts `openrgb --server --noautoconnect`, which opens no window and finds the devices in about 6 s.
+- The worker first connects to `127.0.0.1:6742`. If nothing answers it starts `openrgb --server --server-host 127.0.0.1 --noautoconnect` (before 1.0 it would listen to the whole network without the address), which opens no window and finds the devices in about 6 s.
 - It stays when Rig Hub quits, and the next start uses it again. Without it the G502 and the Kraken ring go back to their own rainbow; memory and NZXT fans keep the last color. A `systemd-run --scope` keeps it out of Rig Hub's own unit, which systemd ends as a whole.
 - Only "off" stops it (`lights::stop`), with SIGTERM and 5 s, because some devices only go back to normal when OpenRGB says goodbye to them. `is_ours` knows it by its exact arguments. Any other OpenRGB is never stopped, except by the button on the page.
 - Another OpenRGB without a server (its normal window) has the devices already: `Engine::OpenElsewhere`. Never run two that both detect devices.
@@ -16,7 +16,7 @@ OpenRGB is only the driver: it knows about 1900 devices, and some are risky to w
 
 - `color()` is a pure function of look, time and place. The worker and the preview on the page call it with the same clock (`now()`), so they match and nothing has to be passed between them.
 - The worker sends at most 30 pictures a second, memory 12 and the mouse 16, and only when a color changed. OpenRGB keeps just the newest one per device, so a slow device can't lag behind.
-- A device whose color mode has the "saves automatically" flag would wear out its memory: it gets no moving effects.
+- A device whose color mode has the "saves automatically" flag would wear out its memory: no effect that changes by itself (`About::for_still`), and a new color goes out only after half a second without a change.
 - After sleep the devices forgot their colors. The wall clock running ahead of ours is how the worker notices.
 - While a picture goes to the cooler's LCD its ring waits, and while the mouse is being saved its lights wait: the same USB connection. After that they get their colors again.
 

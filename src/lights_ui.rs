@@ -152,7 +152,7 @@ impl Panel {
                 let n = places.len().min(24);
                 let dots = |_, i: usize| {
                     let (z, led) = *places.get(i * places.len() / n.max(1))?;
-                    l.untouched.is_none().then(|| set.look_of(&l.key, z)).flatten().map(|look| lights::color(look, t, l.parts[z].x(led), led, cpu))
+                    l.untouched.is_none().then(|| set.look_of(&l.key, z)).flatten().map(|look| lights::color(&l.shows(look), t, l.parts[z].x(led), led, cpu))
                 };
                 let selected = self.device.as_ref() == Some(&l.key);
                 let clicked = ui.add_enabled_ui(l.untouched.is_none(), |ui| row(ui, p, selected, l.icon, &l.name, &note, n, dots)).inner;
@@ -177,10 +177,11 @@ impl Panel {
         };
         card(ui, p, &l.name, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Which one is it?").on_hover_text("Blinks it white for a few seconds").clicked() {
+                let own = set.own.get(&l.key).cloned();
+                let find = ui.add_enabled(own != Some(Own::LeaveAlone), egui::Button::new("Which one is it?"));
+                if find.on_hover_text("Blinks it white for a few seconds").on_disabled_hover_text("Rig Hub leaves it alone").clicked() {
                     send(Cmd::Find(l.key.clone()));
                 }
-                let own = set.own.get(&l.key).cloned();
                 if choice(ui, p, own.is_none(), "Like all lights") {
                     set.own.remove(&l.key);
                 }
@@ -197,7 +198,7 @@ impl Panel {
                 return;
             }
             if l.still {
-                ui.label(RichText::new("It stores every color it gets, which wears it out, so moving effects show as one color.").color(p.sub));
+                ui.label(RichText::new("It stores every color it gets, which wears it out, so effects that change show as one color.").color(p.sub));
             }
 
             if l.parts.len() > 1 || l.parts.iter().any(|p| p.count.is_some()) {
@@ -311,7 +312,7 @@ fn look_editor(ui: &mut Ui, p: &Palette, look: &mut Look, cpu: Option<f32>, stil
     let cols = fit_columns(ui.available_width(), 170.0, 6);
     let gap = 10.0;
     let size = vec2((ui.available_width() - gap * (cols - 1) as f32) / cols as f32, 72.0);
-    let shown: Vec<&About> = EFFECTS.iter().filter(|a| !still || !a.moves).collect();
+    let shown: Vec<&About> = EFFECTS.iter().filter(|a| !still || a.for_still()).collect();
     for line in shown.chunks(cols) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;

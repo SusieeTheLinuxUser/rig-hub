@@ -28,6 +28,7 @@ const UPDATE_MODE: u32 = 1101;
 const HAS_PER_LED_COLOR: u32 = 1 << 5;
 const AUTOMATIC_SAVE: u32 = 1 << 9;
 const COLORS_PER_LED: u32 = 1;
+const ONE_COLOR: u32 = 1;
 
 pub type Rgb = [u8; 3];
 
@@ -111,7 +112,8 @@ fn grid(b: &[u8], leds: usize) -> Option<Vec<f32>> {
     let mut words = b.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w) as usize);
     let (h, w) = (words.next()?, words.next()?);
     let cells: Vec<usize> = words.collect();
-    if w < 2 || h.checked_mul(w)? != cells.len() {
+    // more lights than places is nonsense too, and would only reserve memory
+    if w < 2 || h.checked_mul(w)? != cells.len() || leds > cells.len() {
         return None;
     }
     let mut x = vec![0.0; leds];
@@ -126,7 +128,7 @@ fn grid(b: &[u8], leds: usize) -> Option<Vec<f32>> {
 fn zone(r: &mut Reader, version: u32) -> Result<Zone> {
     let name = r.text()?;
     r.u32()?; // type
-    let (min, max, leds) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
+    let (mut min, mut max, mut leds) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
     // the count of every light travels as 16 bits elsewhere
     if leds > usize::from(u16::MAX) {
         bail!("OpenRGB names a part with {leds} lights.");
@@ -143,8 +145,10 @@ fn zone(r: &mut Reader, version: u32) -> Result<Zone> {
             }
         }
     }
-    if version >= 5 {
-        r.u32()?; // flags
+    // a strip that only takes one color: OpenRGB names its real length, but has one light for it
+    if version >= 5 && r.u32()? & ONE_COLOR != 0 {
+        leds = leds.min(1);
+        (min, max) = (leds, leds);
     }
     if version >= 6 {
         r.u32()?; // active mode
@@ -330,13 +334,23 @@ impl Client {
         let r = &mut Reader(&data);
         let n = r.u32()?.min(1000);
         let ids: Vec<u32> = if self.version >= 6 { (0..n).map(|_| r.u32()).collect::<Result<_>>()? } else { (0..n).collect() };
-        let mut all = Vec::new();
+        let (mut all, mut odd) = (Vec::new(), None);
         for id in ids {
             self.send(id, DATA, &self.version.to_le_bytes())?;
             let data = self.wait(DATA, id)?;
-            all.push(controller(id, &data, self.version)?);
+            match controller(id, &data, self.version) {
+                Ok(c) => all.push(c),
+                // one device we can't read must not take the others with it
+                Err(e) => {
+                    eprintln!("lights: skipped device {id}: {e:#}");
+                    odd = Some(e);
+                }
+            }
         }
-        Ok(all)
+        match odd {
+            Some(e) if all.is_empty() => Err(e),
+            _ => Ok(all),
+        }
     }
 
     /// What happened within `wait`; returns early when something did.
@@ -348,6 +362,8 @@ impl Client {
                 LIST_UPDATED => return Ok(Some(Event::List)),
                 DETECTION_COMPLETE => return Ok(Some(Event::Found)),
                 ACK if refused(&p.data).is_some() => return Ok(Some(Event::Refused(p.device))),
+                // a steady stream of these must not hold us here
+                _ if Instant::now() >= end => return Ok(None),
                 _ => {}
             }
         }
@@ -471,6 +487,28 @@ pub mod tests {
             want[at] = 1;
             assert_eq!(d.data, want);
         }
+    }
+
+    /// An MSI header for a strip that shows one color: 30 lights by name, one in the list.
+    #[test]
+    fn a_strip_with_one_color_counts_as_one_light() {
+        let strip = |leds: u32| {
+            let mut d = text("JRAINBOW1");
+            for v in [0, 0, 30, leds] {
+                d.extend(v.to_le_bytes());
+            }
+            d.extend([0; 4]); // no grid, no segments
+            d.extend(ONE_COLOR.to_le_bytes());
+            zone(&mut Reader(&d), 5).unwrap()
+        };
+        assert_eq!([0, 1, 30].map(|n| (strip(n).leds, strip(n).min, strip(n).max)), [(0, 0, 0), (1, 1, 1), (1, 1, 1)]);
+    }
+
+    #[test]
+    fn a_grid_reserves_no_memory_for_lights_it_has_no_place_for() {
+        let b: Vec<u8> = [1u32, 2, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(grid(&b, 2), Some(vec![0.0, 1.0]));
+        assert_eq!(grid(&b, 65_535), None);
     }
 
     #[test]
