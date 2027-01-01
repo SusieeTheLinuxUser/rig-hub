@@ -2741,7 +2741,8 @@ impl App {
             ui.add_space(6.0);
             for r in status_rows(st) {
                 let mut on = r.is_on(&st.settings);
-                if toggle(ui, p, &mut on, &r.label, &r.value) {
+                // its own id: two batteries of one model have the same label, and the knob moves by label
+                if ui.push_id(&r.key, |ui| toggle(ui, p, &mut on, &r.label, &r.value)).inner {
                     st.settings.tray_rows.insert(r.key, on);
                 }
             }
