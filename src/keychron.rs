@@ -1372,7 +1372,7 @@ mod tests {
             assert_eq!(draw(false, vec![Event::WindowFocused(false)], &[]), (false, false));
         }
         if late {
-            lock_state(&st).kc_watch = Some(Instant::now() - Duration::from_secs(5)).filter(|_| !frame);
+            lock_state(&st).kc_watch = (!frame).then(|| Instant::now() - Duration::from_secs(5));
         }
         // typed elsewhere, then back
         let back = if frame { vec![Event::WindowFocused(true)] } else { vec![Event::WindowFocused(false), Event::WindowFocused(true)] };
