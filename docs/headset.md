@@ -1,6 +1,6 @@
 # Headset and mic
 
-Code: `src/audio.rs` (`headsetcontrol`, `amixer`, `upower --dump`, the HS80 MAX reads), the `headset` and `mic` workers in `src/workers.rs`. [corsair-plan.md](corsair-plan.md) has the protocol research and sources for the HS80 MAX.
+Code: `src/g535.rs`, `src/sound.rs`, `src/audio.rs` (`headsetcontrol`, `amixer`, `upower --dump`, the HS80 MAX reads), the `headset` and `mic` workers in `src/workers.rs`. [corsair-plan.md](corsair-plan.md) has the protocol research and sources for the HS80 MAX.
 
 ## headsetcontrol's odd answers
 
@@ -13,6 +13,30 @@ Code: `src/audio.rs` (`headsetcontrol`, `amixer`, `upower --dump`, the HS80 MAX 
 
 - `Off`: the receiver answers but the headset doesn't (`BATTERY_UNAVAILABLE`). `Absent`: no battery object and no `CAP_BATTERY_STATUS` (wired).
 - `usable()` is false only for `Off`: nothing is re-sent and no retry is used up until it is switched on. `Absent` is usable.
+
+## Which headset is shown
+
+- `find_headset` asks the G535 first, then headsetcontrol. A G535 that is off gives way to another headset that is on.
+- If none of them is on, a connected Bluetooth headset (PipeWire form factor headset or headphone, never a speaker) takes its place on the page, with UPower's battery. Settings are never re-sent to it.
+
+## Logitech G535 (046d:0ac4, Linux)
+
+- HID++ 2.0 long reports on USB interface 3. The feature numbers are looked up through ROOT each time: 0x8300 sidetone (fn 0 read, 1 write, 0-100), 0x1F20 battery and timer (fn 0 gives mV and flags, 1 reads the timer, 2 writes it).
+- No answer, or an error answer, to the battery call means the headset is off.
+- The headset **keeps its settings itself**, so the page shows what it says (`Headset.live`) and nothing is stored or re-sent. Trust the echo of a write: for about 200 ms a read still gives the old value.
+- It has timer steps 0, 1, 2, 5, 10, 15, 30 only.
+- Battery percent comes from two voltage curves. Charging needs its own: 4.08 V is 92% on battery and 30% on the cable. Near full the charging curve is almost flat, so the percent there is rough.
+- It has no equalizer, button or mic-mute feature. G HUB's equalizer for it runs on the PC too. Firmware updates need G HUB.
+- Opening it needs a udev rule. HeadsetControl's package has one; `install.sh` offers one when the receiver is plugged in.
+
+## Volume, codec, equalizer (Linux)
+
+- One `pactl -f json list` every 2 s gives everything. Changes go through `pactl` and the next read shows them.
+- The equalizer is a PipeWire filter-chain in its own `pipewire -c` process. `filter.smart` with a target makes WirePlumber (0.5+) put it in front of that one sink, so the default device never changes. It ends with Rig Hub: a shell holds it and waits for its input to close, which works after a kill too.
+- Gains change live with `pw-cli set-param`. The `pre` node turns everything down by the strongest boost, or loud parts clip.
+- To measure it, record from `rig_hub_eq_out`. A recording of the sink's monitor is routed to the filter's input.
+- A program's preset counts only while it plays; the first match in alphabetical order wins.
+- `cargo test -- --ignored live_equalizer` tests it on a throwaway sink.
 
 ## Sidetone and auto-off
 
@@ -39,4 +63,6 @@ Dev rig: Corsair HS80 MAX (receiver 1b1c:0a97), Blue Yeti.
 
 - HS80 MAX: plug and unplug the USB-C cable; the card says "charging", then "on battery". Flip the boom; the card says "Mic muted" only while it is up. The percent still comes from headsetcontrol.
 - Sidetone, auto-off, both again after a reconnect, the low-battery warning.
+- G535 (never done yet): battery against G HUB or a full charge, the cable in and out, headset off and on, sidetone by ear and after a restart of Rig Hub, every timer step, volume and mic, the equalizer, a headset switched off while a slider is moved.
+- Bluetooth headset: battery, codec change, equalizer on and off with music playing, disconnect while the equalizer is on.
 - Mic (Blue Yeti): mute in sync with its button, gain, monitoring.

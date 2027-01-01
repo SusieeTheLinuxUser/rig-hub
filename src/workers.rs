@@ -2,8 +2,11 @@
 //! reads `State` and sends commands; all device I/O happens here.
 
 use crate::{audio, kraken};
+#[cfg(target_os = "linux")]
+use crate::{g535, sound};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -25,7 +28,23 @@ pub struct Settings {
     // must not push default values onto the headset unasked
     pub sidetone: Option<u32>,
     pub idle_minutes: Option<u32>,
+    pub eq_on: bool,
+    /// the preset in use, built in or the user's own
+    pub eq_preset: String,
+    pub eq_custom: Vec<Preset>,
+    /// program name -> preset while that program plays sound
+    pub eq_apps: BTreeMap<String, String>,
 }
+
+/// One of the user's own equalizer presets: dB for each of the ten bands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Preset {
+    pub name: String,
+    pub gains: [f32; 10],
+}
+
+/// The most one equalizer band can be raised or lowered, in dB.
+pub const EQ_MAX: f32 = 12.0;
 
 /// What the sliders show for a value the user never set (the headset's own defaults).
 pub const DEFAULT_SIDETONE: u32 = 0;
@@ -42,6 +61,10 @@ impl Default for Settings {
             lcd_angle: 0.0,
             sidetone: None,
             idle_minutes: None,
+            eq_on: false,
+            eq_preset: "Flat".into(),
+            eq_custom: Vec::new(),
+            eq_apps: BTreeMap::new(),
         }
     }
 }
@@ -127,6 +150,10 @@ impl Settings {
         field!(lcd_angle);
         field!(sidetone);
         field!(idle_minutes);
+        field!(eq_on);
+        field!(eq_preset);
+        field!(eq_custom);
+        field!(eq_apps);
         (s.in_range(), dropped)
     }
 
@@ -147,6 +174,10 @@ impl Settings {
         field!(lcd_angle);
         field!(sidetone);
         field!(idle_minutes);
+        field!(eq_on);
+        field!(eq_preset);
+        field!(eq_custom);
+        field!(eq_apps);
     }
 
     /// Values loaded from the file only fill the UI; only a user change is ever sent to
@@ -157,6 +188,9 @@ impl Settings {
     fn in_range(mut self) -> Self {
         self.sidetone = self.sidetone.filter(|v| *v <= 128);
         self.idle_minutes = self.idle_minutes.filter(|v| *v <= 90);
+        for g in self.eq_custom.iter_mut().flat_map(|p| &mut p.gains) {
+            *g = if g.is_finite() { g.clamp(-EQ_MAX, EQ_MAX) } else { 0.0 };
+        }
         self
     }
 
@@ -314,6 +348,15 @@ pub struct State {
     #[cfg(target_os = "linux")]
     pub xkb: Dev<Vec<String>>,
     pub headset: Dev<audio::Headset>,
+    /// the headset as a sound device: volume, mic, codec
+    #[cfg(target_os = "linux")]
+    pub sound: Option<sound::Sound>,
+    /// programs playing something right now, for the per-game equalizer
+    #[cfg(target_os = "linux")]
+    pub playing: Vec<String>,
+    /// why the equalizer isn't running although it's switched on
+    #[cfg(target_os = "linux")]
+    pub eq_error: Option<String>,
     /// per-field counters of the newest stored slider edit: the UI bumps one on every save
     /// and the headset command carries it, so a rejected write reverts the stored value only
     /// while it is still the newest edit for that field (not merely when the value repeats)
@@ -474,6 +517,9 @@ pub enum HeadsetCmd {
     /// write reverts the stored value only when no newer edit superseded it
     Sidetone(u64, u32),
     Idle(u64, u32),
+    /// for a headset that keeps its settings itself (G535): nothing is stored here
+    #[cfg(target_os = "linux")]
+    Live(g535::Knob, u8),
 }
 
 pub struct MicCmd {
@@ -490,6 +536,8 @@ pub struct Workers {
     #[cfg(target_os = "linux")]
     pub keyboard: Sender<KeyboardCmd>,
     pub headset: Sender<HeadsetCmd>,
+    #[cfg(target_os = "linux")]
+    pub sound: Sender<sound::Cmd>,
     pub mic: Sender<MicCmd>,
 }
 
@@ -593,6 +641,17 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         },
         headset,
     );
+    #[cfg(target_os = "linux")]
+    let sound = go(
+        "sound",
+        &st,
+        &ctx,
+        |s| {
+            s.sound = None;
+            s.eq_error = Some("The sound worker crashed; restarting it.".into());
+        },
+        sound_worker,
+    );
     let mic = go(
         "mic",
         &st,
@@ -625,6 +684,8 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         #[cfg(target_os = "linux")]
         keyboard,
         headset,
+        #[cfg(target_os = "linux")]
+        sound,
         mic,
     }
 }
@@ -1357,17 +1418,31 @@ fn mouse_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MouseCmd) {
 /// power cycle that starts and ends between two polls leaves no trace in the snapshots
 /// (`came_back` can only see a poll that catches the headset Missing or Off), so the blind
 /// window is one poll gap. 5 s here is the same order as the mic worker's 3 s amixer poll.
+/// HeadsetControl is there, only no headset: the page then doesn't tell people to install it.
+pub const NO_HEADSET: &str = "No headset is connected. Plug in its receiver or cable, or connect it over Bluetooth, and switch it on.";
+
 const HEADSET_POLL: Duration = Duration::from_secs(5);
 
-/// The low-battery warning decision: (notify now, new warned flag). Warn once at 15% or
-/// below, re-arm above 20% or while charging, leave everything else unchanged.
-fn battery_warn(b: &audio::Battery, warned: bool) -> (bool, bool) {
-    match b {
-        audio::Battery::Level(p) if *p <= 15 && !warned => (true, true),
-        audio::Battery::Level(p) if *p > 20 => (false, false),
-        audio::Battery::Charging(_) => (false, false),
-        _ => (false, warned),
-    }
+/// Which battery warnings are out: at 15% and again at 5%.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+enum Warned {
+    #[default]
+    No,
+    Low,
+    Critical,
+}
+
+/// The battery warning to show now, if any, and what has been warned about after it. Each
+/// one comes once, and they re-arm above 20% or while charging. Everything else changes nothing.
+fn battery_warn(b: &audio::Battery, warned: Warned) -> (Option<Warned>, Warned) {
+    let level = match b {
+        audio::Battery::Level(p) if *p <= 5 => Warned::Critical,
+        audio::Battery::Level(p) if *p <= 15 => Warned::Low,
+        audio::Battery::Level(p) if *p <= 20 => return (None, warned),
+        audio::Battery::Level(_) | audio::Battery::Charging(_) => return (None, Warned::No),
+        _ => return (None, warned),
+    };
+    if level > warned { (Some(level), level) } else { (None, warned) }
 }
 
 /// A failed re-send waiting for a bounded retry on later live polls:
@@ -1440,7 +1515,7 @@ fn recv_tick(rx: &Receiver<HeadsetCmd>, next_poll: Instant, now: Instant) -> Tic
 }
 
 fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
-    let mut warned = false;
+    let mut warned = (String::new(), Warned::No); // (headset, state)
     let mut was_ok = false;
     let mut was_off = false;
     let mut resend: Vec<Resend> = Vec::new();
@@ -1463,9 +1538,27 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
             Tick::Command(HeadsetCmd::Idle(seq, v)) => {
                 set_or_revert(&st, &ctx, HField::Idle, seq, v, &mut resend, audio::headset_set);
             }
+            #[cfg(target_os = "linux")]
+            Tick::Command(HeadsetCmd::Live(knob, v)) => {
+                let r = g535::set(knob, v);
+                if r.is_ok() {
+                    update(&st, &ctx, |s| {
+                        if let Dev::Ok(audio::Headset { live: Some(live), .. }) = &mut s.headset {
+                            match knob {
+                                g535::Knob::Sidetone => live.sidetone = Some(v),
+                                g535::Knob::Timer => live.idle = Some(v),
+                            }
+                        }
+                    });
+                }
+                let ok = if knob == g535::Knob::Sidetone { "Sidetone set" } else { "Auto-off set" };
+                report(&st, &ctx, r, ok);
+                // for about 200 ms it still reads back the old value; don't let a poll show that
+                std::thread::sleep(Duration::from_millis(300));
+            }
             Tick::Disconnected => return,
             Tick::Poll => {
-                let dev = match audio::headset() {
+                let dev = match find_headset() {
                     Ok(Some(mut h)) => {
                         // HeadsetControl reports the percent and always says
                         // "available" for this receiver. Charge (0x10) and boom
@@ -1479,7 +1572,7 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                         }
                         Dev::Ok(h)
                     }
-                    Ok(None) => Dev::Missing("No headset found by headsetcontrol.".into()),
+                    Ok(None) => Dev::Missing(NO_HEADSET.into()),
                     Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
                         Dev::Missing("Needs HeadsetControl (github.com/Sapd/HeadsetControl).".into())
                     }
@@ -1491,7 +1584,11 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 // retries are deferred to later polls: the poll that just detected the (re)connect
                 // must not fire them again immediately — the headset may not take writes yet
                 let came = came_back(was_ok, was_off, &dev);
-                if came {
+                // one that keeps its own settings (live) needs nothing; the saved ones are another headset's
+                let keeps_its_own = matches!(&dev, Dev::Ok(h) if h.live.is_some());
+                if keeps_its_own {
+                    resend.clear();
+                } else if came {
                     resend = reapply(&st, &ctx).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
                 }
                 // bounded retry of failed re-sends on later live polls while the headset stays
@@ -1501,17 +1598,25 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 }
                 was_ok = matches!(&dev, Dev::Ok(_));
                 was_off = matches!(&dev, Dev::Ok(h) if h.battery == audio::Battery::Off);
+                #[allow(unused_mut)]
+                let mut batteries = audio::batteries();
+                // settings are only ever sent to the headset found above; a Bluetooth one just
+                // takes its place on the page
+                #[cfg(target_os = "linux")]
+                let dev = if usable(&dev) { dev } else { bluetooth_headset(&mut batteries).map_or(dev, Dev::Ok) };
                 if let Dev::Ok(h) = &dev {
-                    let (notify_low, new_warned) = battery_warn(&h.battery, warned);
-                    warned = new_warned;
-                    if notify_low
-                        && let audio::Battery::Level(p) = h.battery
+                    if warned.0 != h.name {
+                        warned = (h.name.clone(), Warned::No);
+                    }
+                    let (now, after) = battery_warn(&h.battery, warned.1);
+                    warned.1 = after;
+                    if let (Some(now), audio::Battery::Level(p)) = (now, &h.battery)
                         && lock_state(&st).settings.notify_battery
                     {
-                        notify("Headset battery low", &format!("{} is at {p}%", h.name));
+                        let title = if now == Warned::Critical { "Headset battery critical" } else { "Headset battery low" };
+                        notify(title, &format!("{} is at {p}%", h.name));
                     }
                 }
-                let batteries = audio::batteries();
                 update(&st, &ctx, |s| {
                     s.headset = dev;
                     s.batteries = batteries;
@@ -1539,6 +1644,136 @@ fn came_back(was_ok: bool, was_off: bool, dev: &Dev<audio::Headset>) -> bool {
 /// receiver answers, every write fails, and the few retries would be used up for nothing.
 fn usable(dev: &Dev<audio::Headset>) -> bool {
     matches!(dev, Dev::Ok(h) if h.battery != audio::Battery::Off)
+}
+
+/// The G535 is asked directly; every other headset goes through headsetcontrol. A G535 that
+/// is switched off doesn't hide another headset that is on.
+fn find_headset() -> anyhow::Result<Option<audio::Headset>> {
+    #[cfg(target_os = "linux")]
+    if let Some(g) = g535::read().or_else(|e| audio::headset().ok().flatten().map(Some).ok_or(e))? {
+        if g.live.is_none() || g.battery != audio::Battery::Off {
+            return Ok(Some(g));
+        }
+        let other = audio::headset().ok().flatten();
+        let other = other.filter(|h| h.usb != g.usb && !matches!(h.battery, audio::Battery::Off));
+        return Ok(Some(other.unwrap_or(g)));
+    }
+    audio::headset()
+}
+
+/// A connected Bluetooth headset, with the battery UPower has for it. That battery is taken
+/// out of the list, or it would show twice.
+#[cfg(target_os = "linux")]
+fn bluetooth_headset(batteries: &mut Vec<audio::PowerDevice>) -> Option<audio::Headset> {
+    let s = sound::snapshot(None).ok()?.sound?;
+    let battery = batteries.iter().position(|b| Some(&b.serial) == s.address.as_ref()).map(|i| batteries.remove(i));
+    Some(bluetooth_entry(s.name, battery))
+}
+
+#[cfg(target_os = "linux")]
+fn bluetooth_entry(name: String, battery: Option<audio::PowerDevice>) -> audio::Headset {
+    let battery = battery.map_or(audio::Battery::Absent, |b| {
+        let level = b.level.strip_suffix('%').and_then(|l| l.parse().ok());
+        match level {
+            _ if b.charging => audio::Battery::Charging(level),
+            Some(n) => audio::Battery::Level(n),
+            None => audio::Battery::Unknown,
+        }
+    });
+    audio::Headset { name, battery, ..Default::default() }
+}
+
+// ------------------------------------------------------------------ sound
+
+/// The preset for right now: the one of the first listed program that is playing, else the
+/// chosen one. A preset that no longer exists is flat.
+#[cfg(target_os = "linux")]
+pub fn active_preset<'a>(s: &'a Settings, playing: &[String]) -> &'a str {
+    s.eq_apps.iter().find(|(app, _)| playing.contains(app)).map_or(&s.eq_preset, |(_, preset)| preset)
+}
+
+#[cfg(target_os = "linux")]
+pub fn preset_gains(s: &Settings, name: &str) -> sound::Gains {
+    let custom = s.eq_custom.iter().find(|p| p.name == name).map(|p| p.gains);
+    custom.or_else(|| sound::PRESETS.iter().find(|(n, _)| *n == name).map(|(_, g)| *g)).unwrap_or_default()
+}
+
+/// A name no preset has yet: "Custom", "Custom 2", …
+#[cfg(target_os = "linux")]
+pub fn free_preset_name(s: &Settings, wanted: &str) -> String {
+    let taken = |n: &str| sound::PRESETS.iter().any(|(p, _)| *p == n) || s.eq_custom.iter().any(|p| p.name == n);
+    let base = if wanted.trim().is_empty() { "Custom" } else { wanted.trim() };
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap()
+}
+
+/// Changing the user's own preset edits it; changing a built-in one starts a copy.
+#[cfg(target_os = "linux")]
+pub fn edit_preset(s: &mut Settings, gains: sound::Gains) {
+    match s.eq_custom.iter_mut().find(|p| p.name == s.eq_preset) {
+        Some(p) => p.gains = gains,
+        None => {
+            let name = free_preset_name(s, "Custom");
+            s.eq_custom.push(Preset { name: name.clone(), gains });
+            s.eq_preset = name;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sound_worker(st: Shared, ctx: Context, rx: &Receiver<sound::Cmd>) {
+    let mut equalizer = sound::Equalizer::default();
+    let problem = sound::eq_problem();
+    let mut preview = None;
+    loop {
+        let (settings, usb) = {
+            let s = lock_state(&st);
+            let on = s.headset.ok().filter(|h| h.battery != audio::Battery::Off);
+            (s.settings.clone(), on.or(s.headset.ok()).and_then(|h| h.usb))
+        };
+        // no pactl, or PipeWire is restarting: no sound controls, and nothing to equalize
+        let snap = sound::snapshot(usb).unwrap_or_default();
+        let gains = preview.unwrap_or_else(|| preset_gains(&settings, active_preset(&settings, &snap.playing)));
+        let want = snap.sound.as_ref().filter(|_| settings.eq_on && problem.is_none()).map(|s| (s.out.id.as_str(), s.name.as_str(), gains));
+        let eq_error = match equalizer.apply(want, snap.eq_loaded) {
+            Err(e) => Some(format!("{e:#}")),
+            Ok(()) => problem.clone().filter(|_| settings.eq_on),
+        };
+        let changed = {
+            let mut s = lock_state(&st);
+            let changed = s.sound != snap.sound || s.playing != snap.playing || s.eq_error != eq_error;
+            s.sound = snap.sound.clone();
+            s.playing = snap.playing;
+            s.eq_error = eq_error;
+            changed
+        };
+        if changed {
+            ctx.request_repaint();
+        }
+
+        let first = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(cmd) => cmd,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        // a dragged equalizer slider sends many; only the last one matters
+        for cmd in std::iter::once(first).chain(rx.try_iter()) {
+            match cmd {
+                sound::Cmd::Preview(g) => preview = Some(g),
+                sound::Cmd::Refresh => preview = None,
+                cmd => match &snap.sound {
+                    Some(s) => {
+                        if let Err(e) = sound::run(&cmd, s) {
+                            toast(&st, &ctx, format!("Headset sound: {e:#}"), true);
+                        }
+                    }
+                    None => not_connected(&st, &ctx, "Headset"),
+                },
+            }
+        }
+    }
 }
 
 /// The (flag, value, name) commands to re-send to a headset that just came back: only values
@@ -1989,25 +2224,78 @@ mod tests {
     #[test]
     fn battery_warn_notifies_once_at_15_and_rearms_above_20_or_on_charging() {
         use audio::Battery::*;
+        use Warned::*;
         // at or below 15% and not warned yet: notify and remember
-        assert_eq!(battery_warn(&Level(10), false), (true, true));
-        assert_eq!(battery_warn(&Level(15), false), (true, true));
+        assert_eq!(battery_warn(&Level(10), No), (Some(Low), Low));
+        assert_eq!(battery_warn(&Level(15), No), (Some(Low), Low));
         // already warned: no repeat notification
-        assert_eq!(battery_warn(&Level(10), true), (false, true));
+        assert_eq!(battery_warn(&Level(10), Low), (None, Low));
         // 16-20% is the hysteresis band: no notify, no re-arm
-        assert_eq!(battery_warn(&Level(17), true), (false, true));
-        assert_eq!(battery_warn(&Level(20), true), (false, true));
+        assert_eq!(battery_warn(&Level(17), Low), (None, Low));
+        assert_eq!(battery_warn(&Level(20), Low), (None, Low));
         // above 20% re-arms the warning
-        assert_eq!(battery_warn(&Level(21), true), (false, false));
+        assert_eq!(battery_warn(&Level(21), Critical), (None, No));
         // charging re-arms too
-        assert_eq!(battery_warn(&Charging(None), true), (false, false));
-        assert_eq!(battery_warn(&Charging(Some(80)), false), (false, false));
+        assert_eq!(battery_warn(&Charging(None), Low), (None, No));
+        assert_eq!(battery_warn(&Charging(Some(80)), No), (None, No));
         // anything else leaves the flag alone
-        assert_eq!(battery_warn(&Off, true), (false, true));
+        assert_eq!(battery_warn(&Off, Low), (None, Low));
         // an unknown level never notifies, but a real 0% still warns
-        assert_eq!(battery_warn(&Unknown, false), (false, false));
-        assert_eq!(battery_warn(&Level(0), false), (true, true));
-        assert_eq!(battery_warn(&Off, false), (false, false));
+        assert_eq!(battery_warn(&Unknown, No), (None, No));
+        assert_eq!(battery_warn(&Level(0), No), (Some(Critical), Critical));
+        assert_eq!(battery_warn(&Off, No), (None, No));
+        // the second warning at 5%, once, and going back up a little doesn't repeat the first
+        assert_eq!(battery_warn(&Level(5), Low), (Some(Critical), Critical));
+        assert_eq!(battery_warn(&Level(4), Critical), (None, Critical));
+        assert_eq!(battery_warn(&Level(9), Critical), (None, Critical));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_playing_game_picks_its_preset() {
+        let mut s = Settings { eq_preset: "FPS".into(), ..Default::default() };
+        s.eq_apps.insert("java".into(), "MOBA".into());
+        assert_eq!(active_preset(&s, &["Vivaldi".into()]), "FPS");
+        assert_eq!(active_preset(&s, &["Vivaldi".into(), "java".into()]), "MOBA");
+        // a deleted preset is flat, not a crash
+        assert_eq!(preset_gains(&s, "gone"), [0.0; 10]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn built_in_presets_are_copied_and_own_ones_edited() {
+        let mut s = Settings { eq_preset: "FPS".into(), ..Default::default() };
+        edit_preset(&mut s, [1.0; 10]);
+        edit_preset(&mut s, [2.0; 10]);
+        assert_eq!((s.eq_preset.as_str(), s.eq_custom.len()), ("Custom", 1));
+        assert_eq!(preset_gains(&s, "Custom"), [2.0; 10]);
+        // starting from a built-in again doesn't overwrite the first copy
+        s.eq_preset = "Flat".into();
+        edit_preset(&mut s, [3.0; 10]);
+        assert_eq!(s.eq_preset, "Custom 2");
+        assert_eq!(preset_gains(&s, "Custom"), [2.0; 10]);
+        assert_eq!(free_preset_name(&s, " FPS "), "FPS 2");
+    }
+
+    #[test]
+    fn equalizer_settings_survive_a_round_trip_and_odd_gains_are_tamed() {
+        let p = Preset { name: "Mine".into(), gains: [99.0, -99.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+        let s = Settings { eq_on: true, eq_custom: vec![p], ..Default::default() };
+        let serde_json::Value::Object(map) = serde_json::to_value(&s).unwrap() else { panic!() };
+        let (back, dropped) = Settings::parse_fields(map);
+        assert!(back.eq_on && !dropped);
+        assert_eq!(back.eq_custom[0].gains[..3], [12.0, -12.0, 1.5]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bluetooth_headset_shows_the_battery_upower_has() {
+        let b = |level: &str, charging| audio::PowerDevice { name: "x".into(), level: level.into(), charging, serial: "AA".into() };
+        let got = |b| bluetooth_entry("Buds".into(), b).battery;
+        assert_eq!(got(Some(b("70%", false))), audio::Battery::Level(70));
+        assert_eq!(got(Some(b("70%", true))), audio::Battery::Charging(Some(70)));
+        assert_eq!(got(Some(b("low", false))), audio::Battery::Unknown);
+        assert_eq!(got(None), audio::Battery::Absent);
     }
 
     #[test]
@@ -2128,7 +2416,7 @@ mod tests {
         let t = Instant::now();
         match recv_tick(&rx, next_poll, t) {
             Tick::Command(HeadsetCmd::Sidetone(seq, v)) => assert_eq!((seq, v), (7, 42)),
-            Tick::Command(HeadsetCmd::Idle(_, _)) => panic!("wrong command variant"),
+            Tick::Command(_) => panic!("wrong command variant"),
             Tick::Poll => panic!("a queued command must not trigger a poll"),
             Tick::Disconnected => panic!("the sender is alive"),
         }
@@ -2197,7 +2485,7 @@ mod tests {
             battery: audio::Battery::Level(80),
             sidetone: true,
             inactive_time: true,
-            mic_muted: None,
+            ..Default::default()
         };
         let off = audio::Headset { battery: audio::Battery::Off, ..on.clone() };
         // startup with a headset counts as coming back
@@ -2957,12 +3245,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-fields-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
-        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x"}"#;
+        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x","eq_on":1,"eq_preset":5,"eq_custom":5,"eq_apps":5}"#;
         std::fs::write(&p, bad).unwrap();
         let s = Settings::load_from(&p);
         assert!(s == Settings::default(), "no good field is left, so all defaults");
         // this file names every field; a new Settings field must also join load_from's field! list
-        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), 8);
+        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), 12);
         assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), bad);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3236,6 +3524,7 @@ mod prop_tests {
                     lcd_angle,
                     sidetone,
                     idle_minutes,
+                    ..Default::default()
                 },
             )
     }

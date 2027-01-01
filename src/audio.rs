@@ -43,18 +43,28 @@ fn run(cmd: &str, args: &[&str]) -> Result<String> {
 
 // ---------------------------------------------------------------- headset
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Battery {
     Level(u8),
     Charging(Option<u8>),
     Off,
     /// available but no usable level (headsetcontrol's -1, missing, or out of range)
+    #[default]
     Unknown,
     /// the headset has no battery to report (wired, or no battery support in headsetcontrol)
     Absent,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// What a headset says its settings are right now. Only the G535 can be asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Live {
+    /// 0-100
+    pub sidetone: Option<u8>,
+    /// minutes, 0 = never
+    pub idle: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Headset {
     pub name: String,
     pub battery: Battery,
@@ -64,6 +74,10 @@ pub struct Headset {
     /// `None` means this poll did not read 0 or 1 (other headsets, a missed
     /// read, or a reply that is not a mute flag). The card stays quiet then.
     pub mic_muted: Option<bool>,
+    /// USB vendor and product id, to find its sound device
+    pub usb: Option<(u16, u16)>,
+    /// set = the headset keeps its own settings and can be asked for them
+    pub live: Option<Live>,
 }
 
 pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
@@ -89,6 +103,7 @@ pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
         Some("BATTERY_CHARGING") => Battery::Charging(level),
         _ => Battery::Off,
     };
+    let usb_id = |k: &str| u16::from_str_radix(d[k].as_str()?.strip_prefix("0x")?, 16).ok();
     Ok(Some(Headset {
         // "product" is an empty string when the receiver has no USB product name
         name: [&d["product"], &d["device"]]
@@ -103,6 +118,8 @@ pub fn parse_headset(json: &str) -> Result<Option<Headset>> {
         // HeadsetControl reads property 0xa6 and drops it. The worker fills this
         // from its own GET when the name is an HS80 MAX.
         mic_muted: None,
+        usb: usb_id("id_vendor").zip(usb_id("id_product")),
+        live: None,
     }))
 }
 
