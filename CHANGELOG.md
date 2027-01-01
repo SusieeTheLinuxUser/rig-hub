@@ -10,6 +10,16 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Added
 
+- Logitech G535 (Linux): Rig Hub talks to it directly, so HeadsetControl isn't needed. It shows
+  the sidetone and auto-off the headset really has, offers only the timer steps it knows, and uses
+  a separate battery curve while charging. Not tested on a real one yet.
+- Headset page (Linux): volume, mute, microphone level, and a 10-band equalizer with six presets,
+  your own presets, bass and treble sliders, and a preset per game. It needs PipeWire with
+  WirePlumber 0.5 or newer, and stops when Rig Hub does.
+- Bluetooth headsets (Linux) get the Headset page too: battery, volume, equalizer and the codec.
+- "Start with the computer" in Settings (Linux), and `--tray` to start without a window.
+- A second battery warning at 5%.
+- "Check for updates" in Settings. Rig Hub also looks once a day now, not only when it starts.
 - Keyboard page (Linux): which keyboards are connected, how, and their battery where Linux
   reports one. On KDE Plasma 6 (Wayland) it can also give Caps Lock, left Alt and Windows,
   and the Menu key another job. One button puts every key back to normal. The change is a
@@ -34,6 +44,9 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Fixed
 
+- The "No headset found" help shows the right command for your distro. The old apt line never
+  worked: Debian and Ubuntu don't package HeadsetControl. With HeadsetControl installed it no
+  longer tells you to install it.
 - Typing a number past every label into a slider's box (a long paste, or one so big it
   parses to infinity) no longer selects the slider's minimum and sends it to the device
   (lowest DPI, or brightness 0 = a black LCD). The typed number is clamped into the
