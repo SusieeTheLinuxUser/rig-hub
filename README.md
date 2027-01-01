@@ -25,12 +25,12 @@ irm https://raw.githubusercontent.com/SusieeTheLinuxUser/rig-hub/main/install.ps
 
 | | |
 |---|---|
-| 🖱 **Mouse** | Picture of *your* mouse: click a button to remap it (other buttons, DPI/profile actions, any key). Edit DPI stages, switch profiles. Pop-up when you change DPI with the mouse's own buttons. |
+| 🖱 **Mouse** | Picture of *your* mouse: click a button to change what it does (other clicks, DPI/profile actions, any key). Edit DPI stages, switch profiles. Nothing changes until you press Save, and a change that could leave you unable to click undoes itself after 15 seconds. Pop-up when you change DPI with the mouse's own buttons. |
 | ⌨ **Keyboard** | Which keyboards are connected, how (USB, receiver, Bluetooth), and their battery where Linux reports one. Give Caps Lock, left Alt/Windows or the Menu key another job, e.g. Caps Lock → Escape, and undo it all with one click. |
 | ❄ **Cooler** | Liquid, CPU, pump and fan readouts. Put any image or GIF on the LCD, rotate it to any angle (handy for upside-down mounts), set brightness. |
 | 🎧 **Headset** | Battery level, sidetone, auto power-off. Warnings at 15% and 5%. On Linux also volume, mic level, Bluetooth codec, and a 10-band equalizer with presets, your own ones, and one per game. |
 | 🎤 **Mic** | Mute (in sync with the hardware button), gain, monitoring, headphone volume. |
-| 📌 **Tray** | Batteries (headset, plus anything UPower sees: UPS, wireless mice, controllers), temps, pump/fan speeds and current DPI in the tray menu. Closing the window keeps it there. |
+| 📌 **Tray** | Batteries and what is charging (headset, plus anything UPower sees: UPS, wireless mice, controllers) in the tray menu. Add temps, pump/fan speeds and current DPI in Settings. Closing the window keeps it there. |
 | 🧩 **KDE widget** | The same at a glance in your Plasma panel: add "Rig Hub" from Add Widgets (Plasma 6). Rig Hub installs it on KDE and keeps it updated along with the app. Needs Rig Hub running. |
 | 🎨 **Themes** | Midnight, Daylight, Catppuccin Mocha, Nord, Dracula, Gruvbox. |
 
@@ -38,7 +38,7 @@ irm https://raw.githubusercontent.com/SusieeTheLinuxUser/rig-hub/main/install.ps
 
 Rig Hub stands on the shoulders of existing open-source drivers, so it supports what they support:
 
-- **Mice**: anything [libratbag](https://github.com/libratbag/libratbag) supports (most Logitech G, Steelseries, Roccat, …). Live DPI pop-ups: Logitech HID++ mice. Needs `ratbagd` running. The mouse picture comes from [Piper](https://github.com/libratbag/piper) if installed.
+- **Mice**: anything [libratbag](https://github.com/libratbag/libratbag) supports (most Logitech G, Steelseries, Roccat, …). Live DPI pop-ups: Logitech HID++ mice. Needs `ratbagd` running. The mouse pictures come from [Piper](https://github.com/libratbag/piper); a mouse without one gets a list.
 - **Keyboards**: any, for the status. Changing keys needs KDE Plasma 6 on Wayland with KDE Frameworks 6.11 or newer: Rig Hub switches on key options KDE already has, so there is no root, driver or background service, and your keys keep working without Rig Hub. Many games read the keys directly and ignore changes. RGB lighting stays out of scope; [OpenRGB](https://openrgb.org) does that well.
 - **Coolers**: NZXT Kraken Z, Kraken Elite 2024, Kraken Plus 2024. Kraken 2023 and 2023 Elite are included but untested; on a Kraken 2023, screen uploads are refused if its firmware is 2.x or can't be read. LCD protocol ported from [liquidctl](https://github.com/liquidctl/liquidctl).
 - **Headsets**: anything [HeadsetControl](https://github.com/Sapd/HeadsetControl) supports (Corsair, Logitech, SteelSeries, HyperX, …). On Linux the Logitech G535 works without it, and Bluetooth headsets get battery, volume, codec and the equalizer.
@@ -66,4 +66,4 @@ cargo build --release
 
 ## License
 
-GPL-3.0-or-later, see [LICENSE](LICENSE) (the Kraken LCD code is derived from liquidctl). Mouse artwork is loaded at runtime from your Piper install.
+GPL-3.0-or-later, see [LICENSE](LICENSE) (the Kraken LCD code is derived from liquidctl). The mouse pictures are from Piper, see [assets/mice](assets/mice/README.md).

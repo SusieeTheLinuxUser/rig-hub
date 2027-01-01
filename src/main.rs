@@ -5,6 +5,7 @@
 mod audio;
 #[cfg(target_os = "linux")]
 mod autostart;
+#[cfg(target_os = "linux")]
 mod diagram;
 #[cfg(target_os = "linux")]
 mod g535;
@@ -14,6 +15,8 @@ mod kraken;
 mod keyboard;
 #[cfg(target_os = "linux")]
 mod mouse;
+#[cfg(target_os = "linux")]
+mod mouse_ui;
 #[cfg(target_os = "linux")]
 mod sound;
 mod theme;
@@ -73,17 +76,6 @@ fn icon_rgba(size: u32) -> Vec<u8> {
             [c.red(), c.green(), c.blue(), c.alpha()]
         })
         .collect()
-}
-
-/// After this many `gresource` timeouts in a row, stop retrying until the window reopens.
-const ARTWORK_TIMEOUT_LIMIT: u8 = 3;
-
-fn artwork_timeouts_exhausted(timeouts: u8) -> bool {
-    timeouts >= ARTWORK_TIMEOUT_LIMIT
-}
-
-fn artwork_attempt_changed(previous: Option<&str>, model: &str) -> bool {
-    previous != Some(model)
 }
 
 /// Use the desktop's own sans font when fontconfig can tell us which one it is.
@@ -269,11 +261,12 @@ enum TrayMsg {
 struct Tray {
     _icon: tray_icon::TrayIcon,
     menu: Menu,
-    /// greyed-out status rows at the top of the menu, one per `status_rows` entry
+    /// greyed-out status rows at the top of the menu, one per `shown_rows` entry
     rows: Vec<MenuItem>,
     show: MenuItem,
     bug: MenuItem,
     quit: MenuItem,
+    /// the status file's last content, "" before the first
     last: String,
 }
 
@@ -310,14 +303,14 @@ impl Tray {
     }
 
     fn refresh(&mut self, st: &State) {
-        let rows = status_rows(st);
+        let rows = shown_rows(st);
         let all = rows.iter().map(|(l, v)| format!("{l}  {v}")).collect::<Vec<_>>();
-        let joined = all.join("\n");
-        if joined == self.last {
+        let status = status_json(st, &rows);
+        if status == self.last {
             return;
         }
         if self.rows.len() != rows.len() {
-            // a battery came or went
+            // a battery came or went, or the user switched a row
             for item in self.rows.drain(..) {
                 let _ = self.menu.remove(&item);
             }
@@ -330,44 +323,72 @@ impl Tray {
         for (item, text) in self.rows.iter().zip(&all) {
             item.set_text(text);
         }
-        let _ = self._icon.set_tooltip(Some(&joined));
+        let _ = self._icon.set_tooltip(Some(if all.is_empty() { "Rig Hub".into() } else { all.join("\n") }));
         // on a failed write keep `last` stale, so the next refresh tries again
-        if write_status(st, &rows) {
-            self.last = joined;
+        if write_status(&status) {
+            self.last = status;
         }
     }
 }
 
-/// (label, value) for everything worth a glance: the tray menu and the KDE widget both show these.
-fn status_rows(st: &State) -> Vec<(String, String)> {
-    let mut rows = vec![(
-        "🎧 Headset".to_string(),
-        match &st.headset {
-            Dev::Ok(h) => match &h.battery {
-                audio::Battery::Level(p) => format!("{p}%"),
-                audio::Battery::Charging(Some(p)) => format!("{p}% ⚡"),
-                audio::Battery::Charging(None) => "charging ⚡".into(),
-                audio::Battery::Off => "off".into(),
-                audio::Battery::Unknown => "unknown".into(),
-                audio::Battery::Absent => "connected".into(),
-            },
-            // still looking, or headsetcontrol found nothing: not "off"
-            // ("off" is a receiver that answered for a headset that did not)
-            _ => "–".into(),
+/// One reading worth a glance, for the tray menu and the KDE widget.
+struct StatusRow {
+    /// what Settings remembers the user's choice by
+    key: String,
+    label: String,
+    value: String,
+    /// batteries are shown unless switched off, everything else only when switched on
+    battery: bool,
+}
+
+impl StatusRow {
+    fn is_on(&self, s: &Settings) -> bool {
+        s.tray_rows.get(&self.key).copied().unwrap_or(self.battery)
+    }
+}
+
+/// Every reading there is, shown or not.
+fn status_rows(st: &State) -> Vec<StatusRow> {
+    let row = |key: &str, label: &str, value: String, battery| StatusRow { key: key.into(), label: label.into(), value, battery };
+    let headset = match &st.headset {
+        Dev::Ok(h) => match &h.battery {
+            audio::Battery::Level(p) => format!("{p}%"),
+            audio::Battery::Charging(Some(p)) => format!("{p}% ⚡"),
+            audio::Battery::Charging(None) => "charging ⚡".into(),
+            audio::Battery::Off => "off".into(),
+            audio::Battery::Unknown => "unknown".into(),
+            audio::Battery::Absent => "no battery".into(),
         },
-    )];
+        // still looking, or headsetcontrol found nothing: not "off"
+        // ("off" is a receiver that answered for a headset that did not)
+        _ => "–".into(),
+    };
+    let mut rows = vec![row("headset", "🎧 Headset", headset, true)];
     for b in &st.batteries {
-        rows.push((format!("🔋 {}", b.name), format!("{}{}", b.level, if b.charging { " ⚡" } else { "" })));
+        let value = format!("{}{}", b.level, if b.charging { " ⚡" } else { "" });
+        // two controllers of one model have the same name, but not the same serial
+        let id = if b.serial.is_empty() { &b.name } else { &b.serial };
+        rows.push(row(&format!("battery:{id}"), &format!("🔋 {}", b.name), value, true));
     }
     let status = st.liquid.as_ref();
     let or_dash = |v: Option<String>| v.unwrap_or_else(|| "–".into());
     // an unreadable hwmon file is unknown ("–"), not a fake 0.0 °C / 0 rpm
-    rows.push(("💧 Liquid".into(), or_dash(status.and_then(|s| s.liquid_c).map(|t| format!("{t:.1} °C")))));
-    rows.push(("🌡 CPU".into(), or_dash(st.cpu_c.map(|c| format!("{c:.0} °C")))));
-    rows.push(("🌀 Pump".into(), or_dash(status.and_then(|s| s.pump_rpm).map(|r| format!("{r} rpm")))));
-    rows.push(("🌀 Fans".into(), or_dash(status.and_then(|s| s.fan_rpm).map(|r| format!("{r} rpm")))));
-    rows.push(("🖱 Mouse".into(), or_dash(current_dpi(st).map(|d| format!("{d} DPI")))));
+    rows.push(row("liquid", "💧 Liquid", or_dash(status.and_then(|s| s.liquid_c).map(|t| format!("{t:.1} °C"))), false));
+    rows.push(row("cpu", "🌡 CPU", or_dash(st.cpu_c.map(|c| format!("{c:.0} °C"))), false));
+    rows.push(row("pump", "🌀 Pump", or_dash(status.and_then(|s| s.pump_rpm).map(|r| format!("{r} rpm"))), false));
+    rows.push(row("fans", "🌀 Fans", or_dash(status.and_then(|s| s.fan_rpm).map(|r| format!("{r} rpm"))), false));
+    rows.push(row("mouse", "🖱 Mouse", or_dash(current_dpi(st).map(|d| format!("{d} DPI"))), false));
     rows
+}
+
+/// (label, value) of the rows to show. A headset that isn't there or has no battery is left out.
+fn shown_rows(st: &State) -> Vec<(String, String)> {
+    let no_battery = st.headset.ok().is_none_or(|h| h.battery == audio::Battery::Absent);
+    status_rows(st)
+        .into_iter()
+        .filter(|r| r.is_on(&st.settings) && !(r.key == "headset" && no_battery))
+        .map(|r| (r.label, r.value))
+        .collect()
 }
 
 /// Somewhere only this user can write, never a shared /tmp where another user could plant files
@@ -452,7 +473,7 @@ fn status_path() -> Option<PathBuf> {
     Some(private_dir()?.join("rig-hub-status.json"))
 }
 
-fn write_status(st: &State, rows: &[(String, String)]) -> bool {
+fn status_json(st: &State, rows: &[(String, String)]) -> String {
     let panel = match st.headset.ok().map(|h| &h.battery) {
         Some(audio::Battery::Level(p)) => format!("{p}%"),
         Some(audio::Battery::Charging(Some(p))) => format!("{p}% ⚡"),
@@ -460,9 +481,13 @@ fn write_status(st: &State, rows: &[(String, String)]) -> bool {
         Some(audio::Battery::Unknown) => "unknown".to_string(),
         _ => String::new(),
     };
+    serde_json::json!({ "panel": panel, "rows": rows }).to_string()
+}
+
+fn write_status(body: &str) -> bool {
     // nowhere to write yet: false, so the next refresh tries again
     let Some(path) = status_path() else { return false };
-    write_atomic(&path, serde_json::json!({ "panel": panel, "rows": rows }).to_string(), false)
+    write_atomic(&path, body, false)
 }
 
 /// Write then rename, so readers (the widget, Plasma) never see half a file. `durable`
@@ -593,6 +618,57 @@ fn loading(ui: &mut Ui, p: &Palette) {
     });
 }
 
+/// A box in the middle of the window; nothing else can be clicked while it is there.
+#[cfg(target_os = "linux")]
+fn modal(ctx: &egui::Context, p: &Palette, id: &str, title: &str, add: impl FnOnce(&mut Ui)) {
+    let frame = Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.border)).corner_radius(16).inner_margin(24);
+    egui::Modal::new(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.label(RichText::new(title).font(bold(20.0)));
+        ui.add_space(6.0);
+        add(ui);
+    });
+}
+
+#[cfg(target_os = "linux")]
+enum Bar {
+    Nothing,
+    Save,
+    Discard,
+}
+
+/// Floats at the bottom while a page has edits the device doesn't have. `problem` = why it
+/// can't be saved like this.
+#[cfg(target_os = "linux")]
+fn save_bar(ui: &mut Ui, p: &Palette, text: &str, problem: Option<&str>, busy: bool) -> Bar {
+    ui.add_space(80.0); // so the end of the page can be scrolled out from under it
+    let mut out = Bar::Nothing;
+    egui::Area::new(egui::Id::unique("save-bar")).anchor(Align2::CENTER_BOTTOM, vec2(112.0, -18.0)).show(ui.ctx(), |ui| {
+        Frame::new()
+            .fill(p.surface2)
+            .stroke(Stroke::new(1.5, if problem.is_some() { p.bad } else { p.accent }))
+            .corner_radius(14)
+            .inner_margin(egui::Margin::symmetric(18, 12))
+            .shadow(egui::Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(90) })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(problem.unwrap_or(text)).color(if problem.is_some() { p.bad } else { p.text }));
+                    ui.add_space(10.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if ui.button("Throw away").clicked() {
+                            out = Bar::Discard;
+                        }
+                        let save = egui::Button::new(RichText::new(if busy { "Saving…" } else { "Save" }).font(bold(14.0)).color(theme::on(p.accent))).fill(p.accent);
+                        if ui.add_enabled(problem.is_none(), save).clicked() {
+                            out = Bar::Save;
+                        }
+                    });
+                });
+            });
+    });
+    out
+}
+
 /// iOS-style switch.
 fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, hint: &str) -> bool {
     let mut changed = false;
@@ -639,7 +715,7 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
     let seen_id = id.with("seen");
     let frame = ui.ctx().cumulative_frame_nr();
     let last_frame = ui.data(|d| d.get_temp::<u64>(seen_id));
-    // a slow frame (artwork retry) is still this slider: keep the pending edit.
+    // a slow frame is still this slider: keep the pending edit.
     // drop it only when this slider skipped a frame (page, mouse, or profile gone)
     let skipped = last_frame.is_some_and(|f| frame > f + 1);
     if stored.is_some_and(|x| !range.contains(&x)) || (due_now.is_some() && skipped) {
@@ -943,20 +1019,8 @@ struct App {
     logo: TextureHandle,
     tray: Option<Tray>,
     tray_rx: Receiver<TrayMsg>,
-    diagram: Option<(String, Option<diagram::Diagram>)>, // (model, artwork)
-    /// a gresource timeout is retried after this, instead of caching "no picture"
-    diagram_retry_at: Option<Instant>,
-    /// timeouts in a row for the current mouse model; after three, stop until the window reopens
-    diagram_timeouts: u8,
-    /// true after those timeouts, so the page does not claim Piper is missing
-    diagram_gave_up: bool,
-    /// model those timeout counts belong to; `diagram` is cleared on a timeout, so it
-    /// cannot be the only record of which mouse the retries were for
-    diagram_attempt_model: Option<String>,
-    selected: Option<usize>,
-    /// a key recording in progress, bound to the (profile index, button index) where it
-    /// started — a HID++ profile change meanwhile must not retarget it
-    capture: Option<(u32, usize)>,
+    #[cfg(target_os = "linux")]
+    mouse: mouse_ui::Panel,
     preview: Option<(PathBuf, f32, Option<TextureHandle>)>,
     /// decoded + downscaled once per file version (path + mtime); only the rotation re-runs
     /// when the angle changes
@@ -1017,13 +1081,8 @@ impl App {
             save_failed: false,
             logo: load_logo(ctx),
             tray_rx,
-            diagram: None,
-            diagram_retry_at: None,
-            diagram_timeouts: 0,
-            diagram_gave_up: false,
-            diagram_attempt_model: None,
-            selected: None,
-            capture: None,
+            #[cfg(target_os = "linux")]
+            mouse: Default::default(),
             preview: None,
             preview_base: None,
             draft_angle: None,
@@ -1046,11 +1105,7 @@ impl App {
         setup_fonts(ctx);
         theme::apply(ctx, &theme::by_name(&self.theme));
         self.logo = load_logo(ctx);
-        self.diagram = None;
-        self.diagram_retry_at = None;
-        self.diagram_timeouts = 0;
-        self.diagram_gave_up = false;
-        self.diagram_attempt_model = None;
+        self.mouse.new_window();
         self.preview = None;
         self.preview_base = None;
         self.repaint.set(ctx);
@@ -1061,6 +1116,26 @@ impl App {
         // read the setting first: the host check below must not run under the State lock
         let wanted = lock_state(&self.st).settings.close_to_tray;
         hide_in_tray(wanted, self.tray.is_some(), tray_host_running)
+    }
+
+    /// Quitting before a risky mouse change was kept: take it back now, nobody will later.
+    #[cfg(target_os = "linux")]
+    fn end_trial(&self) {
+        // just sent: the worker may still be writing it, and the trial only starts after that
+        let just_sent = self.mouse.risky_sent.is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+        if lock_state(&self.st).mouse_trial.is_none() && !just_sent {
+            return;
+        }
+        const LIMIT: Duration = Duration::from_secs(10);
+        let start = Instant::now();
+        let (tx, done) = std::sync::mpsc::channel();
+        let _ = self.w.mouse.send(workers::MouseCmd::Undo);
+        let _ = self.w.mouse.send(workers::MouseCmd::Done(tx));
+        let _ = done.recv_timeout(LIMIT);
+        // the first try failed: the worker tries again by itself
+        while lock_state(&self.st).mouse_trial.is_some() && start.elapsed() < LIMIT {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Handles a tray message; true means "show the window".
@@ -1079,6 +1154,8 @@ impl App {
             // guaranteed exclusive access, Windows has no guard) may have saved meanwhile
             // and an unconditional save would revert its newer settings
             save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
+            #[cfg(target_os = "linux")]
+            self.end_trial();
             std::process::exit(0);
         }
         id.as_ref() == t.map(|t| t.show.id())
@@ -1341,7 +1418,7 @@ impl eframe::App for App {
                     Page::Overview => self.overview(ui, &p, &mut st),
                     Page::Cooler => self.cooler(ui, &p, &mut st),
                     #[cfg(target_os = "linux")]
-                    Page::Mouse => self.mouse(ui, &p, &mut st),
+                    Page::Mouse => self.mouse.show(ui, &p, &mut st, &self.w.mouse),
                     #[cfg(not(target_os = "linux"))]
                     Page::Mouse => missing(ui, &p, "Linux only for now", "Mouse support uses libratbag, which is Linux-only.", &[]),
                     #[cfg(target_os = "linux")]
@@ -1361,6 +1438,8 @@ impl eframe::App for App {
             let _ = self.w.sound.send((String::new(), sound::Cmd::Refresh));
         }
 
+        #[cfg(target_os = "linux")]
+        mouse_ui::trial(&ctx, &p, &st, &self.w.mouse);
         toasts(&ctx, &p, &mut st);
 
         // Saved after the State lock is released: the durable save waits on the disk.
@@ -1369,10 +1448,10 @@ impl eframe::App for App {
         set_slider_flush(&ctx, false);
         if let Some(page) = self.pending_page.take() {
             self.page = page;
-            self.capture = None;
             // The desktop has its own autostart page, so look again.
             #[cfg(target_os = "linux")]
             {
+                self.mouse.stop_recording();
                 self.autostart = None;
             }
         }
@@ -1492,10 +1571,14 @@ impl App {
         let keyboard_dot = keyboard_dot(st, p);
         #[cfg(not(target_os = "linux"))]
         let keyboard_dot = mouse_dot;
+        #[cfg(target_os = "linux")]
+        let mouse_name = if self.mouse.unsaved() { "Mouse · edited" } else { "Mouse" };
+        #[cfg(not(target_os = "linux"))]
+        let mouse_name = "Mouse";
         let items = [
             (Page::Overview, "🏠", "Overview", None),
             (Page::Cooler, "❄", "Cooler", Some(dot(&st.cooler, p))),
-            (Page::Mouse, "🖱", "Mouse", Some(mouse_dot)),
+            (Page::Mouse, "🖱", mouse_name, Some(mouse_dot)),
             (Page::Keyboard, "⌨", "Keyboard", Some(keyboard_dot)),
             (Page::Headset, "🎧", "Headset", Some(dot(&st.headset, p))),
             (Page::Mic, "🎤", "Microphone", Some(dot(&st.mic, p))),
@@ -1801,42 +1884,8 @@ impl App {
         #[cfg(target_os = "linux")]
         if self.page == Page::Mouse {
             let model = lock_state(&self.st).mouse.ok().map(|m| m.model.clone());
-            if let Some(model) = model
-                && self.diagram.as_ref().is_none_or(|d| d.0 != model)
-            {
-                if artwork_attempt_changed(self.diagram_attempt_model.as_deref(), &model) {
-                    self.diagram_timeouts = 0;
-                    self.diagram_gave_up = false;
-                    self.diagram_retry_at = None;
-                    self.diagram_attempt_model = Some(model.clone());
-                }
-                if !self.diagram_gave_up && self.diagram_retry_at.is_none_or(|t| Instant::now() >= t) {
-                    match diagram::piper_artwork(&model) {
-                        diagram::Artwork::Svg(svg) => {
-                            self.diagram = Some((model, diagram::Diagram::new(&svg)));
-                            self.diagram_retry_at = None;
-                            self.diagram_timeouts = 0;
-                            self.diagram_gave_up = false;
-                        }
-                        diagram::Artwork::Missing => {
-                            self.diagram = Some((model, None));
-                            self.diagram_retry_at = None;
-                            self.diagram_timeouts = 0;
-                            self.diagram_gave_up = false;
-                        }
-                        diagram::Artwork::Timeout => {
-                            self.diagram_timeouts = self.diagram_timeouts.saturating_add(1);
-                            if artwork_timeouts_exhausted(self.diagram_timeouts) {
-                                self.diagram = Some((model, None));
-                                self.diagram_retry_at = None;
-                                self.diagram_gave_up = true;
-                            } else {
-                                self.diagram = None;
-                                self.diagram_retry_at = Some(Instant::now() + Duration::from_secs(2));
-                            }
-                        }
-                    }
-                }
+            if let Some(model) = model {
+                self.mouse.load_picture(&model);
             }
         }
         let Some(path) = lock_state(&self.st).settings.lcd_image.clone() else { return };
@@ -2051,12 +2100,6 @@ fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, s
 
 // ---------------------------------------------------------------- mouse
 
-/// A key recording applies only to the (profile, button) where it started; if the HID++
-/// reading moved to another profile meanwhile, the press is dropped, not retargeted.
-fn capture_target_matches(capture: Option<(u32, usize)>, profile: u32, button: usize) -> bool {
-    capture == Some((profile, button))
-}
-
 /// One profile pill in the picker. Clicking the already-shown profile still counts:
 /// after a HID++ hardware switch, re-activating the shown profile is how ratbagd is
 /// made to agree with it.
@@ -2079,7 +2122,7 @@ fn use_now_button(ui: &mut Ui, enabled: bool, disabled_hint: &str) -> egui::Resp
 /// What the button physically is, so people don't have to guess what "button 6" means.
 #[cfg(target_os = "linux")]
 fn button_name(model: &str, i: u32) -> String {
-    const COMMON: &[&str] = &["Left click", "Right click", "Wheel click", "Back (thumb)", "Forward (thumb)"];
+    const COMMON: &[&str] = &["Left button", "Right button", "Wheel click", "Back (thumb)", "Forward (thumb)"];
     const G502: &[&str] = &["Sniper (thumb)", "DPI down", "DPI up", "Below the wheel", "Wheel tilt right", "Wheel tilt left"];
     if let Some(n) = COMMON.get(i as usize) {
         return n.to_string();
@@ -2109,206 +2152,6 @@ fn dpi_slider_index(allowed: &[u32], dpi: u32) -> usize {
         .max_by_key(|&(_, &d)| d)
         .map(|(i, _)| i)
         .unwrap_or(0)
-}
-
-#[cfg(target_os = "linux")]
-impl App {
-    fn mouse(&mut self, ui: &mut Ui, p: &Palette, st: &mut State) {
-        use mouse::{Action, KEY, MACRO};
-        use workers::MouseCmd;
-
-        let m = match &mut st.mouse {
-            Dev::Ok(m) => m,
-            Dev::Loading => return loading(ui, p),
-            Dev::Missing(why) => {
-                header(ui, p, "Mouse", "");
-                return missing(ui, p, "No mouse found", why, &[
-                    "Rig Hub talks to mice through libratbag. Install it and start the daemon:",
-                    "  sudo pacman -S libratbag      # Arch / CachyOS",
-                    "  sudo apt install ratbagd      # Debian / Ubuntu",
-                    "  sudo systemctl enable --now ratbagd",
-                ]);
-            }
-        };
-        header(ui, p, "Mouse", &m.name);
-
-        // the artwork was loaded in preload_heavy, outside the State lock (gresource +
-        // SVG parse can take a moment on the first mouse-page visit)
-
-        // profile picker + live DPI. ratbagd's IsActive doesn't follow the mouse's own
-        // profile button, so pick the profile the HID++ reading resolved to when there is one
-        let stage = st.dpi_stage;
-        let selected = m.profile_for(st.hid_profile).map(|p| p.index);
-        let active_idx = m.active().map(|p| p.index);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Profile").color(p.sub));
-            for prof in &m.profiles {
-                let on = Some(prof.index) == selected;
-                if profile_pill(ui, on, prof.index).clicked() {
-                    let _ = self.w.mouse.send(MouseCmd::Activate(m.model.clone(), prof.path.clone(), "Profile"));
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dpi = m.profile_for(st.hid_profile).and_then(|prof| prof.dpi_at(stage));
-                if let Some(r) = dpi {
-                    pill(ui, &format!("{} DPI", r.dpi), p.accent, theme::on(p.accent));
-                    ui.label(RichText::new("now").color(p.sub));
-                }
-            });
-        });
-        ui.add_space(4.0);
-
-        let model = m.model.clone();
-        let Some(prof) = m.profiles.iter_mut().find(|p| Some(p.index) == selected) else {
-            return missing(ui, p, "No active profile", "ratbagd reports no active profile.", &[]);
-        };
-
-        card(ui, p, "Buttons", |ui| {
-            ui.label(RichText::new("Click a button on the mouse or its label to change what it does.").color(p.sub));
-            ui.add_space(6.0);
-            let art = self.diagram.as_mut().and_then(|d| d.1.as_mut());
-            match art {
-                Some(art) => {
-                    let labels: Vec<(usize, String)> = prof.buttons.iter().map(|b| (b.index as usize, b.action.label())).collect();
-                    ui.vertical_centered(|ui| {
-                        if let Some(i) = art.show(ui, &labels, self.selected, p.accent, p.text, p.sub) {
-                            self.selected = Some(i);
-                            self.capture = None;
-                        }
-                    });
-                }
-                None => {
-                    // no artwork (Piper not installed): plain list. A timeout leaves
-                    // `diagram` empty so the next visit can retry, without the install hint.
-                    egui::Grid::new("buttons").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
-                        for b in &prof.buttons {
-                            let sel = self.selected == Some(b.index as usize);
-                            if ui.selectable_label(sel, button_name(&model, b.index)).clicked() {
-                                self.selected = Some(b.index as usize);
-                                self.capture = None;
-                            }
-                            ui.label(RichText::new(b.action.label()).color(p.sub));
-                            ui.end_row();
-                        }
-                    });
-                    if self.diagram.is_some() && !self.diagram_gave_up {
-                        ui.label(RichText::new("Install Piper to get a picture of your mouse here.").small().color(p.sub));
-                    }
-                }
-            }
-        });
-
-        let max_button = prof.buttons.iter().map(|b| b.index + 1).max().unwrap_or(11);
-        let left_clicks = prof.buttons.iter().filter(|b| b.action == Action::Button(1)).count();
-        if let Some(b) = self.selected.and_then(|i| prof.buttons.iter_mut().find(|b| b.index as usize == i)) {
-            let mut set = None;
-            card(ui, p, &format!("{} · button {}", button_name(&model, b.index), b.index + 1), |ui| {
-                if b.action == Action::Macro || b.types == [MACRO] {
-                    ui.label("This button runs a macro. Macros can be edited in Piper for now.");
-                    return;
-                }
-                if mouse::only_left_click(&b.action, left_clicks) {
-                    // one misclick here would write a profile with no left click onto the mouse
-                    ui.label("This is the only left click on this profile, so it can't be changed here. Set another button to \"Left click\" first.");
-                    return;
-                }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Does").color(p.sub));
-                    egui::ComboBox::from_id_salt("action").width(240.0).selected_text(b.action.label()).show_ui(ui, |ui| {
-                        for a in Action::choices(&b.types, max_button) {
-                            if ui.selectable_label(a == b.action, a.label()).clicked() {
-                                set = Some(a);
-                            }
-                        }
-                    });
-                });
-                if !b.types.contains(&KEY) {
-                    return;
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Or types").color(p.sub));
-                    if self.capture.is_some() {
-                        pill(ui, "Press a key…", p.accent, theme::on(p.accent));
-                        if let Some(code) = ui.input(|i| keys::captured(&i.events)) {
-                            // apply only if the editor still targets where recording started;
-                            // a HID++ profile switch meanwhile cancels instead of remapping
-                            // the same button index on the other profile
-                            if capture_target_matches(self.capture, prof.index, b.index as usize) {
-                                set = Some(Action::Key(code));
-                            }
-                            self.capture = None;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.capture = None;
-                        }
-                    } else if ui.button("⌨ Record a key").clicked() {
-                        self.capture = Some((prof.index, b.index as usize));
-                    }
-                    egui::ComboBox::from_id_salt("special-keys").selected_text("Media & modifier keys").show_ui(ui, |ui| {
-                        for (code, name) in keys::uncapturable() {
-                            if ui.selectable_label(b.action == Action::Key(code), name).clicked() {
-                                set = Some(Action::Key(code));
-                            }
-                        }
-                    });
-                });
-            });
-            if let Some(a) = set {
-                // the worker applies the action once ratbagd has taken it
-                let _ = self.w.mouse.send(MouseCmd::Action(model.clone(), b.path.clone(), a));
-            }
-        }
-
-        card(ui, p, "DPI stages", |ui| {
-            ui.label(RichText::new("Your mouse's DPI buttons step through these.").color(p.sub));
-            ui.add_space(4.0);
-            let n = prof.resolutions.len();
-            let prof_index = prof.index;
-            for (i, r) in prof.resolutions.iter_mut().enumerate() {
-                let active = stage.map_or(r.active, |s| s as u32 == r.index);
-                ui.horizontal(|ui| {
-                    let (fill, fg) = if active { (p.accent, theme::on(p.accent)) } else { (p.surface2, p.sub) };
-                    pill(ui, &format!("{}", i + 1), fill, fg);
-                    let new = if r.allowed.len() > 1 {
-                        let at = dpi_slider_index(&r.allowed, r.dpi) as u32;
-                        let allowed = r.allowed.clone();
-                        // live_slider's id is only for our pending edit. egui's number box
-                        // keeps its text on the Slider widget id, so scope that to mouse +
-                        // profile + stage: a typed 2500 must not follow a profile switch.
-                        ui.push_id((model.as_str(), prof_index, i), |ui| {
-                            live_slider(ui, &format!("dpi-{}-{}-{i}", model, prof_index), at, 0..=allowed.len() as u32 - 1, move |n| format!("{} DPI", allowed[n as usize]))
-                                .map(|n| r.allowed[n as usize])
-                        })
-                        .inner
-                    } else {
-                        ui.label(format!("{} DPI", r.dpi));
-                        None
-                    };
-                    if let Some(dpi) = new.filter(|&d| d != r.dpi) {
-                        // the worker applies the DPI once ratbagd has taken it
-                        let _ = self.w.mouse.send(MouseCmd::Dpi(model.clone(), r.clone(), dpi));
-                    }
-                    if r.default {
-                        ui.label(RichText::new("default").small().color(p.sub));
-                    }
-                    if !active {
-                        // libratbag applies a resolution's active state only when its profile
-                        // is ratbagd's active one; with the HID++-selected profile shown, the
-                        // commit would still succeed but the stage would not change — so only
-                        // offer "Use now" when both profiles agree
-                        let enabled = active_idx == Some(prof.index);
-                        if use_now_button(ui, enabled, "Activate this profile first (click its number in the picker) — a DPI stage can only be activated on the active profile.").clicked() {
-                            let _ = self.w.mouse.send(MouseCmd::Activate(model.clone(), r.path.clone(), "Resolution"));
-                        }
-                    }
-                });
-            }
-            if n == 0 {
-                ui.label(RichText::new("This mouse reports no DPI stages.").color(p.sub));
-            }
-        });
-    }
 }
 
 // ------------------------------------------------------------- keyboard
@@ -2796,7 +2639,7 @@ impl App {
                     failed = Some(format!("Autostart: {e:#}"));
                 }
             }
-            toggle(ui, p, &mut s.close_to_tray, "Keep running in the tray when closed", "Battery, temps and DPI stay one click away in the system tray.");
+            toggle(ui, p, &mut s.close_to_tray, "Keep running in the tray when closed", "Your batteries stay one click away in the system tray.");
             toggle(ui, p, &mut s.notify_dpi, "Notify when DPI changes", "Pop up the new DPI when you press the DPI buttons on your mouse.");
             toggle(ui, p, &mut s.notify_battery, "Warn when headset battery is low", "At 15%, and again at 5%.");
         });
@@ -2804,6 +2647,18 @@ impl App {
         if let Some(e) = failed {
             set_toast(st, e, true);
         }
+        card(ui, p, "Tray menu", |ui| {
+            let also = if cfg!(target_os = "linux") { " The KDE widget shows the same." } else { "" };
+            ui.label(RichText::new(format!("What you see when you point at or right-click the tray icon.{also}")).color(p.sub));
+            ui.add_space(6.0);
+            for r in status_rows(st) {
+                let mut on = r.is_on(&st.settings);
+                // its own id: two batteries of one model have the same label, and the knob moves by label
+                if ui.push_id(&r.key, |ui| toggle(ui, p, &mut on, &r.label, &r.value)).inner {
+                    st.settings.tray_rows.insert(r.key, on);
+                }
+            }
+        });
         card(ui, p, "About", |ui| {
             ui.label(format!("Rig Hub {VERSION}  ·  GPL-3.0-or-later"));
             ui.horizontal(|ui| {
@@ -2952,7 +2807,11 @@ fn main() -> eframe::Result {
             let mut slot = app.borrow_mut();
             match slot.as_mut() {
                 Some(app) if app.closes_to_tray() => app.wait_in_tray(),
-                _ => return Ok(()),
+                Some(app) => {
+                    app.end_trial();
+                    return Ok(());
+                }
+                None => return Ok(()),
             }
         }
     }
@@ -3371,21 +3230,6 @@ mod save_tests {
 mod status_tests {
     use super::*;
 
-    #[test]
-    fn artwork_retries_stop_after_three_timeouts() {
-        assert!(!artwork_timeouts_exhausted(1));
-        assert!(!artwork_timeouts_exhausted(2));
-        assert!(artwork_timeouts_exhausted(3));
-        assert!(artwork_timeouts_exhausted(4));
-    }
-
-    #[test]
-    fn artwork_retries_reset_when_the_mouse_model_changes() {
-        assert!(artwork_attempt_changed(None, "usb:046d:c08b:0"));
-        assert!(!artwork_attempt_changed(Some("usb:046d:c08b:0"), "usb:046d:c08b:0"));
-        assert!(artwork_attempt_changed(Some("usb:046d:c08b:0"), "usb:046d:c539:0"));
-    }
-
     fn state() -> State {
         State {
             headset: Dev::Ok(audio::Headset {
@@ -3417,7 +3261,7 @@ mod status_tests {
     fn rows_show_all_readings() {
         let st = state();
         let rows = status_rows(&st);
-        let values: Vec<(String, String)> = rows.iter().map(|(l, v)| (l.clone(), v.clone())).collect();
+        let values: Vec<(String, String)> = rows.into_iter().map(|r| (r.label, r.value)).collect();
         assert!(values.contains(&("🎧 Headset".into(), "42%".into())));
         assert!(values.contains(&("🔋 G305".into(), "57% ⚡".into())));
         assert!(values.contains(&("💧 Liquid".into(), "31.2 °C".into())));
@@ -3427,9 +3271,29 @@ mod status_tests {
     }
 
     #[test]
+    fn the_tray_shows_batteries_and_what_the_user_switched_on() {
+        let labels = |st: &State| shown_rows(st).into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+        let mut st = state();
+        assert_eq!(labels(&st), ["🎧 Headset", "🔋 G305"]);
+        st.settings.tray_rows = [("cpu".into(), true), ("battery:G305".into(), false)].into();
+        assert_eq!(labels(&st), ["🎧 Headset", "🌡 CPU"]);
+        // of two of the same model, only the one that was switched off goes
+        let pad = |serial: &str| audio::PowerDevice { name: "Pad".into(), level: "50%".into(), charging: false, serial: serial.into() };
+        st.batteries = vec![pad("a"), pad("b")];
+        st.settings.tray_rows.insert("battery:a".into(), false);
+        assert_eq!(labels(&st), ["🎧 Headset", "🔋 Pad", "🌡 CPU"]);
+        st.batteries.clear();
+        // no headset, or one without a battery: nothing to say about it
+        st.headset = Dev::Missing("gone".into());
+        assert_eq!(labels(&st), ["🌡 CPU"]);
+        st.headset = Dev::Ok(audio::Headset { battery: audio::Battery::Absent, ..Default::default() });
+        assert_eq!(labels(&st), ["🌡 CPU"]);
+    }
+
+    #[test]
     fn rows_fall_back_to_dashes_when_nothing_is_read() {
         let rows = status_rows(&State::default());
-        let values: Vec<&str> = rows.iter().map(|(l, v)| (l.as_str(), v.as_str()))
+        let values: Vec<&str> = rows.iter().map(|r| (r.label.as_str(), r.value.as_str()))
             .filter(|(l, _)| *l == "💧 Liquid" || *l == "🌡 CPU" || *l == "🌀 Pump" || *l == "🌀 Fans" || *l == "🖱 Mouse")
             .map(|(_, v)| v)
             .collect();
@@ -3440,7 +3304,7 @@ mod status_tests {
             ..Default::default()
         };
         let rows = status_rows(&st);
-        let values: Vec<&str> = rows.iter().map(|(l, v)| (l.as_str(), v.as_str()))
+        let values: Vec<&str> = rows.iter().map(|r| (r.label.as_str(), r.value.as_str()))
             .filter(|(l, _)| *l == "💧 Liquid" || *l == "🌀 Pump" || *l == "🌀 Fans")
             .map(|(_, v)| v)
             .collect();
@@ -3451,12 +3315,12 @@ mod status_tests {
     fn a_missing_headset_is_not_shown_as_off() {
         // Loading and Missing used to fall through to "off", which is only for a
         // headset that answered and has no battery.
-        assert_eq!(status_rows(&State::default())[0], ("🎧 Headset".into(), "–".into()));
+        assert_eq!(status_rows(&State::default())[0].value, "–");
         let missing = State {
             headset: Dev::Missing("No headset found by headsetcontrol.".into()),
             ..Default::default()
         };
-        assert_eq!(status_rows(&missing)[0].1, "–");
+        assert_eq!(status_rows(&missing)[0].value, "–");
         let off = State {
             headset: Dev::Ok(audio::Headset {
                 name: "HS80".into(),
@@ -3467,7 +3331,7 @@ mod status_tests {
             }),
             ..Default::default()
         };
-        assert_eq!(status_rows(&off)[0].1, "off");
+        assert_eq!(status_rows(&off)[0].value, "off");
     }
 
     #[test]
@@ -3630,18 +3494,6 @@ mod status_tests {
         st.dpi_stage = Some(1);
         st.hid_profile = Some(9);
         assert_eq!(current_dpi(&st), Some(800));
-    }
-
-    #[test]
-    fn a_key_recording_only_applies_to_the_profile_and_button_where_it_started() {
-        // recording button 4 on profile 1 applies there ...
-        assert!(capture_target_matches(Some((1, 4)), 1, 4));
-        // ... but not after a HID++ switch moved the editor to profile 2 ...
-        assert!(!capture_target_matches(Some((1, 4)), 2, 4));
-        // ... and not on another button of the same profile ...
-        assert!(!capture_target_matches(Some((1, 4)), 1, 5));
-        // ... and not when nothing is being recorded
-        assert!(!capture_target_matches(None, 1, 4));
     }
 
     #[cfg(target_os = "linux")]
@@ -4128,7 +3980,7 @@ mod status_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn button_names_are_common_then_model_specific_then_numbered() {
-        let common = ["Left click", "Right click", "Wheel click", "Back (thumb)", "Forward (thumb)"];
+        let common = ["Left button", "Right button", "Wheel click", "Back (thumb)", "Forward (thumb)"];
         for (i, name) in common.iter().enumerate() {
             // the first five buttons are the same for every model
             assert_eq!(button_name("usb:046d:c08b:0", i as u32), *name);

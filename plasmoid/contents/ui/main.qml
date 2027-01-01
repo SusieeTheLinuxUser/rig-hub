@@ -64,6 +64,7 @@ PlasmoidItem {
             PlasmaComponents.Label {
                 visible: text !== ""
                 text: root.status ? root.status.panel : ""
+                textFormat: Text.PlainText // a device picks its own name
                 font.bold: true
             }
         }
@@ -84,10 +85,12 @@ PlasmoidItem {
                 Layout.fillWidth: true
                 PlasmaComponents.Label {
                     text: modelData[0]
+                    textFormat: Text.PlainText // a device picks its own name
                     Layout.fillWidth: true
                 }
                 PlasmaComponents.Label {
                     text: modelData[1]
+                    textFormat: Text.PlainText // a device picks its own name
                     font.bold: true
                 }
             }

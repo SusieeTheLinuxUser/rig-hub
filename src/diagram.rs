@@ -1,37 +1,15 @@
-//! Interactive mouse picture. Uses the device artwork that Piper ships
-//! (piper.gresource, GPL-2.0-or-later), read from the user's own install.
+//! Interactive mouse picture, drawn from Piper's artwork (see assets/mice/README.md).
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
+use crate::theme::{Palette, bold};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Response, Sense, Stroke, TextureHandle, Vec2};
+use include_dir::{Dir, include_dir};
 use resvg::{tiny_skia, usvg};
-use std::process::Command;
 
-const GRESOURCE: &str = "/usr/share/piper/piper.gresource";
-const SVG_DIR: &str = "/org/freedesktop/Piper/svgs/";
-
-fn extract(name: &str) -> Extracted {
-    let mut c = Command::new("gresource");
-    c.args(["extract", GRESOURCE, &format!("{SVG_DIR}{name}")]);
-    extract_cmd(c, std::time::Duration::from_secs(3))
-}
-
-enum Extracted {
-    Data(Vec<u8>),
-    Absent,
-    Timeout,
-}
-
-fn extract_cmd(c: Command, limit: std::time::Duration) -> Extracted {
-    match crate::audio::output_with_timeout(c, limit) {
-        Ok(out) if out.status.success() => Extracted::Data(out.stdout),
-        Ok(_) => Extracted::Absent,
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Extracted::Timeout,
-        Err(_) => Extracted::Absent,
-    }
-}
+static ART: Dir = include_dir!("$CARGO_MANIFEST_DIR/assets/mice");
 
 /// The Svg= entry the lookup ini picks for `model`, or None. The name always
 /// comes from the ini's own Svg= line, never from `model`, so no model string
-/// can point the extraction outside the gresource.
+/// can name another file.
 fn lookup_svg(ini: &str, model: &str) -> Option<String> {
     let mut svg = None;
     let mut matched = false;
@@ -49,32 +27,6 @@ fn lookup_svg(ini: &str, model: &str) -> Option<String> {
     svg
 }
 
-/// Piper artwork for a ratbag model, or why it is missing. A timeout is not "no artwork":
-/// the caller should retry instead of caching a blank picture.
-pub enum Artwork {
-    Svg(Vec<u8>),
-    Missing,
-    Timeout,
-}
-
-/// Piper's artwork for a ratbag model string like "usb:046d:c08b:0".
-pub fn piper_artwork(model: &str) -> Artwork {
-    let ini = match extract("svg-lookup.ini") {
-        Extracted::Data(bytes) => match String::from_utf8(bytes) {
-            Ok(ini) => ini,
-            Err(_) => return Artwork::Missing,
-        },
-        Extracted::Absent => return Artwork::Missing,
-        Extracted::Timeout => return Artwork::Timeout,
-    };
-    let Some(name) = lookup_svg(&ini, model) else { return Artwork::Missing };
-    match extract(&name) {
-        Extracted::Data(svg) => Artwork::Svg(svg),
-        Extracted::Absent => Artwork::Missing,
-        Extracted::Timeout => Artwork::Timeout,
-    }
-}
-
 /// (width, height, highlighted button, color) the cached texture was drawn for.
 type TextureKey = (u32, u32, Option<usize>, Color32);
 
@@ -83,10 +35,52 @@ pub struct Diagram {
     texture: Option<(TextureHandle, TextureKey)>,
 }
 
-/// Room left and right of the mouse for labels.
-const SIDE: f32 = 190.0;
+/// The text next to one button.
+pub struct Label {
+    pub button: usize,
+    pub name: String,
+    /// what it does
+    pub text: String,
+    pub changed: bool,
+}
+
+/// A button that is in the picture.
+pub struct Spot {
+    pub button: usize,
+    pub label: Response,
+    /// on the text or on the button itself
+    pub clicked: bool,
+    pub hovered: bool,
+}
+
+/// Room left and right of the mouse for labels; less in a small window.
+const SIDE: std::ops::RangeInclusive<f32> = 125.0..=190.0;
+const SMALLEST: f32 = 0.3;
+/// From one label's middle to the next: 34 high and a little air.
+const STEP: f32 = 36.0;
+
+/// Moves labels (their middles, sorted) apart so none covers another, and keeps them between
+/// 0 and `height` as long as they fit.
+fn spread(ys: &mut [f32], height: f32) {
+    let mut least = STEP / 2.0;
+    for y in ys.iter_mut() {
+        *y = y.max(least);
+        least = *y + STEP;
+    }
+    let mut most = height - STEP / 2.0;
+    for y in ys.iter_mut().rev() {
+        *y = y.min(most);
+        most = *y - STEP;
+    }
+}
 
 impl Diagram {
+    /// The picture for a ratbag model like "usb:046d:c08b:0", if there is one.
+    pub fn of(model: &str) -> Option<Self> {
+        let ini = ART.get_file("svg-lookup.ini")?.contents_utf8()?;
+        Self::new(ART.get_file(lookup_svg(ini, model)?)?.contents())
+    }
+
     pub fn new(svg: &[u8]) -> Option<Self> {
         let tree = usvg::Tree::from_data(svg, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
         Some(Self { tree, texture: None })
@@ -99,7 +93,10 @@ impl Diagram {
         if let Some(node) = highlight.and_then(|i| self.tree.node_by_id(&format!("button{i}"))) {
             let mut over = tiny_skia::Pixmap::new(w, h).expect("non-zero size");
             if let Some(b) = node.abs_layer_bounding_box() {
-                resvg::render_node(node, t.pre_translate(b.x(), b.y()), &mut over.as_mut());
+                // render_node leaves out where the groups around the button put it
+                let own = if let usvg::Node::Group(g) = node { g.transform() } else { tiny_skia::Transform::identity() };
+                let parents = node.abs_transform().pre_concat(own.invert().unwrap_or_default());
+                resvg::render_node(node, t.pre_concat(parents).pre_translate(b.x(), b.y()), &mut over.as_mut());
             }
             // tint the button's own pixels with the accent color
             for (dst, src) in pm.pixels_mut().iter_mut().zip(over.pixels()) {
@@ -114,71 +111,87 @@ impl Diagram {
         egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], pm.data())
     }
 
-    /// Draws the mouse with one label per button; returns the clicked button index.
-    pub fn show(&mut self, ui: &mut egui::Ui, labels: &[(usize, String)], selected: Option<usize>, accent: Color32, text: Color32, sub: Color32) -> Option<usize> {
+    /// Where the buttons are in the picture, the biggest first: the last one under the pointer gets
+    /// the click, and the wheel lies inside the area of the left button in many pictures.
+    fn shapes(&self, buttons: impl Iterator<Item = usize>) -> Vec<(usize, Rect)> {
+        let mut all: Vec<_> = buttons
+            .filter_map(|i| {
+                let b = self.tree.node_by_id(&format!("button{i}"))?.abs_bounding_box()?;
+                Some((i, Rect::from_min_size(Pos2::new(b.x(), b.y()), Vec2::new(b.width(), b.height()))))
+            })
+            .collect();
+        all.sort_by(|a, b| b.1.area().total_cmp(&a.1.area()));
+        all
+    }
+
+    /// Draws the mouse with one label per button. Labels without a place in the picture are left out.
+    pub fn show(&mut self, ui: &mut egui::Ui, p: &Palette, labels: &[Label], lit: Option<usize>) -> Vec<Spot> {
         let size = self.tree.size();
         let avail = ui.available_width().min(900.0);
-        let scale = ((avail - 2.0 * SIDE) / size.width()).clamp(0.3, 1.1);
+        let side = ((avail - SMALLEST * size.width()) / 2.0).clamp(*SIDE.start(), *SIDE.end());
+        let scale = ((avail - 2.0 * side) / size.width()).clamp(SMALLEST, 1.1);
         let (sw, sh) = (size.width() * scale, size.height() * scale);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(sw + 2.0 * SIDE, sh), Sense::hover());
-        let img_rect = Rect::from_min_size(rect.min + Vec2::new(SIDE, 0.0), Vec2::new(sw, sh));
+        // where each label goes: next to its button, but never on top of another label
+        let mut places = Vec::new();
+        for (n, l) in labels.iter().enumerate() {
+            let Some(leader) = self.tree.node_by_id(&format!("button{}-leader", l.button)) else { continue };
+            // no bbox (resvg 0.50): empty node, nothing to anchor the label to
+            let Some(b) = leader.abs_bounding_box() else { continue };
+            places.push((b.x() < size.width() / 2.0, (b.y() + b.height() / 2.0) * scale, n));
+        }
+        places.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let split = places.partition_point(|a| !a.0);
+        let height = sh.max(STEP * split.max(places.len() - split) as f32);
+        let mut ys: Vec<f32> = places.iter().map(|a| a.1).collect();
+        let (right, left) = ys.split_at_mut(split);
+        spread(right, height);
+        spread(left, height);
+
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(sw + 2.0 * side, height), Sense::hover());
+        let img_rect = Rect::from_min_size(rect.min + Vec2::new(side, 0.0), Vec2::new(sw, sh));
 
         let ppp = ui.ctx().pixels_per_point();
         let (pw, ph) = ((sw * ppp).round() as u32, (sh * ppp).round() as u32);
-        let key = (pw, ph, selected, accent);
+        let key = (pw, ph, lit, p.accent);
         if self.texture.as_ref().map(|t| t.1) != Some(key) {
-            let img = self.render(pw.max(1), ph.max(1), scale * ppp, selected, accent);
+            let img = self.render(pw.max(1), ph.max(1), scale * ppp, lit, p.accent);
             let tex = ui.ctx().load_texture("mouse-diagram", img, egui::TextureOptions::LINEAR);
             self.texture = Some((tex, key));
         }
         let tex = &self.texture.as_ref().unwrap().0;
         ui.painter().image(tex.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 
-        let mut clicked = None;
-        for (i, label) in labels {
-            let Some(leader) = self.tree.node_by_id(&format!("button{i}-leader")) else { continue };
-            // no bbox (resvg 0.50): empty node, nothing to anchor the label to
-            let Some(b) = leader.abs_bounding_box() else { continue };
-            let left = b.x() < size.width() / 2.0;
-            let y = img_rect.top() + (b.y() + b.height() / 2.0) * scale;
-            let (anchor, pos) = if left {
-                (Align2::RIGHT_CENTER, Pos2::new(img_rect.left() - 8.0, y))
-            } else {
-                (Align2::LEFT_CENTER, Pos2::new(img_rect.right() + 8.0, y))
-            };
-            let is_sel = selected == Some(*i);
-            let galley_rect = ui.painter().text(
-                pos,
-                anchor,
-                label,
-                FontId::proportional(14.0),
-                if is_sel { accent } else { text },
-            );
-            let hit = galley_rect.expand(4.0);
-            let resp = ui.interact(hit, ui.scope_id().with(("btn", *i)), Sense::click());
-            if resp.hovered() && !is_sel {
-                ui.painter().rect_stroke(hit, 6.0, Stroke::new(1.0, sub), egui::StrokeKind::Outside);
-            }
-            if is_sel {
-                ui.painter().rect_stroke(hit, 6.0, Stroke::new(1.5, accent), egui::StrokeKind::Outside);
-            }
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                clicked = Some(*i);
-            }
-            // the button itself is clickable too
-            if let Some(btn) = self.tree.node_by_id(&format!("button{i}"))
-                && let Some(bb) = btn.abs_bounding_box()
-            {
-                let r = Rect::from_min_size(
-                    img_rect.min + Vec2::new(bb.x() * scale, bb.y() * scale),
-                    Vec2::new(bb.width() * scale, bb.height() * scale),
-                );
-                if ui.interact(r, ui.scope_id().with(("shape", *i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    clicked = Some(*i);
-                }
-            }
+        // the buttons themselves are clickable too
+        let mut touched = std::collections::HashMap::new();
+        for (button, r) in self.shapes(places.iter().map(|a| labels[a.2].button)) {
+            let r = Rect::from_min_size(img_rect.min + r.min.to_vec2() * scale, r.size() * scale);
+            let shape = ui.interact(r, ui.scope_id().with(("shape", button)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            touched.insert(button, (shape.clicked(), shape.hovered()));
         }
-        clicked
+
+        let mut spots = Vec::new();
+        for ((left, line_y, n), y) in places.into_iter().zip(ys) {
+            let l = &labels[n];
+            let y = img_rect.top() + y;
+            let width = side - 12.0;
+            let x = if left { img_rect.left() - 8.0 - width } else { img_rect.right() + 8.0 };
+            // the picture's own line ends at its edge
+            let (from, to) = if left { (img_rect.left(), x + width) } else { (img_rect.right(), x) };
+            ui.painter().line_segment([Pos2::new(from, img_rect.top() + line_y), Pos2::new(to, y)], Stroke::new(1.0, p.border));
+            let hit = Rect::from_min_size(Pos2::new(x, y - 17.0), Vec2::new(width, 34.0));
+            let label = ui.interact(hit, ui.scope_id().with(("btn", l.button)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let (on_clicked, on_hovered) = touched.get(&l.button).copied().unwrap_or_default();
+            let (clicked, hovered) = (label.clicked() || on_clicked, label.hovered() || on_hovered);
+            let on = hovered || lit == Some(l.button);
+            let edge = if on || l.changed { p.accent } else { p.border };
+            ui.painter().rect(hit, 8.0, if on { p.surface2 } else { p.bg }, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+            let (anchor, tx) = if left { (Align2::RIGHT_CENTER, hit.right() - 10.0) } else { (Align2::LEFT_CENTER, hit.left() + 10.0) };
+            let painter = ui.painter().with_clip_rect(hit.shrink2(Vec2::new(6.0, 0.0)).intersect(ui.clip_rect()));
+            painter.text(Pos2::new(tx, y - 7.0), anchor, &l.text, bold(13.5), if l.changed { p.accent } else { p.text });
+            painter.text(Pos2::new(tx, y + 9.0), anchor, &l.name, FontId::proportional(11.0), p.sub);
+            spots.push(Spot { button: l.button, label, clicked, hovered });
+        }
+        spots
     }
 }
 
@@ -189,6 +202,67 @@ mod tests {
     // the shape of piper's svg-lookup.ini: DeviceMatch is a ';' list of model
     // prefixes, Svg= names the file inside the gresource
     const INI: &str = "[svg:g502-hero]\nDeviceMatch=usb:046d:c08b;usb:046d:c33b\nSvg=g502-hero.svg\n\n[svg:g305]\nDeviceMatch=usb:046d:c07f\nSvg=g305.svg\n";
+
+    #[test]
+    fn every_listed_mouse_has_a_picture_that_loads() {
+        let ini = ART.get_file("svg-lookup.ini").unwrap().contents_utf8().unwrap();
+        for svg in ini.lines().filter_map(|l| l.strip_prefix("Svg=")) {
+            assert!(Diagram::new(ART.get_file(svg.trim()).expect(svg).contents()).is_some(), "{svg}");
+        }
+        let g502 = Diagram::of("usb:046d:c08b:0").unwrap();
+        for i in 0..11 {
+            assert!(g502.tree.node_by_id(&format!("button{i}-leader")).is_some_and(|n| n.abs_bounding_box().is_some()), "button {i}");
+        }
+        assert!(Diagram::of("usb:0000:0000:0").is_none());
+    }
+
+    #[test]
+    fn a_click_on_the_wheel_is_for_the_wheel() {
+        let ini = ART.get_file("svg-lookup.ini").unwrap().contents_utf8().unwrap();
+        let (mut wheels, mut wrong) = (0, Vec::new());
+        for svg in ini.lines().filter_map(|l| l.strip_prefix("Svg=")) {
+            let d = Diagram::new(ART.get_file(svg.trim()).unwrap().contents()).unwrap();
+            let shapes = d.shapes(0..3);
+            let Some((_, wheel)) = shapes.iter().find(|s| s.0 == 2) else { continue };
+            wheels += 1;
+            if shapes.iter().rev().find(|s| s.1.contains(wheel.center())).unwrap().0 != 2 {
+                wrong.push(svg);
+            }
+        }
+        assert!(wheels > 50 && wrong.is_empty(), "{wheels} {wrong:?}");
+    }
+
+    #[test]
+    fn a_lit_button_lights_up_where_it_is() {
+        let d = Diagram::of("usb:046d:c08b:0").unwrap();
+        let (w, h) = (d.tree.size().width() as u32, d.tree.size().height() as u32);
+        let plain = d.render(w, h, 1.0, None, Color32::RED);
+        for (i, r) in d.shapes(0..11) {
+            let lit = d.render(w, h, 1.0, Some(i), Color32::RED);
+            let changed: Vec<Pos2> = (0..lit.pixels().len())
+                .filter(|p| lit.pixels()[*p] != plain.pixels()[*p])
+                .map(|p| Pos2::new((p % w as usize) as f32, (p / w as usize) as f32))
+                .collect();
+            assert!(!changed.is_empty() && changed.iter().all(|p| r.expand(3.0).contains(*p)), "button {i}: {} pixels", changed.len());
+        }
+    }
+
+    #[test]
+    fn labels_never_cover_each_other() {
+        let apart = |ys: &[f32]| ys.windows(2).all(|w| w[1] - w[0] >= STEP - 0.01);
+        let mut ys = [5.0, 20.0, 30.0, 290.0, 299.0];
+        spread(&mut ys, 300.0);
+        assert!(apart(&ys) && ys[0] >= STEP / 2.0 && ys[4] <= 300.0 - STEP / 2.0, "{ys:?}");
+        // just enough room
+        let mut ys = [100.0; 6];
+        spread(&mut ys, 6.0 * STEP);
+        assert!(apart(&ys), "{ys:?}");
+        // enough room already: nothing moves
+        let mut ys = [40.0, 90.0, 200.0];
+        spread(&mut ys, 300.0);
+        assert_eq!(ys, [40.0, 90.0, 200.0]);
+        spread(&mut [], 0.0);
+    }
 
     #[test]
     fn new_accepts_only_parseable_svg() {
@@ -260,21 +334,4 @@ mod prop_tests {
             let _ = Diagram::new(&bytes);
         }
     }
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn a_stalled_artwork_tool_returns_none_quickly() {
-    let mut c = Command::new("/bin/sh");
-    c.args(["-c", "exec /bin/sleep 2"]);
-    let start = std::time::Instant::now();
-    assert!(matches!(extract_cmd(c, std::time::Duration::from_millis(100)), Extracted::Timeout));
-    assert!(start.elapsed() < std::time::Duration::from_secs(1), "UI waits {:?}", start.elapsed());
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn a_missing_artwork_tool_is_absent_not_a_timeout() {
-    let c = Command::new("rig-hub-no-such-gresource-binary");
-    assert!(matches!(extract_cmd(c, std::time::Duration::from_millis(100)), Extracted::Absent));
 }

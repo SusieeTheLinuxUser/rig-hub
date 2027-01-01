@@ -13,6 +13,14 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - Logitech G535 (Linux): Rig Hub talks to it directly, so HeadsetControl isn't needed. It shows
   the sidetone and auto-off the headset really has, offers only the timer steps it knows, and uses
   a separate battery curve while charging. Not tested on a real one yet.
+- Mouse page: click a button in the picture to change what it does, right there. The pictures are
+  built in now, so Piper isn't needed.
+- Mouse page: nothing is sent to the mouse until you press Save, and "Throw away" drops your
+  changes. Rig Hub warns before a save that could leave you unable to click, and puts the old
+  buttons back after 15 seconds unless you say that everything still works.
+- Mouse: changing the DPI of a stage works again. ratbagd refused it.
+- Logitech G502 and G604: with libratbag 0.18 Rig Hub showed and edited the profile after the one the
+  mouse really uses, so changes did nothing and the DPI shown was wrong.
 - Headset page (Linux): volume, mute, microphone level, and a 10-band equalizer with six presets,
   your own presets, bass and treble sliders, and a preset per game. It needs PipeWire with
   WirePlumber 0.5 or newer, and stops when Rig Hub does.
@@ -20,6 +28,8 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - "Start with the computer" in Settings (Linux), and `--tray` to start without a window.
 - A second battery warning at 5%.
 - "Check for updates" in Settings. Rig Hub also looks once a day now, not only when it starts.
+- Settings has a switch for every line of the tray menu and the KDE widget. By default they now show
+  only batteries and what is charging, no longer temperatures, fan speeds and DPI.
 - Keyboard page (Linux): which keyboards are connected, how, and their battery where Linux
   reports one. On KDE Plasma 6 (Wayland) it can also give Caps Lock, left Alt and Windows,
   and the Menu key another job. One button puts every key back to normal. The change is a

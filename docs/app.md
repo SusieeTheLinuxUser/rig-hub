@@ -12,7 +12,7 @@ Code: `src/main.rs`, `src/theme.rs`, `plasmoid/`, and `State` / `Settings` in `s
 ## Sliders
 
 - `live_slider` uses `SliderClamping::Edits`, so a current value outside the range never counts as a change.
-- Arrow keys are debounced: one value goes out 0.4 s after the last step, once the keys are up. Leaving the page sends that pending value on the last frame of the old page. A slow frame on the same page keeps the edit. If that slider skipped a frame (mouse or profile changed), the edit is dropped.
+- Arrow keys are debounced: one value goes out 0.4 s after the last step, once the keys are up. Leaving the page applies that pending value on the last frame of the old page. Mouse DPI edits still wait for Save. A slow frame on the same page keeps the edit. If that slider skipped a frame (mouse or profile changed), the edit is dropped.
 - The number box goes through `typed_value`, which picks the value whose label is closest to the typed number. The slider's own number is often an index or a raw step. DPI sliders `push_id` mouse + profile + stage, because egui's number box keeps its text on the Slider widget id.
 - `live_slider` and `rotation_slider` use `update_while_editing(false)`, so a typed number counts once.
 
@@ -50,6 +50,7 @@ Code: `src/main.rs`, `src/theme.rs`, `plasmoid/`, and `State` / `Settings` in `s
 ## Private files and the KDE widget
 
 - The widget's status file (`rig-hub-status.json`) and the KWin raise script go only in `$XDG_RUNTIME_DIR` (if nobody else can access it) or an owner-only `~/.cache/rig-hub`, never in shared `/tmp`. KWin runs that script, so nobody else may be able to write it.
+- `status_rows` is every reading, `shown_rows` what the tray menu, its tooltip and the widget show: batteries, unless the user's `tray_rows` setting says otherwise.
 - The widget looks for the status file in the same places. Change both sides together (`private_dir_in` and `main.qml`).
 - The widget is built into the binary with `include_str!` and copied to `plasma/plasmoids/com.susiee.righub` in the data folder (`$XDG_DATA_HOME`, normally `~/.local/share`) at startup when its files changed (KDE only). Plasma shows the new one after re-adding the widget or restarting Plasma.
 
