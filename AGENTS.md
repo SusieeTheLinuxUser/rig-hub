@@ -5,7 +5,7 @@ Rig Hub is one native Rust/egui app for a mouse (via ratbagd), keyboards, an NZX
 Keep this file short: only what the next agent would get wrong without it. Delete what's outdated. No progress logs; git and PRs have those.
 
 - License: GPL-3.0-or-later. It must stay GPL: the Kraken LCD code is ported from liquidctl.
-- Scope: any keyboard gets status and a few safe remaps. Keychron boards we have a layout for also get keys, lights and macros, as on their website. RGB lighting of everything else stays out; OpenRGB does that.
+- Scope: any keyboard gets status and a few safe remaps. Keychron boards we have a layout for also get keys, lights and macros, as on their website. All other lights go through a hidden OpenRGB, with our own page and effects.
 
 ## Working on X? Read this first
 
@@ -15,6 +15,7 @@ Keep this file short: only what the next agent would get wrong without it. Delet
 | Mouse, ratbagd, HID++, DPI and profiles, the mouse picture | [docs/mouse.md](docs/mouse.md) |
 | Keyboard list, key remaps | [docs/keyboard.md](docs/keyboard.md) |
 | Keychron keyboards: keys, lights, macros | [docs/keychron.md](docs/keychron.md) |
+| Lights, effects, OpenRGB | [docs/lights.md](docs/lights.md) |
 | Headset, battery, sidetone, HS80 MAX, mic | [docs/headset.md](docs/headset.md) |
 | UI, sliders, toasts, settings file, tray, single instance, KDE widget, update notice | [docs/app.md](docs/app.md) |
 | New Corsair features (protocol research, sources) | [docs/corsair-plan.md](docs/corsair-plan.md) |
@@ -33,7 +34,7 @@ nice -n 19 env CARGO_BUILD_JOBS=4 cargo clippy --all-targets -- -D warnings
 - Parsers of outside data (USB replies, command output, `/proc`, settings.json, …) also have `proptest` tests, which try random input, in `mod prop_tests`. The rule: never panic, and odd input reads as "unknown", not as a wrong value. Commit the failing seeds it saves in `proptest-regressions/`; CI replays them.
 - CodeRabbit's clippy is off on purpose (`.coderabbit.yaml`): its sandbox can't build hidapi.
 
-Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--tray` (Linux: start without a window), `--version`, and `--screenshot <file>` (saves the window after about 4 s and exits; no tray, no lock).
+Flags: `--page overview|cooler|mouse|keyboard|lights|headset|mic|settings`, `--tray` (Linux: start without a window), `--version`, and `--screenshot <file>` (saves the window after about 4 s and exits; no tray, no lock).
 
 **Starting the app touches the real devices, with `--screenshot` too.** All workers start, saved sidetone and auto-off are sent to the headset if it is on, and on KDE the widget files are updated.
 
@@ -69,6 +70,7 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--tray` (L
 | `src/autostart.rs` | The autostart entry (Linux) |
 | `src/keyboard.rs` | Keyboard list, remaps through KDE's settings |
 | `src/via.rs`, `src/keycodes.rs`, `src/keychron.rs` | Keychron: the VIA protocol, key codes ↔ names, the card on the Keyboard page |
+| `src/openrgb.rs`, `src/lights.rs`, `src/lights_ui.rs` | OpenRGB's SDK client, effects + worker, the Lights page (Linux) |
 | `src/theme.rs` | Color themes; all colors come from its `Palette` |
 | `plasmoid/` | KDE widget, built into the binary |
 | `assets/` | App icon (built in, and shipped in the Linux and macOS archives), README screenshots, mouse pictures from Piper |
@@ -82,6 +84,7 @@ Flags: `--page overview|cooler|mouse|keyboard|headset|mic|settings`, `--tray` (L
 - **G535:** it keeps its own settings. Never send it the saved `sidetone` / `idle_minutes`; those belong to headsets that can't be asked.
 - **Mouse:** never write a profile without a left click. Edits wait for Save; a risky save goes back by itself after 15 s (worker, not UI). ratbagd's `Commit()` says OK before the flash is written, so the toast says "Sent to the mouse", not "Saved".
 - **Keychron:** never send 0x0A, 0x0B, 0xAA or 0xAB, and never write a key code that `keycodes::dangerous` names: they wipe the keyboard or start its firmware update mode. No edits without the backup of the first read.
+- **Lights:** never send colors to a Keychron or a K70 CORE through OpenRGB, never animate a device that saves each color, and never run a second OpenRGB that detects devices.
 - **Keyboard (any other):** remaps only switch on KDE's own key options. Never grab an input device, write own XKB files or add a root daemon: a hang there means a keyboard that doesn't type. Letters, digits, Enter, Space, Shift and right Alt are never part of a remap. Leave options that are not in `KEYS` alone; Reset removes every one that is, whoever set it.
 
 ## Gotchas that apply everywhere
@@ -109,4 +112,5 @@ Unit tests and CI can't cover these. They need a hand test; say in the PR what w
 | Mic: mute sync, gain, monitoring | Blue Yeti |
 | Keyboard: list, live remap, lock screen, new login, reset | Corsair K70 CORE RGB |
 | Keychron: everything in docs/keychron.md | Keychron V6 Max ANSI with knob |
+| Lights | Dominator Titanium DDR5, 3x NZXT RGB Controller, Kraken Elite 2024 ring, G502 HERO |
 | Tray, widget, window raise | KDE Plasma 6 Wayland |

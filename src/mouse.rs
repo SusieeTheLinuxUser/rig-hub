@@ -219,6 +219,19 @@ pub struct Mouse {
 }
 
 impl Mouse {
+    /// (profile, stage) the mouse is on, when ratbagd believes in another one. Its next commit
+    /// would put the mouse back on that one.
+    pub fn stage_to_tell(&self, hid: Option<u32>, stage: Option<u8>) -> Option<(&OwnedObjectPath, &OwnedObjectPath)> {
+        let (p, stage) = (self.profile_for(hid)?, stage?);
+        let r = p.resolutions.iter().find(|r| r.index == u32::from(stage))?;
+        (!p.active || !r.active).then_some((&p.path, &r.path))
+    }
+
+    /// The number the mouse itself uses for a stage of the profile in use. None: a stage of another profile.
+    pub fn stage_index(&self, hid: Option<u32>, stage: &OwnedObjectPath) -> Option<u8> {
+        self.profile_for(hid)?.resolutions.iter().find(|r| r.path == *stage)?.index.try_into().ok()
+    }
+
     pub fn active(&self) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.active)
     }
@@ -635,7 +648,7 @@ impl HidppDpi {
         let mut buf = [0u8; 20];
         while Instant::now() < deadline {
             let n = self.dev.read_timeout(&mut buf, 100)?;
-            match reply(&buf[..n], feature) {
+            match reply(&buf[..n], feature, func) {
                 Some(Ok(())) => return Ok(buf),
                 Some(Err(code)) => bail!("HID++ error {code:#04x}"),
                 None => {}
@@ -647,6 +660,18 @@ impl HidppDpi {
     /// 0-based index of the active DPI stage.
     pub fn stage(&self) -> Result<u8> {
         Ok(self.request(self.feature, 0x0B, &[])?[4])
+    }
+
+    /// Switch to a stage at once, like the mouse's own DPI buttons. Nothing is written to its memory.
+    pub fn set_stage(&self, index: u8) -> Result<()> {
+        self.request(self.feature, 0x0C, &[index]).map(|_| ())
+    }
+
+    /// Wait until the mouse says by itself that its profile or stage changed. A failed read counts
+    /// as a change: the next question finds out what is wrong.
+    pub fn changed(&self, wait: Duration) -> bool {
+        let mut buf = [0u8; 20];
+        self.dev.read_timeout(&mut buf, wait.as_millis() as i32).map_or(true, |n| news(&buf[..n], self.feature))
     }
 }
 
@@ -669,16 +694,22 @@ fn request_msg(feature: u8, func: u8, params: &[u8]) -> Result<[u8; 7]> {
     Ok(msg)
 }
 
-/// Is report `r` the answer to our request on `feature`? None: someone else's report, keep reading.
+/// Is report `r` the answer to our request `func` on `feature`? None: someone else's report, keep
+/// reading. Every program gets every answer, also another Rig Hub's.
 /// An error report shifts everything one byte: [id, device, 0x8F|0xFF, feature, function|swid, code].
-fn reply(r: &[u8], feature: u8) -> Option<std::result::Result<(), u8>> {
+fn reply(r: &[u8], feature: u8, func: u8) -> Option<std::result::Result<(), u8>> {
     if r.len() < 5 || !matches!(r[0], 0x10 | 0x11) || r[1] != 0xFF {
         return None;
     }
     match r[2] {
-        0x8F | 0xFF => (r.len() >= 6 && r[3] == feature && r[4] & 0x0F == SWID).then(|| Err(r[5])),
-        f => (f == feature && r[3] & 0x0F == SWID).then_some(Ok(())),
+        0x8F | 0xFF => (r.len() >= 6 && r[3] == feature && r[4] == func << 4 | SWID).then(|| Err(r[5])),
+        f => (f == feature && r[3] == func << 4 | SWID).then_some(Ok(())),
     }
+}
+
+/// A report nobody asked for (software id 0) from `feature`.
+fn news(r: &[u8], feature: u8) -> bool {
+    matches!(r, [0x10 | 0x11, 0xFF, f, id, ..] if *f == feature && id & 0x0F == 0)
 }
 
 /// The closest value ratbagd takes: it drops one it doesn't list, without an error.
@@ -839,26 +870,65 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "switches the DPI of a real G502 HERO and back"]
+    fn the_real_stage_switches_at_once() {
+        let m = HidppDpi::open(&HidApi::new().unwrap(), "usb:046d:c08b:0").unwrap();
+        let old = m.stage().unwrap();
+        let other = u8::from(old == 0);
+        for to in [other, old] {
+            let t = Instant::now();
+            m.set_stage(to).unwrap();
+            println!("stage {to}: {} ms, says so by itself: {}", t.elapsed().as_millis(), m.changed(Duration::from_millis(300)));
+            assert_eq!(m.stage().unwrap(), to);
+        }
+    }
+
+    #[test]
+    fn ratbagd_hears_about_a_stage_it_missed() {
+        let m = mouse(vec![prof(0, true, &[400, 800])]);
+        let on = m.profiles[0].resolutions.iter().find(|r| r.active).map(|r| r.index as u8);
+        for i in 0..2 {
+            assert_eq!(m.stage_to_tell(None, Some(i)).is_some(), on != Some(i));
+        }
+        assert_eq!(m.stage_to_tell(None, None), None);
+        // the right stage, but of a profile ratbagd doesn't think is in use
+        let m = mouse(vec![prof(0, true, &[400, 800]), prof(1, false, &[400, 800])]);
+        let on = m.profiles[1].resolutions.iter().find(|r| r.active).map_or(0, |r| r.index as u8);
+        assert!(m.stage_to_tell(Some(1), Some(on)).is_some());
+        assert_eq!(m.stage_to_tell(None, Some(9)), None);
+    }
+
+    #[test]
+    fn only_news_from_the_right_feature_counts() {
+        assert!(news(&[0x11, 0xFF, 0x0C, 0x10, 2], 0x0C));
+        assert!(!news(&[0x11, 0xFF, 0x0C, 0xBA, 2], 0x0C), "an answer to our question");
+        assert!(!news(&[0x11, 0xFF, 0x0D, 0x10, 2], 0x0C));
+        assert!(!news(&[], 0x0C));
+    }
+
+    #[test]
     fn hidpp_replies() {
         // getCurrentDpiIndex on feature 0x0E answered: stage 2
-        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA, 0x02, 0, 0], 0x0E), Some(Ok(())));
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA, 0x02, 0, 0], 0x0E, 0x0B), Some(Ok(())));
         // HID++ 2.0 error for our request (ERR_INVALID_ARGUMENT)
-        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xBA, 0x02, 0], 0x0E), Some(Err(0x02)));
+        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xBA, 0x02, 0], 0x0E, 0x0B), Some(Err(0x02)));
         // HID++ 1.0 error, e.g. a receiver whose mouse is asleep (ERR_RESOURCE_ERROR)
-        assert_eq!(reply(&[0x10, 0xFF, 0x8F, 0x0E, 0xBA, 0x09, 0], 0x0E), Some(Err(0x09)));
+        assert_eq!(reply(&[0x10, 0xFF, 0x8F, 0x0E, 0xBA, 0x09, 0], 0x0E, 0x0B), Some(Err(0x09)));
+        // the answer to another question, e.g. which profile is on
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0x4A, 0x00, 1, 0], 0x0E, 0x0B), None);
         // another app's request (different software id) or another feature: not ours
-        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xB1, 0x02, 0, 0], 0x0E), None);
-        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x05, 0xBA, 0x02, 0], 0x0E), None);
-        assert_eq!(reply(&[0x01, 0x00, 0x00], 0x0E), None); // a plain mouse report
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xB1, 0x02, 0, 0], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x05, 0xBA, 0x02, 0], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x01, 0x00, 0x00], 0x0E, 0x0B), None); // a plain mouse report
         // an error reply whose device index isn't 0xFF is for another device
-        assert_eq!(reply(&[0x10, 0x05, 0x8F, 0x0E, 0xBA, 0x09, 0], 0x0E), None);
-        assert_eq!(reply(&[0x11, 0x02, 0xFF, 0x0E, 0xBA, 0x02, 0], 0x0E), None);
+        assert_eq!(reply(&[0x10, 0x05, 0x8F, 0x0E, 0xBA, 0x09, 0], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11, 0x02, 0xFF, 0x0E, 0xBA, 0x02, 0], 0x0E, 0x0B), None);
         // an error reply too short to carry its code: keep waiting for the real one
-        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xBA], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xBA], 0x0E, 0x0B), None);
         // an error reply on our feature but another app's software id
-        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xB1, 0x02, 0], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xB1, 0x02, 0], 0x0E, 0x0B), None);
         // a 5-byte HID++ 1.0 reply (short report) still matches on feature + swid
-        assert_eq!(reply(&[0x10, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), Some(Ok(())));
+        assert_eq!(reply(&[0x10, 0xFF, 0x0E, 0xBA, 0x02], 0x0E, 0x0B), Some(Ok(())));
     }
 
     #[test]
@@ -993,24 +1063,24 @@ mod tests {
     #[test]
     fn hidpp_replies_survive_junk() {
         // empty and tiny reads: keep waiting, never panic
-        assert_eq!(reply(&[], 0x0E), None);
-        assert_eq!(reply(&[0x11], 0x0E), None);
-        assert_eq!(reply(&[0x11, 0xFF], 0x0E), None);
-        assert_eq!(reply(&[0x11, 0xFF, 0x0E], 0x0E), None);
-        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA], 0x0E), None);
+        assert_eq!(reply(&[], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11, 0xFF], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0xBA], 0x0E, 0x0B), None);
         // wrong report ids: not ours
-        assert_eq!(reply(&[0x01, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), None);
-        assert_eq!(reply(&[0xA1, 0xFF, 0x0E, 0xBA, 0x02], 0x0E), None);
+        assert_eq!(reply(&[0x01, 0xFF, 0x0E, 0xBA, 0x02], 0x0E, 0x0B), None);
+        assert_eq!(reply(&[0xA1, 0xFF, 0x0E, 0xBA, 0x02], 0x0E, 0x0B), None);
         // ours but a feature nobody asked about
-        assert_eq!(reply(&[0x11, 0xFF, 0x00, 0xBA, 0x02], 0x0E), None);
+        assert_eq!(reply(&[0x11, 0xFF, 0x00, 0xBA, 0x02], 0x0E, 0x0B), None);
         // the longest real reply (20 bytes, whatever else landed in the buffer after it)
         let mut full = [0u8; 20];
         full[..5].copy_from_slice(&[0x10, 0xFF, 0x0E, 0xBA, 0x02]);
-        assert_eq!(reply(&full, 0x0E), Some(Ok(())));
+        assert_eq!(reply(&full, 0x0E, 0x0B), Some(Ok(())));
         // an error report has the same 20-byte length, bytes shifted one right
         let mut err = [0u8; 20];
         err[..6].copy_from_slice(&[0x10, 0xFF, 0x8F, 0x0E, 0xBA, 0x02]);
-        assert_eq!(reply(&err, 0x0E), Some(Err(0x02)));
+        assert_eq!(reply(&err, 0x0E, 0x0B), Some(Err(0x02)));
     }
 
     #[test]
@@ -1185,7 +1255,7 @@ mod prop_tests {
     proptest! {
         #[test]
         fn reply_never_panics_on_any_report_bytes(r in proptest::collection::vec(any::<u8>(), 0..40), feature in any::<u8>()) {
-            let _ = reply(&r, feature);
+            let _ = reply(&r, feature, 0x0B);
         }
 
         #[test]
@@ -1211,7 +1281,7 @@ mod prop_tests {
         ) {
             let mut r = vec![0x11, 0xFF, feature, 0xB0 | SWID, 0x42];
             r.extend_from_slice(&tail);
-            prop_assert_eq!(reply(&r, feature), Some(Ok(())));
+            prop_assert_eq!(reply(&r, feature, 0x0B), Some(Ok(())));
         }
 
         #[test]
@@ -1225,7 +1295,7 @@ mod prop_tests {
                 for marker in [0x8Fu8, 0xFF] {
                     let mut e = vec![id, 0xFF, marker, feature, 0xB0 | SWID, code];
                     e.extend_from_slice(&tail);
-                    prop_assert_eq!(reply(&e, feature), Some(Err(code)));
+                    prop_assert_eq!(reply(&e, feature, 0x0B), Some(Err(code)));
                 }
             }
         }

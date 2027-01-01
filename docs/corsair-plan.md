@@ -13,7 +13,7 @@ The machine this is written for (from `lsusb`):
 | Logitech G502 SE HERO | `046d:c08b` | already in Rig Hub (ratbagd + HID++) |
 | Blue Yeti | `046d:0ab7` | already in Rig Hub (`amixer`) |
 | NZXT Kraken Elite V2 | `1e71:3012` | already in Rig Hub |
-| 3× NZXT RGB Controller | `1e71:2021` | RGB, still out of scope |
+| 3× NZXT RGB Controller | `1e71:2021` | lights, through a hidden OpenRGB (docs/lights.md) |
 
 ## What the K70 CORE RGB speaks
 

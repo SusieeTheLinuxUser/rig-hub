@@ -36,6 +36,8 @@ pub struct Settings {
     pub eq_apps: BTreeMap<String, String>,
     /// what the user switched on or off in the tray menu, by row key; the rest is up to the row
     pub tray_rows: BTreeMap<String, bool>,
+    #[cfg(target_os = "linux")]
+    pub lights: crate::lights::Lights,
 }
 
 /// One of the user's own equalizer presets: dB for each of the ten bands.
@@ -68,6 +70,8 @@ impl Default for Settings {
             eq_custom: Vec::new(),
             eq_apps: BTreeMap::new(),
             tray_rows: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            lights: Default::default(),
         }
     }
 }
@@ -158,6 +162,8 @@ impl Settings {
         field!(eq_custom);
         field!(eq_apps);
         field!(tray_rows);
+        #[cfg(target_os = "linux")]
+        field!(lights);
         (s.in_range(), dropped)
     }
 
@@ -183,6 +189,8 @@ impl Settings {
         field!(eq_custom);
         field!(eq_apps);
         field!(tray_rows);
+        #[cfg(target_os = "linux")]
+        field!(lights);
     }
 
     /// Values loaded from the file only fill the UI; only a user change is ever sent to
@@ -367,6 +375,8 @@ pub struct State {
     /// None = no keyboard on the cable yet whose firmware could be looked up
     #[cfg(target_os = "linux")]
     pub kc_firmware: Option<KcFirmware>,
+    #[cfg(target_os = "linux")]
+    pub lights: crate::lights::Engine,
     pub headset: Dev<audio::Headset>,
     /// the headset as a sound device: volume, mic, codec
     #[cfg(target_os = "linux")]
@@ -392,6 +402,9 @@ pub struct State {
     pub batteries: Vec<audio::PowerDevice>,
     pub mic: Dev<Mic>,
     pub busy: Option<&'static str>,
+    /// the mouse is being written; unlike `busy` an LCD upload can't overwrite it
+    #[cfg(target_os = "linux")]
+    pub mouse_saving: bool,
     /// an LCD image/rotation upload is queued or running. Set by the UI when it sends one,
     /// cleared by the cooler worker in the same update that stores the result, so rotation
     /// and image picking never read a stale `lcd_angle` (`busy` is shared with the mouse).
@@ -469,7 +482,7 @@ pub fn lock_state(st: &Shared) -> MutexGuard<'_, State> {
     st.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn update(st: &Shared, ctx: &Context, f: impl FnOnce(&mut State)) {
+pub fn update(st: &Shared, ctx: &Context, f: impl FnOnce(&mut State)) {
     f(&mut lock_state(st));
     ctx.request_repaint();
 }
@@ -506,7 +519,7 @@ pub fn set_toast(s: &mut State, text: impl Into<String>, error: bool) {
     }
 }
 
-fn toast(st: &Shared, ctx: &Context, text: impl Into<String>, error: bool) {
+pub fn toast(st: &Shared, ctx: &Context, text: impl Into<String>, error: bool) {
     update(st, ctx, |s| set_toast(s, text, error));
 }
 
@@ -619,6 +632,8 @@ pub struct Workers {
     pub keyboard: Sender<KeyboardCmd>,
     #[cfg(target_os = "linux")]
     pub keychron: Sender<KeychronCmd>,
+    #[cfg(target_os = "linux")]
+    pub lights: Sender<crate::lights::Cmd>,
     pub headset: Sender<HeadsetCmd>,
     #[cfg(target_os = "linux")]
     /// (the sink the page showed, what to do): an edit never lands on another headset
@@ -703,6 +718,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
             s.mouse = Dev::Missing("The mouse worker crashed; restarting it.".into());
             s.dpi_stage = None; // the next mouse may not report one
             s.hid_profile = None;
+            s.mouse_saving = false;
             if s.busy == Some(MOUSE_BUSY) {
                 s.busy = None;
             }
@@ -731,6 +747,14 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
             }
         },
         keychron,
+    );
+    #[cfg(target_os = "linux")]
+    let lights = go(
+        "lights",
+        &st,
+        &ctx,
+        |s| s.lights = crate::lights::Engine::Failed("The lights worker crashed; restarting it.".into()),
+        crate::lights::worker,
     );
     let headset = go(
         "headset",
@@ -793,6 +817,8 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         keyboard,
         #[cfg(target_os = "linux")]
         keychron,
+        #[cfg(target_os = "linux")]
+        lights,
         headset,
         #[cfg(target_os = "linux")]
         sound,
@@ -1061,6 +1087,16 @@ fn save_mouse(
         }
         done
     };
+    let (hid, stage) = {
+        let s = lock_state(st);
+        (s.hid_profile, s.dpi_stage)
+    };
+    // the commit also puts the mouse on the stage ratbagd knows. Not worth failing the save for
+    if let Some((profile, stage)) = m.stage_to_tell(hid, stage)
+        && let Err(e) = rb.use_stage(profile, stage)
+    {
+        eprintln!("mouse: ratbagd doesn't know the DPI stage in use: {e:#}");
+    }
     let was_set = set(edits);
     let committed = was_set.is_ok();
     match was_set.and_then(|()| rb.commit(device)) {
@@ -1129,6 +1165,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
     // the HID++ calibration pair (sample, device, resolved profile); resolved is mirrored
     // into State.hid_profile on every change for the UI
     let mut calib = HidCalib { resolved: lock_state(&st).hid_profile, ..Default::default() };
+    let mut osd = Osd::default();
     let mut popup: Option<notify_rust::NotificationHandle> = None;
     let mut reload = true;
     // look again now and then while missing (ratbagd started later, mouse plugged in or back from an unplug)
@@ -1172,17 +1209,23 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             // a command is over only now that State has what the mouse has: the page compares its
             // edits with that. Only our own marker: an LCD upload may have set it meanwhile
             update(&st, &ctx, |s| {
+                s.mouse_saving = false;
                 if s.busy == Some(MOUSE_BUSY) {
                     s.busy = None;
                 }
             });
         }
 
+        // Commit() answers before the flash is written, and a read in between can make that
+        // write fail (seen on a G502 HERO): leave the mouse alone until the second reload
+        let live = hidpp.as_ref().filter(|_| recheck_at.is_none());
         let next = match trial_over(&st, Instant::now()) {
             Some(undo) => Ok(undo),
-            None => rx.recv_timeout(Duration::from_millis(400)),
+            None => next_mouse_cmd(rx, live),
         };
         match next {
+            // through ratbagd this would write the flash first, and take seconds
+            Ok(ref cmd) if switch_stage(&st, live, calib.sample.map(|s| s.0), cmd) => {}
             Ok(cmd) => {
                 let trial = lock_state(&st).mouse_trial.clone();
                 let (model, part) = match (&cmd, &trial) {
@@ -1226,7 +1269,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                         continue;
                     }
                 }
-                update(&st, &ctx, |s| s.busy = Some(MOUSE_BUSY));
+                update(&st, &ctx, |s| (s.busy, s.mouse_saving) = (Some(MOUSE_BUSY), true));
                 let mut edits = match (&cmd, trial) {
                     (MouseCmd::Save(_, edits, _), _) => Some(edits.clone()),
                     (MouseCmd::Undo, Some(t)) => Some(t.undo),
@@ -1277,12 +1320,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
         }
 
         // live DPI tracking: catches the mouse's own DPI buttons
-        let Some(h) = &hidpp else { continue };
-        // Commit() answers before the flash is written, and a read in between can make that
-        // write fail (seen on a G502 HERO): leave the mouse alone until the second reload
-        if recheck_at.is_some() {
-            continue;
-        }
+        let Some(h) = hidpp.as_ref().filter(|_| recheck_at.is_none()) else { continue };
         let now = match (h.profile(), h.stage()) {
             (Ok(p), Ok(s)) => {
                 hidpp_read_fails = 0;
@@ -1308,12 +1346,11 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
         // and the UI picks that profile for the DPI readouts. Each delta is anchored at the
         // previously RESOLVED index (not ratbagd's stale active one), so a second hardware
         // switch moves from the first switch's result, not from the same stale profile again.
+        // the first reading only finds out what the mouse is on
+        let first = calib.sample.is_none();
         let (profile_changed, stage_changed) = on_reading(&st, &ctx, &mut calib, now);
-        if profile_changed {
-            reload = true;
-            continue;
-        }
-        if !stage_changed || !lock_state(&st).settings.notify_dpi {
+        reload |= profile_changed;
+        if first || !(stage_changed || profile_changed) || !lock_state(&st).settings.notify_dpi {
             continue;
         }
         let dpi = {
@@ -1326,6 +1363,9 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             })
         };
         let body = dpi.unwrap_or_else(|| format!("Stage {}", now.1 + 1));
+        if osd.show("input-mouse", &body) {
+            continue;
+        }
         // reuse one notification so fast clicking doesn't stack a pile of them
         match &mut popup {
             Some(n) => {
@@ -1344,6 +1384,68 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     .ok();
             }
         }
+    }
+}
+
+/// The next command, or Timeout when it is time to look at the mouse: at once when it says that
+/// something changed, and every 300 ms for mice that say nothing.
+#[cfg(target_os = "linux")]
+fn next_mouse_cmd(rx: &Receiver<MouseCmd>, mouse: Option<&crate::mouse::HidppDpi>) -> Result<MouseCmd, RecvTimeoutError> {
+    let Some(mouse) = mouse else { return rx.recv_timeout(Duration::from_millis(400)) };
+    for _ in 0..3 {
+        match rx.try_recv() {
+            Ok(cmd) => return Ok(cmd),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        if mouse.changed(Duration::from_millis(100)) {
+            break;
+        }
+    }
+    Err(RecvTimeoutError::Timeout)
+}
+
+/// "Use now" on a stage of the profile in use, straight to the mouse. false: ratbagd has to do it.
+#[cfg(target_os = "linux")]
+/// `profile` is the one `State` was read on.
+fn switch_stage(st: &Shared, mouse: Option<&crate::mouse::HidppDpi>, profile: Option<u16>, cmd: &MouseCmd) -> bool {
+    let (Some(mouse), MouseCmd::Activate(model, stage, "Resolution")) = (mouse, cmd) else { return false };
+    let index = {
+        let s = lock_state(st);
+        s.mouse.ok().filter(|m| m.model == *model).and_then(|m| m.stage_index(s.hid_profile, stage))
+    };
+    // the mouse only takes a number, which means another DPI if its profile button was just pressed
+    index.is_some_and(|n| profile.is_some() && mouse.profile().ok() == profile && mouse.set_stage(n).is_ok())
+}
+
+/// KDE's own big message in the middle of the screen, the one for the volume. It also shows over
+/// games, replaces the one before and goes away by itself.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Osd(Option<zbus::Connection>);
+
+#[cfg(target_os = "linux")]
+impl Osd {
+    /// false: not on KDE, or Plasma didn't take it.
+    fn show(&mut self, icon: &str, text: &str) -> bool {
+        if !std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().contains("KDE") {
+            return false;
+        }
+        let old = self.0.take();
+        let shown = crate::mouse::zbus_timeout(
+            Duration::from_secs(1),
+            async {
+                let bus = match old {
+                    Some(bus) => bus,
+                    None => zbus::Connection::session().await?,
+                };
+                bus.call_method(Some("org.kde.plasmashell"), "/org/kde/osdService", Some("org.kde.osdService"), "showText", &(icon, text)).await?;
+                Ok(bus)
+            },
+            "KDE on-screen message",
+        );
+        self.0 = shown.ok();
+        self.0.is_some()
     }
 }
 
@@ -1599,6 +1701,10 @@ fn mouse_done(st: &mut State, before: Option<&crate::mouse::Edits>, cmd: &MouseC
     };
     if let (Dev::Ok(m), Some(edits)) = (&mut st.mouse, edits) {
         edits.apply(m);
+    }
+    // the stage read before the switch is old now, and the next save must not go back to it
+    if matches!(cmd, MouseCmd::Activate(..)) {
+        st.dpi_stage = None;
     }
     match cmd {
         MouseCmd::Save(model, _, true) => {
@@ -3121,6 +3227,18 @@ mod tests {
         assert!(st.settings.lcd_angle == 90.0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_switch_forgets_the_stage_read_before_it() {
+        let none = crate::mouse::Edits::default();
+        let activate = MouseCmd::Activate("m".into(), zbus::OwnedObjectPath::try_from("/r").unwrap(), "Resolution");
+        let mut st = State { dpi_stage: Some(3), ..Default::default() };
+        mouse_done(&mut st, None, &activate, None);
+        assert_eq!(st.dpi_stage, Some(3), "it was refused");
+        mouse_done(&mut st, Some(&none), &activate, None);
+        assert_eq!(st.dpi_stage, None);
+    }
+
     /// Writes to the mouse that is plugged in: its last button and a DPI stage, then both back.
     /// Quit Rig Hub first: its HID++ reads can make the flash write fail.
     #[cfg(target_os = "linux")]
@@ -3135,7 +3253,12 @@ mod tests {
         assert!(b.action != Action::Macro && b.action != Action::None);
         let dpi = *r.allowed.iter().find(|d| **d != r.dpi).unwrap();
         let edits = Edits { buttons: [((p.index, b.index), Action::None)].into(), dpi: [((p.index, r.index), dpi)].into() };
-        let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(m.clone()), ..Default::default() }));
+        // on a stage ratbagd doesn't know about, as after the mouse's own DPI buttons
+        let live = crate::mouse::HidppDpi::open(&hidapi::HidApi::new().unwrap(), &m.model).unwrap();
+        let was = live.stage().unwrap();
+        let other = p.resolutions.iter().find(|r| !r.active).unwrap().index as u8;
+        live.set_stage(other).unwrap();
+        let st = Arc::new(Mutex::new(State { mouse: Dev::Ok(m.clone()), dpi_stage: Some(other), ..Default::default() }));
         // no unwrap between the two saves: whatever happens, the old settings go back
         let undo = Edits { buttons: [((p.index, b.index), b.action.clone())].into(), dpi: [((p.index, r.index), r.dpi)].into() };
         let differs = |e: &Edits| rb.load().map(|m| { let mut e = e.clone(); e.prune(&m); e });
@@ -3147,10 +3270,14 @@ mod tests {
         }
         let back = save_mouse(&st, &rb, &m.path, &undo, &MouseCmd::Undo);
         let restored = differs(&undo);
-        println!("{first:?}\n{saved:?}\n{back:?}\n{restored:?}");
+        std::thread::sleep(Duration::from_secs(3));
+        let stage = live.stage();
+        let _ = live.set_stage(was);
+        println!("{first:?}\n{saved:?}\n{back:?}\n{restored:?}\nstage {other}, after saving {stage:?}");
         assert!(restored.unwrap().is_empty(), "the mouse has its old settings again");
         assert!(saved.unwrap().is_empty(), "the mouse had the edits");
         assert_eq!((first.unwrap(), back.unwrap()), (undo, edits));
+        assert_eq!(stage.unwrap(), other, "saving leaves the DPI stage alone");
     }
 
     /// The whole worker on the real mouse: a "risky" save nobody confirms is gone after 15 s.
@@ -3690,12 +3817,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-fields-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
-        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x","eq_on":1,"eq_preset":5,"eq_custom":5,"eq_apps":5,"tray_rows":5}"#;
+        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x","eq_on":1,"eq_preset":5,"eq_custom":5,"eq_apps":5,"tray_rows":5,"lights":5}"#;
         std::fs::write(&p, bad).unwrap();
         let s = Settings::load_from(&p);
         assert!(s == Settings::default(), "no good field is left, so all defaults");
         // this file names every field; a new Settings field must also join load_from's field! list
-        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), 13);
+        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), if cfg!(target_os = "linux") { 14 } else { 13 });
         assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), bad);
         let _ = std::fs::remove_dir_all(&dir);
     }
