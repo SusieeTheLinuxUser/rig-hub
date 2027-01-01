@@ -269,11 +269,12 @@ enum TrayMsg {
 struct Tray {
     _icon: tray_icon::TrayIcon,
     menu: Menu,
-    /// greyed-out status rows at the top of the menu, one per `status_rows` entry
+    /// greyed-out status rows at the top of the menu, one per `shown_rows` entry
     rows: Vec<MenuItem>,
     show: MenuItem,
     bug: MenuItem,
     quit: MenuItem,
+    /// the status file's last content, "" before the first
     last: String,
 }
 
@@ -310,14 +311,14 @@ impl Tray {
     }
 
     fn refresh(&mut self, st: &State) {
-        let rows = status_rows(st);
+        let rows = shown_rows(st);
         let all = rows.iter().map(|(l, v)| format!("{l}  {v}")).collect::<Vec<_>>();
-        let joined = all.join("\n");
-        if joined == self.last {
+        let status = status_json(st, &rows);
+        if status == self.last {
             return;
         }
         if self.rows.len() != rows.len() {
-            // a battery came or went
+            // a battery came or went, or the user switched a row
             for item in self.rows.drain(..) {
                 let _ = self.menu.remove(&item);
             }
@@ -330,44 +331,72 @@ impl Tray {
         for (item, text) in self.rows.iter().zip(&all) {
             item.set_text(text);
         }
-        let _ = self._icon.set_tooltip(Some(&joined));
+        let _ = self._icon.set_tooltip(Some(if all.is_empty() { "Rig Hub".into() } else { all.join("\n") }));
         // on a failed write keep `last` stale, so the next refresh tries again
-        if write_status(st, &rows) {
-            self.last = joined;
+        if write_status(&status) {
+            self.last = status;
         }
     }
 }
 
-/// (label, value) for everything worth a glance: the tray menu and the KDE widget both show these.
-fn status_rows(st: &State) -> Vec<(String, String)> {
-    let mut rows = vec![(
-        "🎧 Headset".to_string(),
-        match &st.headset {
-            Dev::Ok(h) => match &h.battery {
-                audio::Battery::Level(p) => format!("{p}%"),
-                audio::Battery::Charging(Some(p)) => format!("{p}% ⚡"),
-                audio::Battery::Charging(None) => "charging ⚡".into(),
-                audio::Battery::Off => "off".into(),
-                audio::Battery::Unknown => "unknown".into(),
-                audio::Battery::Absent => "connected".into(),
-            },
-            // still looking, or headsetcontrol found nothing: not "off"
-            // ("off" is a receiver that answered for a headset that did not)
-            _ => "–".into(),
+/// One reading worth a glance, for the tray menu and the KDE widget.
+struct StatusRow {
+    /// what Settings remembers the user's choice by
+    key: String,
+    label: String,
+    value: String,
+    /// batteries are shown unless switched off, everything else only when switched on
+    battery: bool,
+}
+
+impl StatusRow {
+    fn is_on(&self, s: &Settings) -> bool {
+        s.tray_rows.get(&self.key).copied().unwrap_or(self.battery)
+    }
+}
+
+/// Every reading there is, shown or not.
+fn status_rows(st: &State) -> Vec<StatusRow> {
+    let row = |key: &str, label: &str, value: String, battery| StatusRow { key: key.into(), label: label.into(), value, battery };
+    let headset = match &st.headset {
+        Dev::Ok(h) => match &h.battery {
+            audio::Battery::Level(p) => format!("{p}%"),
+            audio::Battery::Charging(Some(p)) => format!("{p}% ⚡"),
+            audio::Battery::Charging(None) => "charging ⚡".into(),
+            audio::Battery::Off => "off".into(),
+            audio::Battery::Unknown => "unknown".into(),
+            audio::Battery::Absent => "no battery".into(),
         },
-    )];
+        // still looking, or headsetcontrol found nothing: not "off"
+        // ("off" is a receiver that answered for a headset that did not)
+        _ => "–".into(),
+    };
+    let mut rows = vec![row("headset", "🎧 Headset", headset, true)];
     for b in &st.batteries {
-        rows.push((format!("🔋 {}", b.name), format!("{}{}", b.level, if b.charging { " ⚡" } else { "" })));
+        let value = format!("{}{}", b.level, if b.charging { " ⚡" } else { "" });
+        // two controllers of one model have the same name, but not the same serial
+        let id = if b.serial.is_empty() { &b.name } else { &b.serial };
+        rows.push(row(&format!("battery:{id}"), &format!("🔋 {}", b.name), value, true));
     }
     let status = st.liquid.as_ref();
     let or_dash = |v: Option<String>| v.unwrap_or_else(|| "–".into());
     // an unreadable hwmon file is unknown ("–"), not a fake 0.0 °C / 0 rpm
-    rows.push(("💧 Liquid".into(), or_dash(status.and_then(|s| s.liquid_c).map(|t| format!("{t:.1} °C")))));
-    rows.push(("🌡 CPU".into(), or_dash(st.cpu_c.map(|c| format!("{c:.0} °C")))));
-    rows.push(("🌀 Pump".into(), or_dash(status.and_then(|s| s.pump_rpm).map(|r| format!("{r} rpm")))));
-    rows.push(("🌀 Fans".into(), or_dash(status.and_then(|s| s.fan_rpm).map(|r| format!("{r} rpm")))));
-    rows.push(("🖱 Mouse".into(), or_dash(current_dpi(st).map(|d| format!("{d} DPI")))));
+    rows.push(row("liquid", "💧 Liquid", or_dash(status.and_then(|s| s.liquid_c).map(|t| format!("{t:.1} °C"))), false));
+    rows.push(row("cpu", "🌡 CPU", or_dash(st.cpu_c.map(|c| format!("{c:.0} °C"))), false));
+    rows.push(row("pump", "🌀 Pump", or_dash(status.and_then(|s| s.pump_rpm).map(|r| format!("{r} rpm"))), false));
+    rows.push(row("fans", "🌀 Fans", or_dash(status.and_then(|s| s.fan_rpm).map(|r| format!("{r} rpm"))), false));
+    rows.push(row("mouse", "🖱 Mouse", or_dash(current_dpi(st).map(|d| format!("{d} DPI"))), false));
     rows
+}
+
+/// (label, value) of the rows to show. A headset that isn't there or has no battery is left out.
+fn shown_rows(st: &State) -> Vec<(String, String)> {
+    let no_battery = st.headset.ok().is_none_or(|h| h.battery == audio::Battery::Absent);
+    status_rows(st)
+        .into_iter()
+        .filter(|r| r.is_on(&st.settings) && !(r.key == "headset" && no_battery))
+        .map(|r| (r.label, r.value))
+        .collect()
 }
 
 /// Somewhere only this user can write, never a shared /tmp where another user could plant files
@@ -452,15 +481,19 @@ fn status_path() -> Option<PathBuf> {
     Some(private_dir()?.join("rig-hub-status.json"))
 }
 
-fn write_status(st: &State, rows: &[(String, String)]) -> bool {
+fn status_json(st: &State, rows: &[(String, String)]) -> String {
     let panel = match st.headset.ok().map(|h| &h.battery) {
         Some(audio::Battery::Level(p) | audio::Battery::Charging(Some(p))) => format!("{p}%"),
         Some(audio::Battery::Unknown) => "unknown".to_string(),
         _ => String::new(),
     };
+    serde_json::json!({ "panel": panel, "rows": rows }).to_string()
+}
+
+fn write_status(body: &str) -> bool {
     // nowhere to write yet: false, so the next refresh tries again
     let Some(path) = status_path() else { return false };
-    write_atomic(&path, serde_json::json!({ "panel": panel, "rows": rows }).to_string(), false)
+    write_atomic(&path, body, false)
 }
 
 /// Write then rename, so readers (the widget, Plasma) never see half a file. `durable`
@@ -2694,7 +2727,7 @@ impl App {
                     failed = Some(format!("Autostart: {e:#}"));
                 }
             }
-            toggle(ui, p, &mut s.close_to_tray, "Keep running in the tray when closed", "Battery, temps and DPI stay one click away in the system tray.");
+            toggle(ui, p, &mut s.close_to_tray, "Keep running in the tray when closed", "Your batteries stay one click away in the system tray.");
             toggle(ui, p, &mut s.notify_dpi, "Notify when DPI changes", "Pop up the new DPI when you press the DPI buttons on your mouse.");
             toggle(ui, p, &mut s.notify_battery, "Warn when headset battery is low", "At 15%, and again at 5%.");
         });
@@ -2702,6 +2735,17 @@ impl App {
         if let Some(e) = failed {
             set_toast(st, e, true);
         }
+        card(ui, p, "Tray menu", |ui| {
+            let also = if cfg!(target_os = "linux") { " The KDE widget shows the same." } else { "" };
+            ui.label(RichText::new(format!("What you see when you point at or right-click the tray icon.{also}")).color(p.sub));
+            ui.add_space(6.0);
+            for r in status_rows(st) {
+                let mut on = r.is_on(&st.settings);
+                if toggle(ui, p, &mut on, &r.label, &r.value) {
+                    st.settings.tray_rows.insert(r.key, on);
+                }
+            }
+        });
         card(ui, p, "About", |ui| {
             ui.label(format!("Rig Hub {VERSION}  ·  GPL-3.0-or-later"));
             ui.horizontal(|ui| {
@@ -3315,7 +3359,7 @@ mod status_tests {
     fn rows_show_all_readings() {
         let st = state();
         let rows = status_rows(&st);
-        let values: Vec<(String, String)> = rows.iter().map(|(l, v)| (l.clone(), v.clone())).collect();
+        let values: Vec<(String, String)> = rows.into_iter().map(|r| (r.label, r.value)).collect();
         assert!(values.contains(&("🎧 Headset".into(), "42%".into())));
         assert!(values.contains(&("🔋 G305".into(), "57% ⚡".into())));
         assert!(values.contains(&("💧 Liquid".into(), "31.2 °C".into())));
@@ -3325,9 +3369,29 @@ mod status_tests {
     }
 
     #[test]
+    fn the_tray_shows_batteries_and_what_the_user_switched_on() {
+        let labels = |st: &State| shown_rows(st).into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+        let mut st = state();
+        assert_eq!(labels(&st), ["🎧 Headset", "🔋 G305"]);
+        st.settings.tray_rows = [("cpu".into(), true), ("battery:G305".into(), false)].into();
+        assert_eq!(labels(&st), ["🎧 Headset", "🌡 CPU"]);
+        // of two of the same model, only the one that was switched off goes
+        let pad = |serial: &str| audio::PowerDevice { name: "Pad".into(), level: "50%".into(), charging: false, serial: serial.into() };
+        st.batteries = vec![pad("a"), pad("b")];
+        st.settings.tray_rows.insert("battery:a".into(), false);
+        assert_eq!(labels(&st), ["🎧 Headset", "🔋 Pad", "🌡 CPU"]);
+        st.batteries.clear();
+        // no headset, or one without a battery: nothing to say about it
+        st.headset = Dev::Missing("gone".into());
+        assert_eq!(labels(&st), ["🌡 CPU"]);
+        st.headset = Dev::Ok(audio::Headset { battery: audio::Battery::Absent, ..Default::default() });
+        assert_eq!(labels(&st), ["🌡 CPU"]);
+    }
+
+    #[test]
     fn rows_fall_back_to_dashes_when_nothing_is_read() {
         let rows = status_rows(&State::default());
-        let values: Vec<&str> = rows.iter().map(|(l, v)| (l.as_str(), v.as_str()))
+        let values: Vec<&str> = rows.iter().map(|r| (r.label.as_str(), r.value.as_str()))
             .filter(|(l, _)| *l == "💧 Liquid" || *l == "🌡 CPU" || *l == "🌀 Pump" || *l == "🌀 Fans" || *l == "🖱 Mouse")
             .map(|(_, v)| v)
             .collect();
@@ -3338,7 +3402,7 @@ mod status_tests {
             ..Default::default()
         };
         let rows = status_rows(&st);
-        let values: Vec<&str> = rows.iter().map(|(l, v)| (l.as_str(), v.as_str()))
+        let values: Vec<&str> = rows.iter().map(|r| (r.label.as_str(), r.value.as_str()))
             .filter(|(l, _)| *l == "💧 Liquid" || *l == "🌀 Pump" || *l == "🌀 Fans")
             .map(|(_, v)| v)
             .collect();
@@ -3349,12 +3413,12 @@ mod status_tests {
     fn a_missing_headset_is_not_shown_as_off() {
         // Loading and Missing used to fall through to "off", which is only for a
         // headset that answered and has no battery.
-        assert_eq!(status_rows(&State::default())[0], ("🎧 Headset".into(), "–".into()));
+        assert_eq!(status_rows(&State::default())[0].value, "–");
         let missing = State {
             headset: Dev::Missing("No headset found by headsetcontrol.".into()),
             ..Default::default()
         };
-        assert_eq!(status_rows(&missing)[0].1, "–");
+        assert_eq!(status_rows(&missing)[0].value, "–");
         let off = State {
             headset: Dev::Ok(audio::Headset {
                 name: "HS80".into(),
@@ -3365,7 +3429,7 @@ mod status_tests {
             }),
             ..Default::default()
         };
-        assert_eq!(status_rows(&off)[0].1, "off");
+        assert_eq!(status_rows(&off)[0].value, "off");
     }
 
     #[test]

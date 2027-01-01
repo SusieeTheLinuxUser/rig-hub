@@ -30,7 +30,7 @@ irm https://raw.githubusercontent.com/SusieeTheLinuxUser/rig-hub/main/install.ps
 | ❄ **Cooler** | Liquid, CPU, pump and fan readouts. Put any image or GIF on the LCD, rotate it to any angle (handy for upside-down mounts), set brightness. |
 | 🎧 **Headset** | Battery level, sidetone, auto power-off. Warnings at 15% and 5%. On Linux also volume, mic level, Bluetooth codec, and a 10-band equalizer with presets, your own ones, and one per game. |
 | 🎤 **Mic** | Mute (in sync with the hardware button), gain, monitoring, headphone volume. |
-| 📌 **Tray** | Batteries (headset, plus anything UPower sees: UPS, wireless mice, controllers), temps, pump/fan speeds and current DPI in the tray menu. Closing the window keeps it there. |
+| 📌 **Tray** | Batteries and what is charging (headset, plus anything UPower sees: UPS, wireless mice, controllers) in the tray menu. Add temps, pump/fan speeds and current DPI in Settings. Closing the window keeps it there. |
 | 🧩 **KDE widget** | The same at a glance in your Plasma panel: add "Rig Hub" from Add Widgets (Plasma 6). Rig Hub installs it on KDE and keeps it updated along with the app. Needs Rig Hub running. |
 | 🎨 **Themes** | Midnight, Daylight, Catppuccin Mocha, Nord, Dracula, Gruvbox. |
 
