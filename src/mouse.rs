@@ -560,19 +560,18 @@ impl Ratbag {
     /// signal. ratbagd does one thing at a time, so it answers the next question after the write,
     /// and a `Resync` comes in before that answer.
     pub fn commit(&self, device: &OwnedObjectPath) -> Result<bool> {
-        let mut resync = zbus_timeout(
+        let (mut resync, reply) = zbus_timeout(
             self.timeout,
             async {
                 let rule = zbus::MatchRule::builder()
                     .msg_type(zbus::message::Type::Signal)
-                    .sender(BUS)
                     .interface(format!("{BUS}.Device"))
                     .member("Resync")
                     .path(device.as_ref())
                     .build()?;
                 let resync = zbus::MessageStream::for_match_rule(rule, &self.conn, None).await?;
-                proxy(&self.conn, device, "Device").await?.call::<_, _, u32>("Commit", &()).await?;
-                Ok(resync)
+                let reply = proxy(&self.conn, device, "Device").await?.call_method("Commit", &()).await?;
+                Ok((resync, reply))
             },
             "ratbagd commit",
         )?;
@@ -582,8 +581,10 @@ impl Ratbag {
             "ratbagd write",
         )
         .is_ok();
-        let failed = zbus::block_on(futures_lite::future::poll_once(futures_lite::StreamExt::next(&mut resync)));
-        ensure!(!matches!(failed, Some(Some(Ok(_)))), "The mouse didn't take the change.");
+        while let Some(Some(Ok(signal))) = zbus::block_on(futures_lite::future::poll_once(futures_lite::StreamExt::next(&mut resync))) {
+            // any program can send one, only ratbagd's counts
+            ensure!(signal.header().sender() != reply.header().sender(), "The mouse didn't take the change.");
+        }
         Ok(answered)
     }
 }

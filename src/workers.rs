@@ -1163,6 +1163,9 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     Ok(path) => path,
                     Err(e) => {
                         toast(&st, &ctx, e.to_string(), true);
+                        if matches!(cmd, MouseCmd::Keep) {
+                            update(&st, &ctx, |s| s.mouse_trial = None);
+                        }
                         continue;
                     }
                 };
@@ -1171,8 +1174,10 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
                     r => {
                         let why = r.err().map_or("That mouse is no longer connected; the command was dropped.".into(), |e| format!("{e:#}"));
                         toast(&st, &ctx, why, true);
-                        if undoing {
-                            update(&st, &ctx, undo_failed);
+                        match cmd {
+                            MouseCmd::Undo => update(&st, &ctx, undo_failed),
+                            MouseCmd::Keep => update(&st, &ctx, |s| s.mouse_trial = None),
+                            _ => {}
                         }
                         reload = true;
                         continue;
@@ -1541,8 +1546,11 @@ fn hidpp_backoff(fails: u32) -> Duration {
 #[cfg(target_os = "linux")]
 fn mouse_done(st: &mut State, before: Option<&crate::mouse::Edits>, cmd: &MouseCmd, edits: Option<&crate::mouse::Edits>) {
     let Some(before) = before else {
-        if matches!(cmd, MouseCmd::Undo) {
-            undo_failed(st);
+        match cmd {
+            MouseCmd::Undo => undo_failed(st),
+            // the question is answered, even when the kept buttons couldn't be sent again
+            MouseCmd::Keep => st.mouse_trial = None,
+            _ => {}
         }
         return;
     };
@@ -3191,6 +3199,11 @@ mod tests {
         }
         assert!(trial_over(&st, Instant::now() + Duration::from_secs(50)).is_none());
         assert!(trial_over(&st, Instant::now() + Duration::from_secs(61)).is_some());
+        // "keep it" ends it, even if the mouse refuses that too
+        let trial = lock_state(&st).mouse_trial.clone();
+        mouse_done(&mut lock_state(&st), None, &MouseCmd::Keep, Some(&edits(2, 1)));
+        assert!(lock_state(&st).mouse_trial.is_none());
+        lock_state(&st).mouse_trial = trial;
         mouse_done(&mut lock_state(&st), Some(&edits(2, 1)), &MouseCmd::Undo, Some(&edits(1, 2)));
         assert_eq!(action(&st, 0), Action::Button(1));
         assert!(lock_state(&st).mouse_trial.is_none());

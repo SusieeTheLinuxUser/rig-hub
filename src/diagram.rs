@@ -123,6 +123,8 @@ impl Diagram {
         // in the order of the picture, so the one on top wins
         let mut order = Vec::new();
         buttons_in(self.tree.root(), &mut order);
+        // the wheel last: the G600 has its two tilt buttons as invisible halves over it
+        order.sort_by_key(|b| *b == 2);
         for button in order {
             let Some(alone) = self.button_alone(w, h, tiny_skia::Transform::identity(), button) else { continue };
             for (at, px) in map.iter_mut().zip(alone.pixels()) {
@@ -218,7 +220,9 @@ impl Diagram {
         // the buttons themselves are clickable too
         let shapes = self.shapes(places.iter().map(|a| labels[a.2].button));
         let picture = ui.interact(img_rect, ui.scope_id().with("picture"), Sense::click());
-        let pointed = picture.hover_pos().and_then(|at| self.button_at(((at - img_rect.min) / scale).to_pos2(), &shapes));
+        // a finger is gone again in the frame of its tap
+        let pointer = picture.hover_pos().or_else(|| picture.clicked().then(|| picture.interact_pointer_pos()).flatten());
+        let pointed = pointer.and_then(|at| self.button_at(((at - img_rect.min) / scale).to_pos2(), &shapes));
         if pointed.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -276,7 +280,7 @@ mod tests {
         let (mut wheels, mut wrong) = (0, Vec::new());
         for svg in ini.lines().filter_map(|l| l.strip_prefix("Svg=")) {
             let d = Diagram::new(ART.get_file(svg.trim()).unwrap().contents()).unwrap();
-            let shapes = d.shapes(0..3);
+            let shapes = d.shapes(0..32);
             let Some((_, wheel)) = shapes.iter().find(|s| s.0 == 2) else { continue };
             wheels += 1;
             if d.button_at(wheel.center(), &shapes) != Some(2) {
@@ -289,7 +293,7 @@ mod tests {
     #[test]
     fn a_click_is_for_the_button_drawn_there() {
         // small buttons inside the box of a neighbour
-        for (svg, buttons) in [("logitech-g700.svg", [4, 5]), ("logitech-g600.svg", [4, 5])] {
+        for (svg, buttons) in [("logitech-g700.svg", [4, 5, 2]), ("logitech-g600.svg", [2, 0, 1])] {
             let d = Diagram::new(ART.get_file(svg).unwrap().contents()).unwrap();
             let shapes = d.shapes(0..32);
             let (w, h) = d.map_size();
