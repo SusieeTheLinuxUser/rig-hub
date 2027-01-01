@@ -359,9 +359,9 @@ impl StatusRow {
     }
 }
 
-/// Every reading there is, shown or not.
 /// KDE's key changes next to a Keychron's own are two ways to do the same. So only with another
 /// keyboard, or while one of them is on: it changes the Keychron too and has to be found.
+#[cfg(target_os = "linux")]
 fn kde_keys_needed(st: &State) -> bool {
     !matches!(st.keychron, Dev::Ok(_))
         || matches!(&st.xkb, Dev::Ok(o) if o.iter().any(|o| keyboard::ours(o)))
@@ -379,6 +379,7 @@ fn round_picture(tex: egui::TextureId, c: Pos2, r: f32) -> egui::Mesh {
     mesh
 }
 
+/// Every reading there is, shown or not.
 fn status_rows(st: &State) -> Vec<StatusRow> {
     let row = |key: &str, label: &str, value: String, battery| StatusRow { key: key.into(), label: label.into(), value, battery };
     let headset = match &st.headset {
