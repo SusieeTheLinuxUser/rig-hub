@@ -34,6 +34,8 @@ pub struct Settings {
     pub eq_custom: Vec<Preset>,
     /// program name -> preset while that program plays sound
     pub eq_apps: BTreeMap<String, String>,
+    /// what the user switched on or off in the tray menu, by row key; the rest is up to the row
+    pub tray_rows: BTreeMap<String, bool>,
 }
 
 /// One of the user's own equalizer presets: dB for each of the ten bands.
@@ -65,6 +67,7 @@ impl Default for Settings {
             eq_preset: "Flat".into(),
             eq_custom: Vec::new(),
             eq_apps: BTreeMap::new(),
+            tray_rows: BTreeMap::new(),
         }
     }
 }
@@ -154,6 +157,7 @@ impl Settings {
         field!(eq_preset);
         field!(eq_custom);
         field!(eq_apps);
+        field!(tray_rows);
         (s.in_range(), dropped)
     }
 
@@ -178,6 +182,7 @@ impl Settings {
         field!(eq_preset);
         field!(eq_custom);
         field!(eq_apps);
+        field!(tray_rows);
     }
 
     /// Values loaded from the file only fill the UI; only a user change is ever sent to
@@ -3301,12 +3306,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-fields-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
-        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x","eq_on":1,"eq_preset":5,"eq_custom":5,"eq_apps":5}"#;
+        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x","eq_on":1,"eq_preset":5,"eq_custom":5,"eq_apps":5,"tray_rows":5}"#;
         std::fs::write(&p, bad).unwrap();
         let s = Settings::load_from(&p);
         assert!(s == Settings::default(), "no good field is left, so all defaults");
         // this file names every field; a new Settings field must also join load_from's field! list
-        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), 12);
+        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), 13);
         assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), bad);
         let _ = std::fs::remove_dir_all(&dir);
     }
