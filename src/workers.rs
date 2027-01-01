@@ -622,6 +622,13 @@ const MOUSE_BUSY: &str = "Saving to the mouse…";
 #[cfg(target_os = "linux")]
 const KEYCHRON_BUSY: &str = "Saving to the keyboard…";
 
+#[cfg(target_os = "linux")]
+fn finish_keychron_save(s: &mut State) {
+    if s.busy == Some(KEYCHRON_BUSY) {
+        s.busy = s.lcd_running.then_some(LCD_BUSY);
+    }
+}
+
 /// One device worker thread. Only the worker ever moves its device out of `Loading`, so a
 /// panic in it would leave that page on "Looking for the device…" forever: the run is
 /// wrapped in `catch_unwind`, the device is marked Missing (like "not found") and the
@@ -715,9 +722,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         &ctx,
         |s| {
             s.keychron = Dev::Missing("The Keychron worker crashed.".into());
-            if s.busy == Some(KEYCHRON_BUSY) {
-                s.busy = None;
-            }
+            finish_keychron_save(s);
         },
         keychron,
     );
@@ -921,8 +926,7 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             }
             CoolerCmd::Show(path, angle) => {
                 update(&st, &ctx, |s| {
-                    // don't steal the mouse marker: the spinner can wait, a stolen
-                    // LCD_BUSY would vanish when the mouse command finishes
+                    // Mouse and keyboard saves hand the spinner back when they finish.
                     if s.busy.is_none() || s.busy == Some(LCD_BUSY) {
                         s.busy = Some(LCD_BUSY);
                     }
@@ -2278,9 +2282,7 @@ fn keychron(st: Shared, ctx: Context, rx: &Receiver<KeychronCmd>) {
                     update(&st, &ctx, |s| s.busy = Some(KEYCHRON_BUSY));
                     let r = put(live, e.cfg.clone()).and_then(|()| via::save(&c.dev, &live.cfg, live.macro_space, &mut unsaved));
                     update(&st, &ctx, |s| {
-                        if s.busy == Some(KEYCHRON_BUSY) {
-                            s.busy = None;
-                        }
+                        finish_keychron_save(s);
                         if let (Ok(()), Dev::Ok(now)) = (&r, &mut s.keychron) {
                             now.saved = e.cfg;
                             now.macros_off = false;
@@ -2609,6 +2611,21 @@ mod tests {
         assert_eq!(Settings::load_quiet(&p), Some(Settings { theme: "Nord".into(), ..Default::default() }));
         assert!(!dir.join("settings.json.bad").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keychron_save_hands_the_spinner_back_to_a_running_upload() {
+        let mut s = State { busy: Some(KEYCHRON_BUSY), lcd_running: true, ..Default::default() };
+        finish_keychron_save(&mut s);
+        assert_eq!(s.busy, Some(LCD_BUSY));
+        s.busy = Some(MOUSE_BUSY);
+        finish_keychron_save(&mut s);
+        assert_eq!(s.busy, Some(MOUSE_BUSY));
+        s.busy = Some(KEYCHRON_BUSY);
+        s.lcd_running = false;
+        finish_keychron_save(&mut s);
+        assert_eq!(s.busy, None);
     }
 
     #[test]
