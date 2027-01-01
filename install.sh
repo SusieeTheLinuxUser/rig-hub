@@ -85,5 +85,4 @@ if [ "$(uname -s)" = Linux ]; then
   echo "Optional, for full support:"
   command -v ratbagctl >/dev/null 2>&1 || echo "  mouse:   install libratbag/ratbagd and run: sudo systemctl enable --now ratbagd"
   command -v headsetcontrol >/dev/null 2>&1 || echo "  headset: install headsetcontrol"
-  command -v piper >/dev/null 2>&1 || echo "  mouse picture: install piper"
 fi
