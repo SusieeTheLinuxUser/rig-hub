@@ -2330,14 +2330,17 @@ fn eq_sliders(ui: &mut Ui, p: &Palette, g: &mut sound::Gains) -> (bool, bool) {
     });
     ui.add_space(6.0);
     let (mut bass, mut treble) = (g[0], g[9]);
+    // leaving the number box rounds to the nearest step even when nothing was typed, and Bass and
+    // Treble move four bands each: up to half a step is rounding, not an edit
+    let edited = |new: f32, old: f32| (new - old).abs() > 0.25;
     egui::Grid::new("bass-treble").num_columns(2).show(ui, |ui| {
         ui.label("Bass");
-        if track(ui.add(db(&mut bass).suffix(" dB").update_while_editing(false))) {
+        if track(ui.add(db(&mut bass).suffix(" dB").update_while_editing(false))) && edited(bass, g[0]) {
             *g = sound::with_bass(*g, bass);
         }
         ui.end_row();
         ui.label("Treble");
-        if track(ui.add(db(&mut treble).suffix(" dB").update_while_editing(false))) {
+        if track(ui.add(db(&mut treble).suffix(" dB").update_while_editing(false))) && edited(treble, g[9]) {
             *g = sound::with_treble(*g, treble);
         }
     });
@@ -3585,6 +3588,65 @@ mod status_tests {
                 });
                 assert_eq!(g, *gains, "{name}");
             }
+        }
+    }
+
+    /// Clicks into the Bass and Treble number boxes and out again, typing `text` in between.
+    #[cfg(target_os = "linux")]
+    fn visit_bass_and_treble(start: sound::Gains, text: &str) -> sound::Gains {
+        let ctx = egui::Context::default();
+        let mut g = start;
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.5;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 400.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut end = egui::Pos2::ZERO;
+            ctx.run_ui(raw, |ui| {
+                eq_sliders(ui, &theme::by_name(""), &mut g);
+                end = ui.cursor().min;
+            })
+            .textures_delta
+            .clear();
+            end
+        };
+        frame(vec![]);
+        let bottom = frame(vec![]).y;
+        let click = |pos, pressed| {
+            let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            vec![egui::Event::PointerMoved(pos), button]
+        };
+        let mut focused = 0;
+        // both rows, from the bottom up: the boxes are right of their 100 wide sliders
+        for up in [14.0, 36.0] {
+            let at = egui::pos2(185.0, bottom - up);
+            frame(click(at, true));
+            frame(click(at, false));
+            frame(vec![]);
+            focused += ctx.memory(|m| m.focused().is_some()) as u32;
+            if !text.is_empty() {
+                frame(vec![egui::Event::Text(text.into())]);
+            }
+            let away = egui::pos2(850.0, 390.0);
+            frame(click(away, true));
+            frame(click(away, false));
+            frame(vec![]);
+        }
+        assert_eq!(focused, 2, "the clicks must land in both number boxes");
+        g
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn looking_into_a_number_box_does_not_edit_a_preset() {
+        for (name, gains) in &sound::PRESETS {
+            assert_eq!(visit_bass_and_treble(*gains, ""), *gains, "{name}");
+            let typed = visit_bass_and_treble(*gains, "-7");
+            assert_eq!((typed[0], typed[9]), (-7.0, -7.0), "{name}: a typed value still counts");
         }
     }
 
