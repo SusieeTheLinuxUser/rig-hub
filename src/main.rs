@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{Palette, bold};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use workers::{lock_state, set_toast, toast_expired, CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, Workers};
+use workers::{lock_state, set_toast, toast_expired, CoolerCmd, Dev, HeadsetCmd, MicCmd, Settings, Shared, State, UpdateCheck, Workers};
 
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1039,6 +1039,10 @@ impl App {
     #[cfg(target_os = "linux")]
     fn wait_in_tray(&mut self) {
         self.repaint.set(&egui::Context::default());
+        // closed while an equalizer slider was held: back to what is saved
+        if self.eq_draft.take().is_some() {
+            let _ = self.w.sound.send((String::new(), sound::Cmd::Refresh));
+        }
         loop {
             if let Some(t) = &mut self.tray {
                 t.refresh(&lock_state(&self.st));
@@ -1083,13 +1087,14 @@ fn tray_host_running() -> bool {
 /// Autostart can be quicker than the panel with the tray in it, so give that a moment.
 #[cfg(target_os = "linux")]
 fn wait_for_tray_host() -> bool {
-    (0..30).any(|_| {
-        let found = tray_host_running();
-        if !found {
-            std::thread::sleep(Duration::from_secs(1));
+    let start = Instant::now();
+    while !tray_host_running() {
+        if start.elapsed() > Duration::from_secs(30) {
+            return false;
         }
-        found
-    })
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    true
 }
 
 /// Windows and macOS always have a tray (notification area, menu bar).
@@ -2371,10 +2376,10 @@ impl App {
     /// volume keys move them too.
     #[cfg(target_os = "linux")]
     fn headset_sound(&self, ui: &mut Ui, p: &Palette, s: &sound::Sound) {
-        let send = |cmd| _ = self.w.sound.send(cmd);
+        let send = |cmd| _ = self.w.sound.send((s.out.id.clone(), cmd));
         let percent = |v: u32| format!("{v}%");
         card(ui, p, "Volume", |ui| {
-            if let Some(v) = live_slider(ui, "headset-volume", s.out.percent, 0..=100, percent) {
+            if let Some(v) = live_slider(ui, &format!("volume-{}", s.out.id), s.out.percent, 0..=100, percent) {
                 send(sound::Cmd::Volume(v));
             }
             let mut on = !s.out.muted;
@@ -2385,7 +2390,7 @@ impl App {
         if let Some(m) = &s.mic {
             card(ui, p, "Headset microphone", |ui| {
                 ui.label(RichText::new("How loud you are to others.").color(p.sub));
-                if let Some(v) = live_slider(ui, "headset-mic", m.percent, 0..=100, percent) {
+                if let Some(v) = live_slider(ui, &format!("mic-{}", m.id), m.percent, 0..=100, percent) {
                     send(sound::Cmd::MicVolume(v));
                 }
                 let mut on = !m.muted;
@@ -2510,10 +2515,10 @@ impl App {
                     workers::edit_preset(s, g);
                 }
                 // also when nothing changed in the end: it stops the preview
-                let _ = self.w.sound.send(sound::Cmd::Refresh);
+                let _ = self.w.sound.send((String::new(), sound::Cmd::Refresh));
             } else if moved {
                 self.eq_draft = Some(g);
-                let _ = self.w.sound.send(sound::Cmd::Preview(g));
+                let _ = self.w.sound.send((String::new(), sound::Cmd::Preview(g)));
             }
 
             ui.add_space(6.0);
@@ -2569,7 +2574,7 @@ impl App {
             });
         }
         if *s != before {
-            let _ = self.w.sound.send(sound::Cmd::Refresh);
+            let _ = self.w.sound.send((String::new(), sound::Cmd::Refresh));
         }
     }
 
@@ -2679,6 +2684,24 @@ impl App {
         }
         card(ui, p, "About", |ui| {
             ui.label(format!("Rig Hub {VERSION}  ·  GPL-3.0-or-later"));
+            ui.horizontal(|ui| {
+                let running = st.update_check == UpdateCheck::Running;
+                if ui.add_enabled(!running, egui::Button::new("Check for updates")).clicked() {
+                    st.update_check = UpdateCheck::Running;
+                    let (st, ctx) = (self.st.clone(), self.repaint.clone());
+                    std::thread::spawn(move || workers::check_update(&st, &ctx));
+                }
+                match (&st.update, st.update_check) {
+                    (_, UpdateCheck::Running) => _ = ui.spinner(),
+                    (Some(v), _) => {
+                        if ui.button(format!("⬆  Get {v}")).on_hover_text("Opens the release page").clicked() {
+                            open_url(&format!("{REPO}/releases/latest"));
+                        }
+                    }
+                    (None, UpdateCheck::Done) => _ = ui.label(RichText::new("You have the newest version.").color(p.good)),
+                    (None, UpdateCheck::Failed) => _ = ui.label(RichText::new("Couldn't check. Are you online?").color(p.warn)),
+                }
+            });
             ui.label(RichText::new("Thanks to libratbag, Piper, liquidctl and HeadsetControl, which this app builds on.").color(p.sub));
             ui.horizontal(|ui| {
                 if ui.button("🐞  Report a bug").clicked() {

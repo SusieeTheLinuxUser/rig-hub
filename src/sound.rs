@@ -4,6 +4,7 @@
 use crate::audio;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
@@ -64,7 +65,8 @@ pub struct Snapshot {
 }
 
 /// Everything from one `pactl` call. `usb` is the headset the headset worker found; without
-/// one, the first connected Bluetooth headset is used.
+/// one, the first connected Bluetooth headset is used. A USB headset with no sound device gets
+/// no controls: another headset's would stand under its name.
 pub fn snapshot(usb: Option<(u16, u16)>) -> Result<Snapshot> {
     let out = audio::device_output(audio::command("pactl"), &["-f", "json", "list"])?;
     if !out.status.success() {
@@ -78,9 +80,7 @@ fn parse(text: &str, usb: Option<(u16, u16)>) -> Result<Snapshot> {
     let list = |k: &str| v[k].as_array().map(Vec::as_slice).unwrap_or_default();
     let (sinks, sources) = (list("sinks"), list("sources"));
 
-    let sink = usb
-        .and_then(|id| sinks.iter().find(|s| usb_id(s) == Some(id)))
-        .or_else(|| sinks.iter().find(|s| is_bt_headset(s)));
+    let sink = sinks.iter().find(|s| if usb.is_some() { usb_id(s) == usb } else { is_bt_headset(s) });
     let sound = sink.and_then(|s| {
         let address = bt_address(s);
         let mic = sources.iter().find(|m| {
@@ -292,6 +292,7 @@ fn wireplumber_ok(text: &str) -> bool {
 /// for its input to close, which the kernel does for us.
 pub struct Eq {
     child: Child,
+    config: PathBuf,
     sink: String,
     gains: Gains,
     started: Instant,
@@ -299,7 +300,7 @@ pub struct Eq {
 
 impl Eq {
     fn start(sink: &str, name: &str, gains: Gains) -> Result<Self> {
-        let path = crate::private_dir().context("no private folder for the equalizer's config")?.join("rig-hub-eq.conf");
+        let path = crate::private_dir().context("no private folder for the equalizer's config")?.join(format!("rig-hub-eq-{}.conf", std::process::id()));
         if !crate::write_atomic(&path, config(sink, name, &gains), false) {
             bail!("couldn't write {}", path.display());
         }
@@ -310,7 +311,7 @@ impl Eq {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        Ok(Self { child, sink: sink.into(), gains, started: Instant::now() })
+        Ok(Self { child, config: path, sink: sink.into(), gains, started: Instant::now() })
     }
 
     fn set(&mut self, gains: Gains) -> Result<()> {
@@ -327,6 +328,7 @@ impl Drop for Eq {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
         let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.config);
     }
 }
 
@@ -339,6 +341,8 @@ const EQ_TRIES: u8 = 3;
 pub struct Equalizer {
     eq: Option<Eq>,
     failed: u8,
+    /// rounds in a row with a filter that isn't ours
+    foreign: u8,
 }
 
 impl Equalizer {
@@ -369,8 +373,13 @@ impl Equalizer {
         // without one of ours, a loaded filter belongs to another Rig Hub window; and our own
         // old one needs a moment to go away
         if loaded && !ours {
+            self.foreign = self.foreign.saturating_add(1);
+            if self.foreign > 2 {
+                bail!("Another Rig Hub is running the equalizer. Change it there.");
+            }
             return Ok(());
         }
+        self.foreign = 0;
         self.eq = Some(Eq::start(sink, name, gains)?);
         Ok(())
     }
@@ -439,6 +448,21 @@ mod tests {
         assert_eq!(sound.mic.unwrap().id, "buds.mic");
         let labels: Vec<_> = sound.card.unwrap().profiles.into_iter().map(|(_, l)| l).collect();
         assert_eq!(labels, ["Music: LDAC", "Calls, with mic: MSBC"]);
+    }
+
+    #[test]
+    fn a_usb_headset_without_sound_never_borrows_the_bluetooth_one() {
+        assert_eq!(parse(&sample(), Some((0x1b1c, 0x0a97))).unwrap().sound, None);
+    }
+
+    #[test]
+    fn another_rig_hubs_equalizer_is_left_alone_and_reported() {
+        let mut eq = Equalizer::default();
+        let want = Some(("sink", "x", [0.0; 10]));
+        // our own old filter may need a moment to go away
+        assert!(eq.apply(want, true).is_ok() && eq.apply(want, true).is_ok());
+        assert!(eq.apply(want, true).unwrap_err().to_string().contains("Another Rig Hub"));
+        assert!(eq.eq.is_none());
     }
 
     #[test]

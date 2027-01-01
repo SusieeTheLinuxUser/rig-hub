@@ -381,8 +381,18 @@ pub struct State {
     /// restart and keeps the controls locked until it's done.
     pub lcd_running: bool,
     pub toast: Option<Toast>,
-    /// newest release tag, when GitHub has one this build doesn't (checked once at startup)
+    /// newest release tag, when GitHub has one this build doesn't (checked at startup and once a day)
     pub update: Option<String>,
+    pub update_check: UpdateCheck,
+}
+
+/// How the newest check for an update went.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum UpdateCheck {
+    #[default]
+    Running,
+    Done,
+    Failed,
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -471,6 +481,12 @@ fn report(st: &Shared, ctx: &Context, r: anyhow::Result<()>, ok: &str) {
     }
 }
 
+/// Linux desktops read a notification's text as simple markup, so a name from a device must
+/// not bring its own.
+fn plain(name: &str) -> String {
+    if cfg!(target_os = "linux") { name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") } else { name.to_string() }
+}
+
 pub fn notify(summary: &str, body: &str) {
     let _ = notify_rust::Notification::new()
         .appname("Rig Hub")
@@ -537,7 +553,8 @@ pub struct Workers {
     pub keyboard: Sender<KeyboardCmd>,
     pub headset: Sender<HeadsetCmd>,
     #[cfg(target_os = "linux")]
-    pub sound: Sender<sound::Cmd>,
+    /// (the sink the page showed, what to do): an edit never lands on another headset
+    pub sound: Sender<(String, sound::Cmd)>,
     pub mic: Sender<MicCmd>,
 }
 
@@ -672,10 +689,16 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         },
         sensors,
     );
-    // one shot at startup; silent on any failure (curl missing, offline, odd output)
+    // at startup and once a day, since the app can sit in the tray for weeks; a failure only
+    // shows on the Settings page (curl missing, offline, odd output)
     {
         let (st, ctx) = (st.clone(), ctx.clone());
-        let _ = std::thread::Builder::new().name("update".into()).spawn(move || check_update(st, ctx));
+        let _ = std::thread::Builder::new().name("update".into()).spawn(move || {
+            loop {
+                check_update(&st, &ctx);
+                std::thread::sleep(Duration::from_secs(24 * 60 * 60));
+            }
+        });
     }
     Workers {
         cooler,
@@ -692,18 +715,28 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
 
 /// Ask GitHub where /releases/latest redirects and compare that tag with this build. No HTTP
 /// client here: curl ships with Linux and Windows 10+. Not the API — it allows 60 req/hour.
-fn check_update(st: Shared, ctx: Context) {
+pub fn check_update(st: &Shared, ctx: &Context) {
+    update(st, ctx, |s| s.update_check = UpdateCheck::Running);
     // audio::command also sets CREATE_NO_WINDOW on Windows, so no black window flashes
     let mut curl = audio::command("curl");
     curl.args(["-sSI", "--max-time", "10"]).arg(format!("{}/releases/latest", crate::REPO));
-    let Ok(out) = audio::output_with_timeout(curl, Duration::from_secs(15)) else {
-        return;
-    };
-    let headers = String::from_utf8_lossy(&out.stdout);
-    let Some(tag) = crate::latest_tag(&headers) else { return };
-    if crate::is_newer(tag, env!("CARGO_PKG_VERSION")) {
-        let tag = tag.to_string();
-        update(&st, &ctx, |s| s.update = Some(tag));
+    let out = audio::output_with_timeout(curl, Duration::from_secs(15));
+    let headers = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let (found, result) = update_result(&headers, env!("CARGO_PKG_VERSION"));
+    update(st, ctx, |s| {
+        s.update_check = result;
+        // a failed check doesn't take back an update found earlier
+        if found.is_some() {
+            s.update = found;
+        }
+    });
+}
+
+/// (the newer version, if any, how the check went)
+fn update_result(headers: &str, current: &str) -> (Option<String>, UpdateCheck) {
+    match crate::latest_tag(headers) {
+        Some(tag) => (crate::is_newer(tag, current).then(|| tag.to_string()), UpdateCheck::Done),
+        None => (None, UpdateCheck::Failed),
     }
 }
 
@@ -1518,6 +1551,7 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = (String::new(), Warned::No); // (headset, state)
     let mut was_ok = false;
     let mut was_off = false;
+    let mut was_name = String::new();
     let mut resend: Vec<Resend> = Vec::new();
     // the confirmed values live in State (conf_sidetone/conf_idle), seeded from Settings at
     // startup, so a crashed-and-restarted worker (go) keeps them: a rejected command reverts
@@ -1583,7 +1617,10 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 // it last confirmed (None = never confirmed, push nothing)
                 // retries are deferred to later polls: the poll that just detected the (re)connect
                 // must not fire them again immediately — the headset may not take writes yet
-                let came = came_back(was_ok, was_off, &dev);
+                // switching from one headset to another counts too: the new one was hidden so far
+                let name = dev.ok().map(|h| h.name.clone()).unwrap_or_default();
+                let came = came_back(was_ok && name == was_name, was_off, &dev);
+                was_name = name;
                 // one that keeps its own settings (live) needs nothing; the saved ones are another headset's
                 let keeps_its_own = matches!(&dev, Dev::Ok(h) if h.live.is_some());
                 if keeps_its_own {
@@ -1614,7 +1651,7 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                         && lock_state(&st).settings.notify_battery
                     {
                         let title = if now == Warned::Critical { "Headset battery critical" } else { "Headset battery low" };
-                        notify(title, &format!("{} is at {p}%", h.name));
+                        notify(title, &format!("{} is at {p}%", plain(&h.name)));
                     }
                 }
                 update(&st, &ctx, |s| {
@@ -1723,7 +1760,7 @@ pub fn edit_preset(s: &mut Settings, gains: sound::Gains) {
 }
 
 #[cfg(target_os = "linux")]
-fn sound_worker(st: Shared, ctx: Context, rx: &Receiver<sound::Cmd>) {
+fn sound_worker(st: Shared, ctx: Context, rx: &Receiver<(String, sound::Cmd)>) {
     let mut equalizer = sound::Equalizer::default();
     let problem = sound::eq_problem();
     let mut preview = None;
@@ -1759,11 +1796,14 @@ fn sound_worker(st: Shared, ctx: Context, rx: &Receiver<sound::Cmd>) {
             Err(RecvTimeoutError::Disconnected) => return,
         };
         // a dragged equalizer slider sends many; only the last one matters
-        for cmd in std::iter::once(first).chain(rx.try_iter()) {
+        for (target, cmd) in std::iter::once(first).chain(rx.try_iter()) {
             match cmd {
                 sound::Cmd::Preview(g) => preview = Some(g),
                 sound::Cmd::Refresh => preview = None,
                 cmd => match &snap.sound {
+                    Some(s) if s.out.id != target => {
+                        toast(&st, &ctx, "The headset just changed, so nothing was set. Try again.", true);
+                    }
                     Some(s) => {
                         if let Err(e) = sound::run(&cmd, s) {
                             toast(&st, &ctx, format!("Headset sound: {e:#}"), true);
@@ -2248,6 +2288,21 @@ mod tests {
         assert_eq!(battery_warn(&Level(5), Low), (Some(Critical), Critical));
         assert_eq!(battery_warn(&Level(4), Critical), (None, Critical));
         assert_eq!(battery_warn(&Level(9), Critical), (None, Critical));
+    }
+
+    #[test]
+    fn an_update_check_tells_newest_from_failed() {
+        let at = |v: &str| format!("HTTP/2 302\r\nlocation: https://github.com/x/y/releases/tag/v{v}\r\n");
+        assert_eq!(update_result(&at("0.1.0-alpha.9"), "0.1.0-alpha.7"), (Some("0.1.0-alpha.9".into()), UpdateCheck::Done));
+        assert_eq!(update_result(&at("0.1.0-alpha.7"), "0.1.0-alpha.7"), (None, UpdateCheck::Done));
+        // offline is not "you have the newest"
+        assert_eq!(update_result("", "0.1.0-alpha.7"), (None, UpdateCheck::Failed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_name_cannot_put_markup_in_a_notification() {
+        assert_eq!(plain("A & B <a>"), "A &amp; B &lt;a&gt;");
     }
 
     #[cfg(target_os = "linux")]
