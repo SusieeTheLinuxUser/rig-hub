@@ -47,6 +47,7 @@ pub struct Card {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sound {
+    pub usb: Option<(u16, u16)>,
     pub name: String,
     pub out: Level,
     pub mic: Option<Level>,
@@ -85,11 +86,14 @@ fn parse(text: &str, usb: Option<(u16, u16)>) -> Result<Snapshot> {
         let address = bt_address(s);
         let mic = sources.iter().find(|m| {
             // the "monitor" of a sink is a source too, but it's what plays, not a mic
-            let monitor = m["monitor_source"].as_str().is_some_and(|x| !x.is_empty());
+            let monitor = m["monitor_source"].as_str().is_some_and(|x| !x.is_empty())
+                || m["name"].as_str().is_some_and(|name| name.ends_with(".monitor"))
+                || m["properties"]["device.class"] == "monitor";
             !monitor && if address.is_some() { bt_address(m) == address } else { usb_id(m).is_some() && usb_id(m) == usb_id(s) }
         });
         let card = address.as_ref().and_then(|a| list("cards").iter().find(|c| bt_address(c).as_ref() == Some(a)));
         Some(Sound {
+            usb,
             name: s["description"].as_str().unwrap_or("Headset").to_string(),
             out: level(s)?,
             mic: mic.and_then(level),
@@ -172,6 +176,18 @@ pub enum Cmd {
     Preview(Gains),
     /// the settings changed
     Refresh,
+}
+
+impl Cmd {
+    /// An input can change while the output stays connected.
+    pub fn target<'a>(&self, sound: &'a Sound) -> Option<&'a str> {
+        match self {
+            Self::MicVolume(_) | Self::MicMute(_) => Some(&sound.mic.as_ref()?.id),
+            Self::Profile(_) => Some(&sound.card.as_ref()?.id),
+            Self::Volume(_) | Self::Mute(_) => Some(&sound.out.id),
+            Self::Preview(_) | Self::Refresh => None,
+        }
+    }
 }
 
 pub fn run(cmd: &Cmd, s: &Sound) -> Result<()> {
@@ -439,6 +455,28 @@ mod tests {
         assert_eq!((sound.address, sound.card), (None, None));
         assert_eq!(s.playing, ["Vivaldi", "java"]);
         assert!(!s.eq_loaded);
+    }
+
+    #[test]
+    fn a_monitor_without_monitor_source_is_not_the_headset_mic() {
+        let mut v: Value = serde_json::from_str(&sample()).unwrap();
+        v["sources"][0]["monitor_source"] = Value::Null;
+        v["sources"][0]["mute"] = json!(true);
+        let s = parse(&v.to_string(), Some((0x046d, 0x0ac4))).unwrap().sound.unwrap();
+        let mic = s.mic.unwrap();
+        assert_eq!(mic.id, "g535.mic");
+        assert!(!mic.muted);
+    }
+
+    #[test]
+    fn queued_mic_edits_cannot_follow_a_new_source_on_the_same_output() {
+        let s = parse(&sample(), Some((0x046d, 0x0ac4))).unwrap().sound.unwrap();
+        let mut changed = s.clone();
+        changed.mic.as_mut().unwrap().id = "replacement".into();
+        for cmd in [Cmd::MicMute(true), Cmd::MicVolume(80)] {
+            assert_ne!(cmd.target(&s), cmd.target(&changed));
+        }
+        assert_eq!(Cmd::Mute(true).target(&changed), Some("g535"));
     }
 
     #[test]

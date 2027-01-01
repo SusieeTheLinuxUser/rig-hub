@@ -24,6 +24,7 @@ Code: `src/g535.rs`, `src/sound.rs`, `src/audio.rs` (`headsetcontrol`, `amixer`,
 - HID++ 2.0 long reports on USB interface 3. The feature numbers are looked up through ROOT each time: 0x8300 sidetone (fn 0 read, 1 write, 0-100), 0x1F20 battery and timer (fn 0 gives mV and flags, 1 reads the timer, 2 writes it).
 - No answer, or an error answer, to the battery call means the headset is off.
 - The headset **keeps its settings itself**, so the page shows what it says (`Headset.live`) and nothing is stored or re-sent. Trust the echo of a write: for about 200 ms a read still gives the old value.
+- With only HeadsetControl available, manual G535 edits stay in memory and never enter the reconnect queue.
 - It has timer steps 0, 1, 2, 5, 10, 15, 30 only.
 - Battery percent comes from two voltage curves. Charging needs its own: 4.08 V is 92% on battery and 30% on the cable. Near full the charging curve is almost flat, so the percent there is rough.
 - It has no equalizer, button or mic-mute feature. G HUB's equalizer for it runs on the PC too. Firmware updates need G HUB.
@@ -31,7 +32,7 @@ Code: `src/g535.rs`, `src/sound.rs`, `src/audio.rs` (`headsetcontrol`, `amixer`,
 
 ## Volume, codec, equalizer (Linux)
 
-- One `pactl -f json list` every 2 s gives everything. Changes go through `pactl` and the next read shows them.
+- One `pactl -f json list` every 2 s gives everything. Changes go through `pactl` and the next read shows them. Queued controls check the specific output, microphone or Bluetooth card that the user edited.
 - The equalizer is a PipeWire filter-chain in its own `pipewire -c` process. `filter.smart` with a target makes WirePlumber (0.5+) put it in front of that one sink, so the default device never changes. It ends with Rig Hub: a shell holds it and waits for its input to close, which works after a kill too.
 - Gains change live with `pw-cli set-param`. The `pre` node turns everything down by the strongest boost, or loud parts clip.
 - To measure it, record from `rig_hub_eq_out`. A recording of the sink's monitor is routed to the filter's input.

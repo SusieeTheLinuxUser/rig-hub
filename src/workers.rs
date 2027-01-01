@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 // --------------------------------------------------------------- settings
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HeadsetValues {
-    sidetone: Option<u32>,
-    idle_minutes: Option<u32>,
+    pub sidetone: Option<u32>,
+    pub idle_minutes: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -425,6 +425,9 @@ pub struct State {
     #[cfg(target_os = "linux")]
     pub xkb: Dev<Vec<String>>,
     pub headset: Dev<audio::Headset>,
+    /// Manual HeadsetControl edits when direct G535 reads are unavailable.
+    /// These never enter the saved settings or the reconnect queue.
+    pub g535_fallback: HeadsetValues,
     /// the headset as a sound device: volume, mic, codec
     #[cfg(target_os = "linux")]
     pub sound: Option<sound::Sound>,
@@ -1746,6 +1749,12 @@ fn write_headset(
     set(h.selector().as_deref(), flag, value).map_err(HeadsetFailure::Write)
 }
 
+/// Only HeadsetControl models without their own persistent settings
+/// participate in saved values, reconnects and retries.
+fn uses_saved_settings(h: &audio::Headset) -> bool {
+    !h.is_g535() && h.live.is_none() && !h.bluetooth
+}
+
 fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = (String::new(), Warned::No); // (headset, state)
     let mut was_ok = false;
@@ -1789,6 +1798,19 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                     HeadsetCmd::Sidetone(name, seq, v) => (name, HField::Sidetone, seq, v),
                     HeadsetCmd::Idle(name, seq, v) => (name, HField::Idle, seq, v),
                 };
+                let fallback = lock_state(&st).headset.ok().is_some_and(|h| h.is_g535() && h.id() == name && h.live.is_none());
+                if fallback {
+                    let result = write_headset(&name, find_headset(), field.flag(), value, audio::headset_set)
+                        .map_err(|e| match e { HeadsetFailure::Check(e) | HeadsetFailure::Write(e) => e });
+                    if result.is_ok() {
+                        update(&st, &ctx, |s| match field {
+                            HField::Sidetone => s.g535_fallback.sidetone = Some(value),
+                            HField::Idle => s.g535_fallback.idle_minutes = Some(value),
+                        });
+                    }
+                    report(&st, &ctx, result, field.ok());
+                    continue;
+                }
                 if lock_state(&st).settings.headset_name.as_deref() != Some(name.as_str()) {
                     not_connected(&st, &ctx, "Headset");
                     continue;
@@ -1832,12 +1854,12 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 let set = |f: &str, v| audio::headset_set(device.as_deref(), f, v);
                 if let Dev::Ok(h) = &dev {
                     update(&st, &ctx, |s| {
-                        if !h.is_g535() && h.live.is_none() {
+                        if uses_saved_settings(h) {
                             s.select_headset(&id);
                         }
                         s.headset = Dev::Ok(h.clone());
                     });
-                    if h.live.is_some() || h.is_g535() {
+                    if !uses_saved_settings(h) {
                         resend.clear();
                     } else if came {
                         resend = reapply_with(&st, &ctx, set, (h.sidetone, h.inactive_time));
@@ -2020,7 +2042,7 @@ fn sound_worker(st: Shared, ctx: Context, rx: &Receiver<(String, sound::Cmd)>) {
                 sound::Cmd::Preview(g) => preview = Some(g),
                 sound::Cmd::Refresh => preview = None,
                 cmd => match &snap.sound {
-                    Some(s) if s.out.id != target => {
+                    Some(s) if cmd.target(s) != Some(target.as_str()) => {
                         toast(&st, &ctx, "The headset just changed, so nothing was set. Try again.", true);
                     }
                     Some(s) => {
@@ -2689,6 +2711,30 @@ mod tests {
         assert_eq!(calls.get(), 0);
         assert!(write_headset("B", Ok(live), "-s", 32, set).is_ok());
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn neither_g535_path_nor_bluetooth_inherits_saved_settings() {
+        let mut h = audio::Headset { usb: Some((0x046d, 0x0ac4)), ..Default::default() };
+        assert!(!uses_saved_settings(&h));
+        h.live = Some(Default::default());
+        assert!(!uses_saved_settings(&h));
+        assert!(!uses_saved_settings(&audio::Headset { bluetooth: true, ..Default::default() }));
+        assert!(uses_saved_settings(&audio::Headset { usb: Some((0x1b1c, 0x0a97)), ..Default::default() }));
+    }
+
+    #[test]
+    fn queued_edits_use_the_fresh_usb_selector_and_reject_a_swapped_receiver() {
+        let h = audio::Headset {
+            name: "USB headset".into(), usb: Some((0x1b1c, 0x0a97)), one_of_many: true,
+            battery: audio::Battery::Level(75), ..Default::default()
+        };
+        assert!(write_headset(&h.id(), Ok(Some(h.clone())), "-s", 32, |selector, _, _| {
+            assert_eq!(selector, Some("0x1b1c:0x0a97"));
+            Ok(())
+        }).is_ok());
+        let replacement = audio::Headset { usb: Some((0x046d, 0x0ac4)), ..h.clone() };
+        assert!(write_headset(&h.id(), Ok(Some(replacement)), "-s", 32, |_, _, _| panic!("wrong receiver")).is_err());
     }
 
     #[test]

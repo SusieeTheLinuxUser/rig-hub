@@ -2534,8 +2534,8 @@ impl App {
 
         #[cfg(target_os = "linux")]
         {
-            if let Some(s) = st.sound.clone() {
-                self.headset_sound(ui, p, &s);
+            if let Some(s) = st.sound.as_ref().filter(|s| s.usb == h.usb && (s.usb.is_some() || h.bluetooth)) {
+                self.headset_sound(ui, p, s);
             }
             if let Some(live) = h.live {
                 self.g535_settings(ui, p, live);
@@ -2550,13 +2550,13 @@ impl App {
             card(ui, p, "Sidetone", |ui| {
                 ui.label(RichText::new("Hear your own voice in the headset while you talk.").color(p.sub));
                 // None (never set) shows the headset's own default; setting it records Some(v)
-                let cur = s.sidetone.unwrap_or(workers::DEFAULT_SIDETONE);
+                let cur = (if h.is_g535() { st.g535_fallback.sidetone } else { s.sidetone }).unwrap_or(workers::DEFAULT_SIDETONE);
                 if let Some(v) = device_slider(ui, &h.id(), "sidetone", cur, 0..=128, |v| if v == 0 { "off".into() } else { format!("{}%", v * 100 / 128) }) {
                     // the worker reverts to the last confirmed value if the headset rejects
                     // it — but only while this is still the newest edit (the seq)
                     st.sidetone_seq += 1;
                     let seq = st.sidetone_seq;
-                    s.sidetone = Some(v);
+                    if !h.is_g535() { s.sidetone = Some(v); }
                     let _ = self.w.headset.send(HeadsetCmd::Sidetone(h.id(), seq, v));
                 }
             });
@@ -2564,11 +2564,11 @@ impl App {
         if h.inactive_time {
             card(ui, p, "Auto power-off", |ui| {
                 ui.label(RichText::new("Turn the headset off after this long without sound.").color(p.sub));
-                let cur = s.idle_minutes.unwrap_or(workers::DEFAULT_IDLE_MINUTES);
+                let cur = (if h.is_g535() { st.g535_fallback.idle_minutes } else { s.idle_minutes }).unwrap_or(workers::DEFAULT_IDLE_MINUTES);
                 if let Some(v) = device_slider(ui, &h.id(), "idle", cur, 0..=90, |v| if v == 0 { "never".into() } else { format!("{v} min") }) {
                     st.idle_seq += 1;
                     let seq = st.idle_seq;
-                    s.idle_minutes = Some(v);
+                    if !h.is_g535() { s.idle_minutes = Some(v); }
                     let _ = self.w.headset.send(HeadsetCmd::Idle(h.id(), seq, v));
                 }
             });
@@ -2579,10 +2579,14 @@ impl App {
     /// volume keys move them too.
     #[cfg(target_os = "linux")]
     fn headset_sound(&self, ui: &mut Ui, p: &Palette, s: &sound::Sound) {
-        let send = |cmd| _ = self.w.sound.send((s.out.id.clone(), cmd));
+        let send = |cmd: sound::Cmd| {
+            if let Some(target) = cmd.target(s) {
+                let _ = self.w.sound.send((target.to_owned(), cmd));
+            }
+        };
         let percent = |v: u32| format!("{v}%");
         card(ui, p, "Volume", |ui| {
-            if let Some(v) = live_slider(ui, &format!("volume-{}", s.out.id), s.out.percent, 0..=100, percent) {
+            if let Some(v) = device_slider(ui, &s.out.id, "volume", s.out.percent, 0..=100, percent) {
                 send(sound::Cmd::Volume(v));
             }
             let mut on = !s.out.muted;
@@ -2593,7 +2597,7 @@ impl App {
         if let Some(m) = &s.mic {
             card(ui, p, "Headset microphone", |ui| {
                 ui.label(RichText::new("How loud you are to others.").color(p.sub));
-                if let Some(v) = live_slider(ui, &format!("mic-{}", m.id), m.percent, 0..=100, percent) {
+                if let Some(v) = device_slider(ui, &m.id, "mic", m.percent, 0..=100, percent) {
                     send(sound::Cmd::MicVolume(v));
                 }
                 let mut on = !m.muted;
@@ -2606,7 +2610,7 @@ impl App {
             card(ui, p, "Bluetooth sound quality", |ui| {
                 ui.label(RichText::new("The music modes sound best. The call modes add the microphone but sound worse. If the sound stutters, try AAC or SBC.").color(p.sub));
                 let now = c.profiles.iter().find(|(id, _)| *id == c.active).map_or(c.active.as_str(), |(_, l)| l);
-                egui::ComboBox::from_id_salt("codec").selected_text(now).width(240.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(("codec", &c.id)).selected_text(now).width(240.0).show_ui(ui, |ui| {
                     for (id, label) in &c.profiles {
                         if ui.selectable_label(*id == c.active, label).clicked() {
                             send(sound::Cmd::Profile(id.clone()));
@@ -3351,6 +3355,24 @@ mod tests {
 #[cfg(test)]
 mod save_tests {
     use super::*;
+
+    #[test]
+    fn worker_rollback_during_write_reaches_the_next_save() {
+        let mut saved = Settings { sidetone: Some(64), ..Default::default() };
+        let st: Shared = Arc::new(Mutex::new(State::new(saved.clone())));
+        let mut failed = false;
+        lock_state(&st).settings.sidetone = Some(100);
+        lock_state(&st).settings.theme = "Nord".into();
+        save_settings_if_changed(&st, &mut saved, &mut failed, &|s| {
+            // The theme save must never persist the still-pending 100.
+            assert_eq!(s.sidetone, Some(64));
+            lock_state(&st).settings.sidetone = Some(64);
+            true
+        }, &|| None);
+        assert_eq!(saved.theme, "Nord");
+        assert_eq!(lock_state(&st).settings, saved);
+        save_settings_if_changed(&st, &mut saved, &mut failed, &|_| panic!("rollback was already saved"), &|| None);
+    }
 
     #[test]
     fn worker_confirmation_during_write_reaches_the_next_save() {
