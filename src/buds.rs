@@ -171,6 +171,12 @@ impl Inbox {
 /// Connected earbuds with this channel: (D-Bus path, Bluetooth address).
 async fn find(bus: &zbus::Connection) -> Result<Option<(OwnedObjectPath, String)>> {
     type Objects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
+    // a question to a stopped Bluetooth service would start it
+    let dbus = "org.freedesktop.DBus";
+    let running = bus.call_method(Some(dbus), "/org/freedesktop/DBus", Some(dbus), "NameHasOwner", &"org.bluez").await?;
+    if !running.body().deserialize::<bool>()? {
+        return Ok(None);
+    }
     let all: Objects = bus
         .call_method(Some("org.bluez"), "/", Some("org.freedesktop.DBus.ObjectManager"), "GetManagedObjects", &())
         .await?

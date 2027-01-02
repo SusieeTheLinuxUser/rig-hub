@@ -208,12 +208,17 @@ impl Settings {
         if !self.eq_custom.iter().any(|p| p.name == "Flat") {
             self.eq_apps.values_mut().filter(|v| *v == "Flat").for_each(|v| *v = EQ_NONE.into());
             if self.eq_preset == "Flat" {
-                let for_some = self.eq_on && self.eq_apps.values().any(|v| v != EQ_NONE);
-                self.eq_on = for_some;
+                let for_some = self.eq_for_some();
+                self.eq_on &= for_some;
                 self.eq_preset = if for_some { EQ_NONE } else { FIRST_PRESET }.into();
             }
         }
         self
+    }
+
+    /// A program on the list has a preset of its own.
+    pub fn eq_for_some(&self) -> bool {
+        self.eq_apps.values().any(|v| v != EQ_NONE)
     }
 
     /// True when the settings reached the disk. A full disk or a read-only config dir
@@ -2890,6 +2895,9 @@ mod tests {
         // only for one game: that one keeps its preset, the rest still sounds the same
         let s = load(serde_json::json!({ "eq_on": true, "eq_preset": "Flat", "eq_apps": { "game": "MOBA" } }));
         assert_eq!((s.eq_on, s.eq_preset.as_str(), s.eq_apps["game"].as_str()), (true, EQ_NONE, "MOBA"));
+        // switched off: turning it on later doesn't add a preset nobody chose
+        let s = load(serde_json::json!({ "eq_on": false, "eq_preset": "Flat", "eq_apps": { "game": "MOBA" } }));
+        assert_eq!((s.eq_on, s.eq_preset.as_str(), s.eq_apps["game"].as_str()), (false, EQ_NONE, "MOBA"));
         // the user's own preset may be called that now
         let own = serde_json::json!({ "eq_on": true, "eq_preset": "Flat", "eq_custom": [{ "name": "Flat", "gains": [1,0,0,0,0,0,0,0,0,0] }] });
         let s = load(own);

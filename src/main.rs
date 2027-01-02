@@ -2525,12 +2525,18 @@ impl App {
                         self.eq_draft = None;
                     }
                 }
+                // for everything else, the switch above is the way to turn it off
+                let none = s.eq_preset == workers::EQ_NONE;
+                if (none || s.eq_for_some()) && ui.selectable_label(none, "Only the games below").clicked() {
+                    s.eq_preset = workers::EQ_NONE.into();
+                    self.eq_draft = None;
+                }
             });
             if active != s.eq_preset {
                 let text = if active == workers::EQ_NONE { "Off right now".into() } else { format!("{active} is on right now") };
                 ui.label(RichText::new(text + ", for the program that is playing.").color(p.accent));
             } else if active == workers::EQ_NONE {
-                ui.label(RichText::new("No preset is chosen: only the programs below have one.").color(p.sub));
+                ui.label(RichText::new("Everything else plays without the equalizer.").color(p.sub));
             }
             ui.add_space(6.0);
 
@@ -2570,7 +2576,7 @@ impl App {
                 if ui.button("Delete").clicked() {
                     let gone = s.eq_custom.remove(i).name;
                     s.eq_apps.retain(|_, v| *v != gone);
-                    s.eq_preset = workers::FIRST_PRESET.into();
+                    s.eq_preset = workers::EQ_NONE.into(); // not a sound nobody chose
                 }
             });
             ui.label(RichText::new("Moving a slider on a built-in preset makes your own copy. Boosts turn the rest down a little, so loud parts don't crackle.").small().color(p.sub));
