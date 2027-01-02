@@ -2052,10 +2052,34 @@ fn battery_bar(ui: &mut Ui, p: &Palette, level: Option<u8>) {
     }
 }
 
+/// An earbud with its letter, the right one mirrored, or the case (no letter). Drawn: the fonts
+/// have no such pictures.
+fn bud_icon(ui: &mut Ui, p: &Palette, letter: Option<&str>, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+    let paint = ui.painter();
+    let line = egui::Stroke::new(2.0, color);
+    let Some(letter) = letter else {
+        let case = Rect::from_center_size(rect.center(), vec2(38.0, 28.0));
+        paint.rect(case, 10.0, p.surface2, line, egui::StrokeKind::Inside);
+        let lid = case.top() + 11.0;
+        paint.line_segment([Pos2::new(case.left() + 1.0, lid), Pos2::new(case.right() - 1.0, lid)], line);
+        paint.circle_filled(Pos2::new(case.center().x, lid + 7.0), 2.0, color);
+        return;
+    };
+    // the two are mirror images
+    let side = if letter == "L" { 1.0 } else { -1.0 };
+    let head = rect.center() + vec2(-3.0 * side, -6.0);
+    let stem = Rect::from_center_size(head + vec2(8.0 * side, 14.0), vec2(8.0, 24.0));
+    paint.rect(stem, 4.0, p.surface2, line, egui::StrokeKind::Inside);
+    paint.circle(head, 13.0, p.surface2, line);
+    paint.text(head, egui::Align2::CENTER_CENTER, letter, bold(15.0), color);
+}
+
 /// Left, right and case next to each other.
 fn buds_battery(ui: &mut Ui, p: &Palette, b: audio::Buds) {
     ui.columns(3, |cols| {
-        for (ui, (name, part)) in cols.iter_mut().zip([("Left", b.left), ("Right", b.right), ("Case", b.case)]) {
+        let parts = [("Left", Some("L"), b.left), ("Right", Some("R"), b.right), ("Case", None, b.case)];
+        for (ui, (name, letter, part)) in cols.iter_mut().zip(parts) {
             let level = part.map(|l| l.percent);
             let value = level.map_or("–".into(), |n| format!("{n}%"));
             let state = match part {
@@ -2066,8 +2090,15 @@ fn buds_battery(ui: &mut Ui, p: &Palette, b: audio::Buds) {
                 Some(_) if name == "Case" => "not charging",
                 Some(_) => "on battery",
             };
-            ui.label(RichText::new(name).color(p.sub));
-            ui.label(RichText::new(value).font(bold(32.0)).color(battery_color(p, level)));
+            ui.horizontal(|ui| {
+                bud_icon(ui, p, letter, battery_color(p, level));
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new(name).color(p.sub));
+                    ui.label(RichText::new(value).font(bold(28.0)).color(battery_color(p, level)));
+                });
+            });
             battery_bar(ui, p, level);
             ui.label(RichText::new(state).small().color(p.sub));
         }
@@ -2350,6 +2381,9 @@ impl App {
                 mic_muted_label(ui, p, h.mic_muted);
             });
             battery_bar(ui, p, level);
+            if h.bluetooth && h.battery != audio::Battery::Absent {
+                ui.label(RichText::new("One number for the whole headset: it doesn't tell left, right and case apart.").small().color(p.sub));
+            }
         });
 
         #[cfg(target_os = "linux")]
