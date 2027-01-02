@@ -168,7 +168,7 @@ impl Inbox {
     fn release(&self) {}
 }
 
-/// Connected earbuds with this channel: (D-Bus path, Bluetooth address).
+/// Paired and connected earbuds with this channel: (D-Bus path, Bluetooth address).
 async fn find(bus: &zbus::Connection) -> Result<Option<(OwnedObjectPath, String)>> {
     type Objects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
     // a question to a stopped Bluetooth service would start it
@@ -185,9 +185,11 @@ async fn find(bus: &zbus::Connection) -> Result<Option<(OwnedObjectPath, String)
     Ok(all.into_iter().find_map(|(path, mut parts)| {
         let mut d = parts.remove("org.bluez.Device1")?;
         let connected = bool::try_from(d.remove("Connected")?).ok()?;
+        // connecting to a device that isn't paired could pair it without asking the user
+        let paired = bool::try_from(d.remove("Paired")?).ok()?;
         let services = Vec::<String>::try_from(d.remove("UUIDs")?).ok()?;
         let address = String::try_from(d.remove("Address")?).ok()?;
-        (connected && services.iter().any(|s| s == UUID)).then_some((path, address))
+        (connected && paired && services.iter().any(|s| s == UUID)).then_some((path, address))
     }))
 }
 
