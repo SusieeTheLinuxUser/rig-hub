@@ -66,6 +66,7 @@ Flags: `--page overview|cooler|mouse|keyboard|lights|headset|mic|settings`, `--t
 | `src/kraken.rs` | Kraken sensors (hwmon) and LCD protocol (USB) |
 | `src/audio.rs` | `headsetcontrol`, `amixer`, `upower`, HS80 MAX reads |
 | `src/g535.rs` | Logitech G535 over HID++ (Linux) |
+| `src/buds.rs` | Xiaomi and Redmi earbuds: left, right and case battery over their own Bluetooth channel (Linux) |
 | `src/sound.rs` | Headset volume, mic, Bluetooth codec, equalizer (Linux, `pactl` + a PipeWire filter) |
 | `src/autostart.rs` | The autostart entry (Linux) |
 | `src/keyboard.rs` | Keyboard list, remaps through KDE's settings |
@@ -108,7 +109,7 @@ Unit tests and CI can't cover these. They need a hand test; say in the PR what w
 | Cooler: readings, LCD upload, rotation, brightness | Kraken Elite 2024 (Kraken Z, the 2023 models and LCD on Windows/macOS are untested) |
 | Headset: battery, charging, boom mute, sidetone, auto-off, reconnect | Corsair HS80 MAX |
 | Headset G535: everything in docs/headset.md | Logitech G535 (ordered, never tested yet) |
-| Bluetooth headset: battery, codec, equalizer | Xiaomi OpenWear Stereo Pro |
+| Bluetooth headset: battery (left, right, case), codec, equalizer | Xiaomi OpenWear Stereo Pro |
 | Mic: mute sync, gain, monitoring | Blue Yeti |
 | Keyboard: list, live remap, lock screen, new login, reset | Corsair K70 CORE RGB |
 | Keychron: everything in docs/keychron.md | Keychron V6 Max ANSI with knob |
