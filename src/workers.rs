@@ -66,7 +66,7 @@ impl Default for Settings {
             sidetone: None,
             idle_minutes: None,
             eq_on: false,
-            eq_preset: "Flat".into(),
+            eq_preset: FIRST_PRESET.into(),
             eq_custom: Vec::new(),
             eq_apps: BTreeMap::new(),
             tray_rows: BTreeMap::new(),
@@ -204,7 +204,21 @@ impl Settings {
         for g in self.eq_custom.iter_mut().flat_map(|p| &mut p.gains) {
             *g = if g.is_finite() { g.clamp(-EQ_MAX, EQ_MAX) } else { 0.0 };
         }
+        // up to alpha.7 there was a preset "Flat" that did nothing. The switch does that now
+        if !self.eq_custom.iter().any(|p| p.name == "Flat") {
+            self.eq_apps.values_mut().filter(|v| *v == "Flat").for_each(|v| *v = EQ_NONE.into());
+            if self.eq_preset == "Flat" {
+                let for_some = self.eq_for_some();
+                self.eq_on &= for_some;
+                self.eq_preset = if for_some { EQ_NONE } else { FIRST_PRESET }.into();
+            }
+        }
         self
+    }
+
+    /// A program on the list has a preset of its own.
+    pub fn eq_for_some(&self) -> bool {
+        self.eq_apps.values().any(|v| v != EQ_NONE)
     }
 
     /// True when the settings reached the disk. A full disk or a read-only config dir
@@ -378,6 +392,9 @@ pub struct State {
     #[cfg(target_os = "linux")]
     pub lights: crate::lights::Engine,
     pub headset: Dev<audio::Headset>,
+    /// connected earbuds that tell left, right and case apart, with their Bluetooth address
+    #[cfg(target_os = "linux")]
+    pub buds: Option<(String, audio::Buds)>,
     /// the headset as a sound device: volume, mic, codec
     #[cfg(target_os = "linux")]
     pub sound: Option<sound::Sound>,
@@ -786,6 +803,8 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         },
         mic,
     );
+    #[cfg(target_os = "linux")]
+    let _: Sender<()> = go("earbuds", &st, &ctx, |s| s.buds = None, earbuds);
     #[cfg(target_os = "linux")]
     let _: Sender<()> = go(
         "sensors",
@@ -1931,7 +1950,7 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 // settings are only ever sent to the headset found above; a Bluetooth one just
                 // takes its place on the page
                 #[cfg(target_os = "linux")]
-                let dev = if usable(&dev) { dev } else { bluetooth_headset(&mut batteries).map_or(dev, Dev::Ok) };
+                let dev = if usable(&dev) { dev } else { bluetooth_headset(&st, &mut batteries).map_or(dev, Dev::Ok) };
                 if let Dev::Ok(h) = &dev {
                     if warned.0 != h.name {
                         warned = (h.name.clone(), Warned::No);
@@ -1942,7 +1961,11 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                         && lock_state(&st).settings.notify_battery
                     {
                         let title = if now == Warned::Critical { "Headset battery critical" } else { "Headset battery low" };
-                        notify(title, &format!("{} is at {p}%", plain(&h.name)));
+                        let text = match h.buds {
+                            Some(b) => format!("{}: {}", plain(&h.name), b.text()),
+                            None => format!("{} is at {p}%", plain(&h.name)),
+                        };
+                        notify(title, &text);
                     }
                 }
                 update(&st, &ctx, |s| {
@@ -1992,14 +2015,15 @@ fn find_headset() -> anyhow::Result<Option<audio::Headset>> {
 /// A connected Bluetooth headset, with the battery UPower has for it. That battery is taken
 /// out of the list, or it would show twice.
 #[cfg(target_os = "linux")]
-fn bluetooth_headset(batteries: &mut Vec<audio::PowerDevice>) -> Option<audio::Headset> {
+fn bluetooth_headset(st: &Shared, batteries: &mut Vec<audio::PowerDevice>) -> Option<audio::Headset> {
     let s = sound::snapshot(None).ok()?.sound?;
+    let buds = lock_state(st).buds.clone().filter(|(a, _)| Some(a) == s.address.as_ref()).map(|(_, b)| b);
     let battery = batteries.iter().position(|b| Some(&b.serial) == s.address.as_ref()).map(|i| batteries.remove(i));
-    Some(bluetooth_entry(s.name, battery))
+    Some(bluetooth_entry(s.name, battery, buds))
 }
 
 #[cfg(target_os = "linux")]
-fn bluetooth_entry(name: String, battery: Option<audio::PowerDevice>) -> audio::Headset {
+fn bluetooth_entry(name: String, battery: Option<audio::PowerDevice>, buds: Option<audio::Buds>) -> audio::Headset {
     let battery = battery.map_or(audio::Battery::Absent, |b| {
         let level = b.level.strip_suffix('%').and_then(|l| l.parse().ok());
         match level {
@@ -2008,7 +2032,50 @@ fn bluetooth_entry(name: String, battery: Option<audio::PowerDevice>) -> audio::
             None => audio::Battery::Unknown,
         }
     });
-    audio::Headset { name, battery, bluetooth: true, ..Default::default() }
+    let battery = buds.and_then(|b| b.battery()).unwrap_or(battery);
+    audio::Headset { name, battery, buds, bluetooth: true, ..Default::default() }
+}
+
+/// Show it now, not at the headset worker's next poll.
+#[cfg(target_os = "linux")]
+fn buds_said(s: &mut State, address: &str, b: audio::Buds) {
+    s.buds = Some((address.to_string(), b));
+    let shown = s.sound.as_ref().and_then(|x| x.address.as_deref()) == Some(address);
+    if let Dev::Ok(h) = &mut s.headset
+        && h.bluetooth
+        && shown
+    {
+        h.battery = b.battery().unwrap_or(h.battery.clone());
+        h.buds = Some(b);
+    }
+}
+
+/// Keeps a connection to earbuds that tell their batteries apart. Without it the page shows the
+/// one number Bluetooth has, so a failure is only written to the log.
+#[cfg(target_os = "linux")]
+fn earbuds(st: Shared, ctx: Context, _: &Receiver<()>) {
+    let mut said = String::new();
+    let mut before: Option<(String, audio::Buds)> = None;
+    loop {
+        let r = crate::buds::follow(|address, b| {
+            let b = b.after(before.as_ref().filter(|(a, _)| a == address).map(|(_, b)| *b));
+            before = Some((address.to_string(), b));
+            update(&st, &ctx, |s| buds_said(s, address, b));
+        });
+        if lock_state(&st).buds.is_some() {
+            update(&st, &ctx, |s| s.buds = None);
+        }
+        if let Err(e) = &r {
+            let why = format!("earbuds: {e:#}");
+            if why != said {
+                eprintln!("{why}");
+                said = why;
+            }
+        }
+        // another program or a phone may hold the channel: don't keep knocking
+        // (not a wait on the channel: nobody keeps its sender, so that would end the worker)
+        std::thread::sleep(Duration::from_secs(if r.is_ok() { 10 } else { 30 }));
+    }
 }
 
 // ------------------------------------------------------------------ sound
@@ -2026,10 +2093,14 @@ pub fn preset_gains(s: &Settings, name: &str) -> sound::Gains {
     custom.or_else(|| sound::PRESETS.iter().find(|(n, _)| *n == name).map(|(_, g)| *g)).unwrap_or_default()
 }
 
+/// A program's choice in `eq_apps` that isn't a preset: no equalizer while it plays.
+pub const EQ_NONE: &str = "Off";
+pub const FIRST_PRESET: &str = "FPS";
+
 /// A name no preset has yet: "Custom", "Custom 2", …
 #[cfg(target_os = "linux")]
 pub fn free_preset_name(s: &Settings, wanted: &str) -> String {
-    let taken = |n: &str| sound::PRESETS.iter().any(|(p, _)| *p == n) || s.eq_custom.iter().any(|p| p.name == n);
+    let taken = |n: &str| n == EQ_NONE || sound::PRESETS.iter().any(|(p, _)| *p == n) || s.eq_custom.iter().any(|p| p.name == n);
     let base = if wanted.trim().is_empty() { "Custom" } else { wanted.trim() };
     if !taken(base) {
         return base.to_string();
@@ -2803,11 +2874,34 @@ mod tests {
         assert_eq!((s.eq_preset.as_str(), s.eq_custom.len()), ("Custom", 1));
         assert_eq!(preset_gains(&s, "Custom"), [2.0; 10]);
         // starting from a built-in again doesn't overwrite the first copy
-        s.eq_preset = "Flat".into();
+        s.eq_preset = "MOBA".into();
         edit_preset(&mut s, [3.0; 10]);
         assert_eq!(s.eq_preset, "Custom 2");
         assert_eq!(preset_gains(&s, "Custom"), [2.0; 10]);
         assert_eq!(free_preset_name(&s, " FPS "), "FPS 2");
+        assert_eq!(free_preset_name(&s, EQ_NONE), "Off 2");
+        assert_eq!((sound::PRESETS[0].0, preset_gains(&s, EQ_NONE)), (FIRST_PRESET, [0.0; 10]));
+    }
+
+    /// "Flat" was a preset that did nothing, next to a switch that did the same.
+    #[test]
+    fn flat_from_older_versions_becomes_off() {
+        let load = |v: serde_json::Value| {
+            let serde_json::Value::Object(map) = v else { panic!() };
+            Settings::parse_fields(map).0
+        };
+        let s = load(serde_json::json!({ "eq_on": true, "eq_preset": "Flat", "eq_apps": { "game": "Flat" } }));
+        assert_eq!((s.eq_on, s.eq_preset.as_str(), s.eq_apps["game"].as_str()), (false, FIRST_PRESET, EQ_NONE));
+        // only for one game: that one keeps its preset, the rest still sounds the same
+        let s = load(serde_json::json!({ "eq_on": true, "eq_preset": "Flat", "eq_apps": { "game": "MOBA" } }));
+        assert_eq!((s.eq_on, s.eq_preset.as_str(), s.eq_apps["game"].as_str()), (true, EQ_NONE, "MOBA"));
+        // switched off: turning it on later doesn't add a preset nobody chose
+        let s = load(serde_json::json!({ "eq_on": false, "eq_preset": "Flat", "eq_apps": { "game": "MOBA" } }));
+        assert_eq!((s.eq_on, s.eq_preset.as_str(), s.eq_apps["game"].as_str()), (false, EQ_NONE, "MOBA"));
+        // the user's own preset may be called that now
+        let own = serde_json::json!({ "eq_on": true, "eq_preset": "Flat", "eq_custom": [{ "name": "Flat", "gains": [1,0,0,0,0,0,0,0,0,0] }] });
+        let s = load(own);
+        assert_eq!((s.eq_on, s.eq_preset.as_str()), (true, "Flat"));
     }
 
     #[test]
@@ -2824,11 +2918,36 @@ mod tests {
     #[test]
     fn a_bluetooth_headset_shows_the_battery_upower_has() {
         let b = |level: &str, charging| audio::PowerDevice { name: "x".into(), level: level.into(), charging, serial: "AA".into() };
-        let got = |b| bluetooth_entry("Buds".into(), b).battery;
+        let got = |b| bluetooth_entry("Buds".into(), b, None).battery;
         assert_eq!(got(Some(b("70%", false))), audio::Battery::Level(70));
         assert_eq!(got(Some(b("70%", true))), audio::Battery::Charging(Some(70)));
         assert_eq!(got(Some(b("low", false))), audio::Battery::Unknown);
         assert_eq!(got(None), audio::Battery::Absent);
+        // what the earbuds say themselves is better, but only when they say something
+        let bud = |percent, charging| Some(audio::BudLevel { percent, charging });
+        let with = |left, right| bluetooth_entry("Buds".into(), Some(b("70%", false)), Some(audio::Buds { left, right, ..Default::default() })).battery;
+        assert_eq!(with(bud(40, false), bud(10, false)), audio::Battery::Level(10));
+        assert_eq!(with(bud(40, false), bud(10, true)), audio::Battery::Level(40), "the one in the case is not in use");
+        assert_eq!(with(bud(40, true), bud(10, true)), audio::Battery::Charging(Some(10)));
+        assert_eq!(with(None, bud(30, false)), audio::Battery::Level(30));
+        assert_eq!(with(None, None), audio::Battery::Level(70));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn earbuds_show_at_once_but_only_on_their_own_page() {
+        let level = |id: &str| sound::Level { id: id.into(), percent: 50, muted: false };
+        let mut s = State {
+            headset: Dev::Ok(bluetooth_entry("Buds".into(), None, None)),
+            sound: Some(sound::Sound { name: "Buds".into(), out: level("x"), mic: None, address: Some("AA".into()), card: None }),
+            ..Default::default()
+        };
+        let b = audio::Buds { left: Some(audio::BudLevel { percent: 40, charging: false }), ..Default::default() };
+        buds_said(&mut s, "BB", b);
+        assert_eq!(s.headset.ok().unwrap().buds, None);
+        buds_said(&mut s, "AA", b);
+        let h = s.headset.ok().unwrap();
+        assert_eq!((h.buds, &h.battery), (Some(b), &audio::Battery::Level(40)));
     }
 
     #[test]

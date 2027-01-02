@@ -4,6 +4,8 @@
 
 mod audio;
 #[cfg(target_os = "linux")]
+mod buds;
+#[cfg(target_os = "linux")]
 mod autostart;
 #[cfg(target_os = "linux")]
 mod diagram;
@@ -384,6 +386,7 @@ fn round_picture(tex: egui::TextureId, c: Pos2, r: f32) -> egui::Mesh {
 fn status_rows(st: &State) -> Vec<StatusRow> {
     let row = |key: &str, label: &str, value: String, battery| StatusRow { key: key.into(), label: label.into(), value, battery };
     let headset = match &st.headset {
+        Dev::Ok(audio::Headset { buds: Some(b), .. }) => b.text(),
         Dev::Ok(h) => match &h.battery {
             audio::Battery::Level(p) => format!("{p}%"),
             audio::Battery::Charging(Some(p)) => format!("{p}% ⚡"),
@@ -1713,6 +1716,9 @@ impl App {
                         ui.label(RichText::new(format!("{}  ·  {sub}", h.name)).color(p.sub));
                         mic_muted_label(ui, p, h.mic_muted);
                     });
+                    if let Some(b) = h.buds {
+                        ui.label(RichText::new(b.text()).color(p.sub));
+                    }
                 }
                 None => not_found(ui, matches!(st.headset, Dev::Loading), "No headset is connected"),
             }) {
@@ -2037,6 +2043,68 @@ fn battery_fill_width(track: f32, level: u8) -> f32 {
     track * (level as f32 / 100.0).min(1.0)
 }
 
+fn battery_bar(ui: &mut Ui, p: &Palette, level: Option<u8>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+    ui.painter().rect_filled(rect, 5.0, p.surface2);
+    if let Some(n) = level {
+        let w = battery_fill_width(rect.width(), n);
+        ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(w, rect.height())), 5.0, battery_color(p, level));
+    }
+}
+
+/// An earbud with its letter, the right one mirrored, or the case (no letter). Drawn: the fonts
+/// have no such pictures.
+fn bud_icon(ui: &mut Ui, p: &Palette, letter: Option<&str>, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+    let paint = ui.painter();
+    let line = egui::Stroke::new(2.0, color);
+    let Some(letter) = letter else {
+        let case = Rect::from_center_size(rect.center(), vec2(38.0, 28.0));
+        paint.rect(case, 10.0, p.surface2, line, egui::StrokeKind::Inside);
+        let lid = case.top() + 11.0;
+        paint.line_segment([Pos2::new(case.left() + 1.0, lid), Pos2::new(case.right() - 1.0, lid)], line);
+        paint.circle_filled(Pos2::new(case.center().x, lid + 7.0), 2.0, color);
+        return;
+    };
+    // the two are mirror images
+    let side = if letter == "L" { 1.0 } else { -1.0 };
+    let head = rect.center() + vec2(-3.0 * side, -6.0);
+    let stem = Rect::from_center_size(head + vec2(8.0 * side, 14.0), vec2(8.0, 24.0));
+    paint.rect(stem, 4.0, p.surface2, line, egui::StrokeKind::Inside);
+    paint.circle(head, 13.0, p.surface2, line);
+    paint.text(head, egui::Align2::CENTER_CENTER, letter, bold(15.0), color);
+}
+
+/// Left, right and case next to each other.
+fn buds_battery(ui: &mut Ui, p: &Palette, b: audio::Buds) {
+    ui.columns(3, |cols| {
+        let parts = [("Left", Some("L"), b.left), ("Right", Some("R"), b.right), ("Case", None, b.case)];
+        for (ui, (name, letter, part)) in cols.iter_mut().zip(parts) {
+            let level = part.map(|l| l.percent);
+            let value = level.map_or("–".into(), |n| format!("{n}%"));
+            let state = match part {
+                None if name == "Case" => "shows once an earbud is in it",
+                None => "off or not connected",
+                Some(_) if name == "Case" && b.case_before => "when an earbud was last in it",
+                Some(l) if l.charging => "⚡ charging",
+                Some(_) if name == "Case" => "not charging",
+                Some(_) => "on battery",
+            };
+            ui.horizontal(|ui| {
+                bud_icon(ui, p, letter, battery_color(p, level));
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new(name).color(p.sub));
+                    ui.label(RichText::new(value).font(bold(28.0)).color(battery_color(p, level)));
+                });
+            });
+            battery_bar(ui, p, level);
+            ui.label(RichText::new(state).small().color(p.sub));
+        }
+    });
+}
+
 /// Decode + downscale once per file; only the rotation below re-runs when the angle changes.
 fn preview_base(path: &Path) -> Option<image::RgbaImage> {
     let img = kraken::center_square(&kraken::open_image(path).ok()?.into_rgba8());
@@ -2304,16 +2372,17 @@ impl App {
         }
         let color = battery_color(p, level);
         card(ui, p, "Battery", |ui| {
+            if let Some(b) = h.buds {
+                return buds_battery(ui, p, b);
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&value).font(bold(40.0)).color(color));
                 ui.label(RichText::new(&sub).color(p.sub));
                 mic_muted_label(ui, p, h.mic_muted);
             });
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
-            ui.painter().rect_filled(rect, 5.0, p.surface2);
-            if let Some(n) = level {
-                let w = battery_fill_width(rect.width(), n);
-                ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(w, rect.height())), 5.0, color);
+            battery_bar(ui, p, level);
+            if h.bluetooth && h.battery != audio::Battery::Absent {
+                ui.label(RichText::new("One number for the whole headset: it doesn't tell left, right and case apart.").small().color(p.sub));
             }
         });
 
@@ -2456,9 +2525,18 @@ impl App {
                         self.eq_draft = None;
                     }
                 }
+                // for everything else, the switch above is the way to turn it off
+                let none = s.eq_preset == workers::EQ_NONE;
+                if (none || s.eq_for_some()) && ui.selectable_label(none, "Only the games below").clicked() {
+                    s.eq_preset = workers::EQ_NONE.into();
+                    self.eq_draft = None;
+                }
             });
             if active != s.eq_preset {
-                ui.label(RichText::new(format!("{active} is on right now, for the program that is playing.")).color(p.accent));
+                let text = if active == workers::EQ_NONE { "Off right now".into() } else { format!("{active} is on right now") };
+                ui.label(RichText::new(text + ", for the program that is playing.").color(p.accent));
+            } else if active == workers::EQ_NONE {
+                ui.label(RichText::new("Everything else plays without the equalizer.").color(p.sub));
             }
             ui.add_space(6.0);
 
@@ -2498,28 +2576,29 @@ impl App {
                 if ui.button("Delete").clicked() {
                     let gone = s.eq_custom.remove(i).name;
                     s.eq_apps.retain(|_, v| *v != gone);
-                    s.eq_preset = "Flat".into();
+                    s.eq_preset = workers::EQ_NONE.into(); // not a sound nobody chose
                 }
             });
             ui.label(RichText::new("Moving a slider on a built-in preset makes your own copy. Boosts turn the rest down a little, so loud parts don't crackle.").small().color(p.sub));
         });
 
         if s.eq_on {
+            const SAME: &str = "Same as above";
             card(ui, p, "Equalizer per game", |ui| {
-                ui.label(RichText::new("While a program on this list plays sound, its preset is used. Start the game to see it here.").color(p.sub));
+                ui.label(RichText::new("While a program on this list plays sound, its choice is used. Start the game to see it here.").color(p.sub));
                 let mut apps: Vec<String> = s.eq_apps.keys().chain(playing).cloned().collect();
                 apps.sort();
                 apps.dedup();
                 for app in apps {
                     let now = s.eq_apps.get(&app).cloned();
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt(("eq-app", &app)).selected_text(now.as_deref().unwrap_or("–")).width(170.0).show_ui(ui, |ui| {
-                            if ui.selectable_label(now.is_none(), "–").clicked() {
+                        egui::ComboBox::from_id_salt(("eq-app", &app)).selected_text(now.as_deref().unwrap_or(SAME)).width(170.0).show_ui(ui, |ui| {
+                            if ui.selectable_label(now.is_none(), SAME).clicked() {
                                 s.eq_apps.remove(&app);
                             }
-                            for n in &names {
-                                if ui.selectable_label(now.as_ref() == Some(n), n).clicked() {
-                                    s.eq_apps.insert(app.clone(), n.clone());
+                            for n in std::iter::once(workers::EQ_NONE).chain(names.iter().map(String::as_str)) {
+                                if ui.selectable_label(now.as_deref() == Some(n), n).clicked() {
+                                    s.eq_apps.insert(app.clone(), n.to_string());
                                 }
                             }
                         });
