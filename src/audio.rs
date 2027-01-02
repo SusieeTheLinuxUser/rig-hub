@@ -97,13 +97,13 @@ impl Buds {
         }
     }
 
-    /// "Left 15% ⚡ · Right – · Case 100%"
+    /// "Left 15% ⚡ · Right – · Case 100%", and "Case before 100%" for an old reading
     pub fn text(&self) -> String {
         let one = |name: &str, b: Option<BudLevel>| match b {
             Some(b) => format!("{name} {}%{}", b.percent, if b.charging { " ⚡" } else { "" }),
             None => format!("{name} –"),
         };
-        [one("Left", self.left), one("Right", self.right), one("Case", self.case)].join(" · ")
+        [one("Left", self.left), one("Right", self.right), one(if self.case_before { "Case before" } else { "Case" }, self.case)].join(" · ")
     }
 }
 
@@ -838,6 +838,7 @@ mod tests {
         assert_eq!(in_case.after(Some(shown)), in_case);
         assert_eq!(in_case.text(), "Left 15% ⚡ · Right 10% ⚡ · Case 90% ⚡");
         assert_eq!(out.text(), "Left 50% · Right – · Case –");
+        assert_eq!(shown.text(), "Left 50% · Right – · Case before 90%");
     }
 
     #[test]

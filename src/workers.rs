@@ -2048,7 +2048,7 @@ fn buds_said(s: &mut State, address: &str, b: audio::Buds) {
 /// Keeps a connection to earbuds that tell their batteries apart. Without it the page shows the
 /// one number Bluetooth has, so a failure is only written to the log.
 #[cfg(target_os = "linux")]
-fn earbuds(st: Shared, ctx: Context, rx: &Receiver<()>) {
+fn earbuds(st: Shared, ctx: Context, _: &Receiver<()>) {
     let mut said = String::new();
     let mut before: Option<(String, audio::Buds)> = None;
     loop {
@@ -2068,10 +2068,8 @@ fn earbuds(st: Shared, ctx: Context, rx: &Receiver<()>) {
             }
         }
         // another program or a phone may hold the channel: don't keep knocking
-        let pause = Duration::from_secs(if r.is_ok() { 10 } else { 30 });
-        if rx.recv_timeout(pause) == Err(RecvTimeoutError::Disconnected) {
-            return;
-        }
+        // (not a wait on the channel: nobody keeps its sender, so that would end the worker)
+        std::thread::sleep(Duration::from_secs(if r.is_ok() { 10 } else { 30 }));
     }
 }
 
