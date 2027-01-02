@@ -64,6 +64,49 @@ pub struct Live {
     pub idle: Option<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BudLevel {
+    pub percent: u8,
+    pub charging: bool,
+}
+
+/// The batteries of a pair of earbuds. None = it isn't reported: an earbud that is off or far
+/// away, or a case with no earbud in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Buds {
+    pub left: Option<BudLevel>,
+    pub right: Option<BudLevel>,
+    pub case: Option<BudLevel>,
+    /// the case said so earlier, not now
+    pub case_before: bool,
+}
+
+impl Buds {
+    /// One number for the pair: the earbud that runs out first. One that charges is not in use.
+    pub fn battery(&self) -> Option<Battery> {
+        let both = || [self.left, self.right].into_iter().flatten();
+        let lowest = |charging| both().filter(|b| b.charging == charging).map(|b| b.percent).min();
+        lowest(false).map(Battery::Level).or_else(|| lowest(true).map(|n| Battery::Charging(Some(n))))
+    }
+
+    /// A case without earbuds says nothing, so what it said last stays, marked as old.
+    pub fn after(self, before: Option<Buds>) -> Buds {
+        match before.and_then(|b| b.case) {
+            Some(c) if self.case.is_none() => Buds { case: Some(BudLevel { charging: false, ..c }), case_before: true, ..self },
+            _ => self,
+        }
+    }
+
+    /// "Left 15% ⚡ · Right – · Case 100%", and "Case before 100%" for an old reading
+    pub fn text(&self) -> String {
+        let one = |name: &str, b: Option<BudLevel>| match b {
+            Some(b) => format!("{name} {}%{}", b.percent, if b.charging { " ⚡" } else { "" }),
+            None => format!("{name} –"),
+        };
+        [one("Left", self.left), one("Right", self.right), one(if self.case_before { "Case before" } else { "Case" }, self.case)].join(" · ")
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Headset {
     pub name: String,
@@ -82,6 +125,8 @@ pub struct Headset {
     pub bluetooth: bool,
     /// set = the headset keeps its own settings and can be asked for them
     pub live: Option<Live>,
+    /// earbuds that say more than one number for the pair
+    pub buds: Option<Buds>,
 }
 
 /// With several headsets listed, the first one that is on. A G535 comes last, because
@@ -130,6 +175,7 @@ fn parse_device(d: &serde_json::Value) -> Headset {
         mic_muted: None,
         usb: usb_id("id_vendor").zip(usb_id("id_product")),
         live: None,
+        buds: None,
         one_of_many: false,
         bluetooth: false,
     }
@@ -814,6 +860,23 @@ mod tests {
         assert_eq!(parse_headset_output(false, r#"{"devices":[]}"#, "no device").unwrap(), None);
         assert!(parse_headset_output(false, "", "device query failed").is_err());
         assert!(parse_headset_output(false, r#"{"devices":[{}]}"#, "device query failed").is_err());
+    }
+
+    #[test]
+    fn a_case_without_earbuds_keeps_what_it_said_last() {
+        let bud = |percent, charging| Some(BudLevel { percent, charging });
+        let in_case = Buds { left: bud(15, true), right: bud(10, true), case: bud(90, true), case_before: false };
+        assert_eq!(in_case.after(None), in_case);
+        let out = Buds { left: bud(50, false), ..Default::default() };
+        let shown = out.after(Some(in_case));
+        assert_eq!((shown.case, shown.case_before), (bud(90, false), true));
+        assert_eq!(shown.after(None), shown);
+        assert_eq!(out.after(Some(shown)), shown);
+        assert_eq!(out.after(None), out);
+        assert_eq!(in_case.after(Some(shown)), in_case);
+        assert_eq!(in_case.text(), "Left 15% ⚡ · Right 10% ⚡ · Case 90% ⚡");
+        assert_eq!(out.text(), "Left 50% · Right – · Case –");
+        assert_eq!(shown.text(), "Left 50% · Right – · Case before 90%");
     }
 
     #[test]

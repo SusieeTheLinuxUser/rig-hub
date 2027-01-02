@@ -15,9 +15,8 @@ pub const BANDS: [(u32, &str); 10] = [
     (1000, "1K"), (2000, "2K"), (4000, "4K"), (8000, "8K"), (16000, "16K"),
 ];
 
-/// G HUB's presets for the G535, same names and values.
-pub const PRESETS: [(&str, Gains); 6] = [
-    ("Flat", [0.0; 10]),
+/// G HUB's presets for the G535, same names and values, without its "Flat": that is the switch.
+pub const PRESETS: [(&str, Gains); 5] = [
     ("FPS", [0.0, 0.0, -0.96, -1.44, 3.84, 4.56, 3.12, 3.12, 1.92, 0.48]),
     ("MOBA", [0.0, -1.92, -2.4, 0.0, 4.32, 1.92, 3.6, 7.68, 3.6, 0.0]),
     ("Bass Boost", [3.6, 2.64, 1.68, 0.96, 0.96, 0.0, 0.0, 0.0, 0.0, 0.0]),
@@ -512,7 +511,7 @@ mod tests {
     #[test]
     fn the_config_names_the_sink_safely_and_has_every_band() {
         let odd = r#"a"b\c { } ="#;
-        let v: Value = serde_json::from_str(&config(odd, odd, &PRESETS[3].1)).unwrap();
+        let v: Value = serde_json::from_str(&config(odd, odd, &PRESETS[2].1)).unwrap();
         let args = &v["context.modules"][4]["args"];
         assert_eq!(args["capture.props"]["filter.smart.target"]["node.name"], odd);
         assert_eq!(args["filter.graph"]["nodes"].as_array().unwrap().len(), 11);
@@ -562,7 +561,7 @@ mod tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             eq.apply(Some(("rig_hub_test", r#"Te"st"#, [0.0; 10])), false).unwrap();
             assert!(wait(true), "the filter never showed up");
-            eq.apply(Some(("rig_hub_test", "x", PRESETS[1].1)), true).unwrap();
+            eq.apply(Some(("rig_hub_test", "x", PRESETS[0].1)), true).unwrap();
             let dump = audio::device_output(audio::command("pw-cli"), &["enum-params", EQ_IN, "Props"]).unwrap();
             let dump = String::from_utf8_lossy(&dump.stdout).into_owned();
             let after = dump.split("band5:Gain").nth(1).unwrap_or_default();

@@ -44,7 +44,7 @@ Rig Hub stands on the shoulders of existing open-source drivers, so it supports 
 - **Keychron**: the V6 Max (ANSI, with knob), over the cable, on Linux. **It has to be plugged in with its USB cable to change anything**; what you save is kept in the keyboard and also works over Bluetooth and the receiver. Rig Hub tells you when a newer firmware is out (it asks Keychron's site once a day) and shows the steps, but the update itself happens on [Keychron's site](https://launcher.keychron.com), at your own risk.
 - **Lights**: what [OpenRGB](https://openrgb.org) 0.8 or newer supports; 1.0 or newer works best. Rig Hub runs it hidden in the background. Keychron lights are on the Keyboard page.
 - **Coolers**: NZXT Kraken Z, Kraken Elite 2024, Kraken Plus 2024. Kraken 2023 and 2023 Elite are included but untested; on a Kraken 2023, screen uploads are refused if its firmware is 2.x or can't be read. LCD protocol ported from [liquidctl](https://github.com/liquidctl/liquidctl).
-- **Headsets**: anything [HeadsetControl](https://github.com/Sapd/HeadsetControl) supports (Corsair, Logitech, SteelSeries, HyperX, …). On Linux the Logitech G535 works without it, and Bluetooth headsets get battery, volume, codec and the equalizer.
+- **Headsets**: anything [HeadsetControl](https://github.com/Sapd/HeadsetControl) supports (Corsair, Logitech, SteelSeries, HyperX, …). On Linux the Logitech G535 works without it, and Bluetooth headsets get battery, volume, codec and the equalizer. Xiaomi and Redmi earbuds show the left earbud, the right one and the case separately (tried on the Xiaomi OpenWear Stereo Pro).
 - **Mics**: Blue Yeti (USB mixer controls via ALSA).
 
 Tested on: Logitech G502 HERO, NZXT Kraken Elite 2024, Corsair HS80 MAX, Blue Yeti, Keychron V6 Max.

@@ -1,6 +1,6 @@
 # Headset and mic
 
-Code: `src/g535.rs`, `src/sound.rs`, `src/audio.rs` (`headsetcontrol`, `amixer`, `upower --dump`, the HS80 MAX reads), the `headset` and `mic` workers in `src/workers.rs`. [corsair-plan.md](corsair-plan.md) has the protocol research and sources for the HS80 MAX.
+Code: `src/g535.rs`, `src/sound.rs`, `src/buds.rs`, `src/audio.rs` (`headsetcontrol`, `amixer`, `upower --dump`, the HS80 MAX reads), the `headset` and `mic` workers in `src/workers.rs`. [corsair-plan.md](corsair-plan.md) has the protocol research and sources for the HS80 MAX.
 
 ## headsetcontrol's odd answers
 
@@ -18,6 +18,15 @@ Code: `src/g535.rs`, `src/sound.rs`, `src/audio.rs` (`headsetcontrol`, `amixer`,
 
 - `find_headset` asks the G535 first, then headsetcontrol. A G535 that is off gives way to another headset that is on. With several headsets listed, headsetcontrol refuses a setting without `-d VID:PID`; `selector` adds it only then, because 3.0 doesn't know `-d`.
 - If none of them is on, a connected Bluetooth headset (PipeWire form factor headset or headphone, never a speaker) takes its place on the page, with UPower's battery. Settings are never re-sent to it.
+
+## Xiaomi and Redmi earbuds: left, right and case (Linux)
+
+- `src/buds.rs`. Bluetooth has one number for the pair. These earbuds have their own RFCOMM channel (service `fd2d`) that gives all three, as Gadgetbridge's Redmi Buds support showed. BlueZ opens it for us (`ProfileManager1`, `ConnectProfile`) and hands over the socket.
+- Login first: both sides send 16 random bytes and encrypt the other's with a fixed text (`answer`). Then one question (0x02) gives everything; entry 7 is left, right, case. Bit 7 = charging, 0xFF = nothing to say. They report changes themselves (0x0E, entry 0), and every such message needs an answer.
+- **Only ask.** 0x08 and 0xF2 change settings on the earbuds; Rig Hub never sends them.
+- The pair's number (panel, warnings) is the lowest earbud that isn't charging. The case is only known while an earbud is in it, so its last value stays, marked as old.
+- Without the channel (another brand, or another program has it) the page shows UPower's number, and the reason is in the log only.
+- `cargo test -- --ignored the_real_earbuds` asks real ones.
 
 ## Logitech G535 (046d:0ac4, Linux)
 
@@ -68,4 +77,5 @@ Dev rig: Corsair HS80 MAX (receiver 1b1c:0a97), Blue Yeti.
 - Sidetone, auto-off, both again after a reconnect, the low-battery warning.
 - Mic (Blue Yeti): mute in sync with its button, gain, monitoring. A refused mute goes back to the last capture switch amixer confirmed, including after two failed clicks in a row.
 - G535 (never done yet): battery against G HUB or a full charge, the cable in and out, headset off and on, sidetone by ear and after a restart of Rig Hub, every timer step, volume and mic, the equalizer, a headset switched off while a slider is moved.
+- Xiaomi or Redmi earbuds: all three batteries, one earbud into the case and out again, both into the closed case and back.
 - Bluetooth headset: battery, codec change, equalizer on and off with music playing, disconnect while the equalizer is on.

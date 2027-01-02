@@ -32,10 +32,12 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 - Mouse: changing the DPI of a stage works again. ratbagd refused it.
 - Logitech G502 and G604: with libratbag 0.18 Rig Hub showed and edited the profile after the one the
   mouse really uses, so changes did nothing and the DPI shown was wrong.
-- Headset page (Linux): volume, mute, microphone level, and a 10-band equalizer with six presets,
+- Headset page (Linux): volume, mute, microphone level, and a 10-band equalizer with five presets,
   your own presets, bass and treble sliders, and a preset per game. It needs PipeWire with
   WirePlumber 0.5 or newer, and stops when Rig Hub does.
 - Bluetooth headsets (Linux) get the Headset page too: battery, volume, equalizer and the codec.
+- Xiaomi and Redmi earbuds (Linux): the battery of the left earbud, the right one and the case, on the
+  Headset page, in the tray and in the KDE widget. The low-battery warning says which one is low.
 - "Start with the computer" in Settings (Linux), and `--tray` to start without a window.
 - A second battery warning at 5%.
 - "Check for updates" in Settings. Rig Hub also looks once a day now, not only when it starts.
