@@ -202,8 +202,8 @@ usage `FF42/0001`, the interface-4 fallback when no usage page is reported,
 an open failure, a write failure, a read timeout, or a reply that is not a
 charge flag. The percent from HeadsetControl stays either way.
 
-The same open now also GETs property `0xa6` (mic mute) right after the charge
-GET. Byte 4 `1` shows "Mic muted" on the Overview card and the headset page;
+The same open now also GETs property `0xa6` (mic mute) only after the first charge
+GET succeeds without a retry. Byte 4 `1` shows "Mic muted" on the Overview card and the headset page;
 `0` and any other reply show nothing. No software-mode write.
 
 Hand check (not run here): with the headset on, flip the boom up and confirm

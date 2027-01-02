@@ -138,10 +138,12 @@ impl Kraken {
     }
 
     fn read_until(&self, prefix: [u8; 2]) -> Result<[u8; REPORT]> {
-        let mut buf = [0u8; REPORT];
         for _ in 0..MAX_READ_ATTEMPTS {
+            // zero each attempt: a short read must not keep leftover bytes from the last reply
+            let mut buf = [0u8; REPORT];
             let n = self.hid.read_timeout(&mut buf, 1000)?;
-            if n >= 2 && buf[..2] == prefix {
+            // a truncated report is not an answer: brightness 0 / empty slots would look real
+            if n == REPORT && buf[..2] == prefix {
                 return Ok(buf);
             }
         }
@@ -237,14 +239,7 @@ impl Kraken {
             let buckets: Vec<[u8; REPORT]> = (0..16u8)
                 .map(|i| self.transact(&[0x30, 0x04, i]))
                 .collect::<Result<_>>()?;
-            let free = buckets.iter().position(|b| b[15..].iter().all(|&x| x == 0));
-            if free.is_none() {
-                // Every slot is full, so slot 0 is deleted to make room, and after enough
-                // uploads that is the image on screen. Report it as gone from here on, so a
-                // failed upload doesn't leave the UI claiming the old image.
-                wiped = true;
-            }
-            let mut index = self.prepare_bucket(free.unwrap_or(0) as u8, free.is_none())?;
+            let mut index = prepare_bucket(&buckets, &mut wiped, |i| self.delete_bucket(i))?;
 
             let mut header = vec![0x12, 0xFA, 0x01, 0xE8, 0xAB, 0xCD, 0xEF, 0x98, 0x76, 0x54, 0x32, 0x10];
             header.extend([kind, 0, 0, 0]);
@@ -280,8 +275,7 @@ impl Kraken {
             ensure_taken(self.switch_bucket(index, 0x04), "switch to the new image")?;
             Ok(())
         })();
-        // the full-memory path deleted the oldest stored image before the failing step
-        let r = r.map_err(|e| if wiped { e.context("the LCD memory was full") } else { e });
+        let r = r.map_err(|e| if wiped { e.context("no usable free LCD space was available") } else { e });
         Upload { r, wiped }
     }
 
@@ -292,17 +286,6 @@ impl Kraken {
             .context("Kraken USB device not found")?;
         let iface = info.open().wait()?.claim_interface(0).wait()?;
         Ok(iface.endpoint::<Bulk, Out>(0x02)?)
-    }
-
-    fn prepare_bucket(&self, index: u8, filled: bool) -> Result<u8> {
-        ensure!(index < 16, "no free LCD memory slot");
-        if !self.delete_bucket(index)? {
-            return self.prepare_bucket(index + 1, true);
-        }
-        if filled {
-            return self.prepare_bucket(index, false);
-        }
-        Ok(index)
     }
 
     fn delete_bucket(&self, index: u8) -> Result<bool> {
@@ -323,6 +306,31 @@ impl Kraken {
     fn switch_bucket(&self, index: u8, mode: u8) -> Result<bool> {
         Ok(self.transact(&[0x38, 0x01, mode, index])?[14] == 1)
     }
+}
+
+fn prepare_bucket(buckets: &[[u8; REPORT]], wiped: &mut bool, mut delete: impl FnMut(u8) -> Result<bool>) -> Result<u8> {
+    // Only a definite refusal permits another attempt. Exhaust empty
+    // slots before sacrificing a stored image, even if they are not adjacent.
+    for filled in [false, true] {
+        for (index, bucket) in buckets.iter().take(16).enumerate() {
+            if bucket[15..].iter().any(|&x| x != 0) != filled {
+                continue;
+            }
+            let index = index as u8;
+            let result = delete(index);
+            if matches!(result, Ok(false)) {
+                continue;
+            }
+            // A lost reply may mean the deletion already happened.
+            *wiped = filled;
+            result?;
+            if filled {
+                ensure_taken(delete(index), "prepare the selected LCD memory slot")?;
+            }
+            return Ok(index);
+        }
+    }
+    bail!("Kraken refused every LCD memory slot")
 }
 
 /// The device answers a command with byte 14 == 1 when it took it (busy/older firmware answer
@@ -404,6 +412,7 @@ fn gif_for_lcd(path: &Path, side: u32, angle: f32) -> Result<Vec<u8>> {
     {
         let mut enc = GifEncoder::new_with_speed(&mut out, 10);
         enc.set_repeat(Repeat::Infinite)?;
+        let mut n = 0usize;
         for (i, f) in frames.enumerate() {
             ensure!(
                 i < MAX_GIF_FRAMES,
@@ -413,7 +422,9 @@ fn gif_for_lcd(path: &Path, side: u32, angle: f32) -> Result<Vec<u8>> {
             let delay = f.delay();
             let img = prepared(f.into_buffer(), side, angle);
             enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay))?;
+            n += 1;
         }
+        ensure!(n > 0, "GIF has no frames");
     }
     let out = out.buf;
     ensure!(
@@ -458,41 +469,35 @@ fn bulk_write(ep: &mut nusb::Endpoint<Bulk, Out>, data: Vec<u8>) -> Result<()> {
 }
 
 /// Where to put `pages` of data for bucket `index`; None = memory full, wipe and restart.
-/// Straight port of liquidctl's `_get_bucket_memory_offset`. The bucket table comes from
-/// the device, so every read is bounds-checked and the offset math saturates: a corrupt
-/// table must yield None (wipe and restart) or an offset that fits, never a panic or an
-/// offset past the end of the LCD's memory.
+/// Prefer the old slot, then append as in liquidctl. Before erasing all
+/// images, look for a gap left by earlier deletions or smaller replacements.
 fn memory_offset(buckets: &[[u8; REPORT]], index: usize, pages: usize) -> Option<[u8; 2]> {
-    let cur = buckets.get(index)?;
     let field = |b: &[u8; REPORT], at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
-    let (cur_off, cur_size) = (field(cur, 17), field(cur, 19));
-    let cur_end = cur_off.saturating_add(pages);
-    if pages <= cur_size && cur_end <= LCD_TOTAL_MEMORY {
-        return Some([cur[17], cur[18]]);
-    }
-    let (mut min_used, mut max_used, mut overlap) = (cur_off, 0, false);
+    let current = field(buckets.get(index)?, 17);
+    let last = LCD_TOTAL_MEMORY.checked_sub(pages)?;
+    let mut used = Vec::new();
     for (i, b) in buckets.iter().enumerate() {
-        let start = field(b, 17);
-        let end = start.saturating_add(field(b, 19));
-        max_used = max_used.max(end);
-        min_used = min_used.min(start);
-        if (start > cur_off && start < cur_end)
-            || (start < cur_off && end > cur_off)
-            || (start == cur_off && i != index)
-        {
-            overlap = true;
+        let size = field(b, 19);
+        if i != index && size != 0 {
+            let start = field(b, 17);
+            used.push((start, start + size));
         }
     }
-    if !overlap && cur_end <= LCD_TOTAL_MEMORY {
-        return Some([cur[17], cur[18]]);
+    // Even when the old size is large enough, another slot may claim part of it.
+    if current <= last && used.iter().all(|&(start, end)| current + pages <= start || current >= end) {
+        return Some((current as u16).to_le_bytes());
     }
-    if max_used.saturating_add(pages) < LCD_TOTAL_MEMORY {
-        return Some((max_used as u16).to_le_bytes());
+    used.sort_unstable();
+    let mut tail = 0;
+    let mut gap = None;
+    for (start, end) in used {
+        if gap.is_none() && tail <= last && tail + pages <= start {
+            gap = Some(tail);
+        }
+        tail = tail.max(end);
     }
-    if pages < min_used && pages <= LCD_TOTAL_MEMORY {
-        return Some([0, 0]);
-    }
-    None
+    let at = if tail <= last { tail } else { gap? };
+    Some((at as u16).to_le_bytes())
 }
 
 /// Liquid/pump/fan from the nzxt-kraken3 kernel driver (no USB traffic). The fan channels
@@ -636,6 +641,88 @@ mod tests {
     }
 
     #[test]
+    fn full_lcd_skips_a_refused_slot_and_reuses_only_the_next_one() {
+        let buckets: Vec<_> = (0..16).map(|i| bucket(i * 100, 100)).collect();
+        let mut calls = Vec::new();
+        let mut wiped = false;
+        let index = prepare_bucket(&buckets, &mut wiped, |i| {
+            calls.push(i);
+            Ok(i != 0)
+        }).unwrap();
+        assert_eq!(calls, [0, 1, 1]);
+        assert!(wiped);
+        assert_eq!(index, 1);
+        assert_eq!(memory_offset(&buckets, index as usize, 100), Some(100u16.to_le_bytes()));
+    }
+
+    #[test]
+    fn refused_empty_slots_are_tried_before_any_stored_image() {
+        let mut buckets = [bucket(0, 100); 16];
+        buckets[2] = [0; REPORT];
+        buckets[8] = [0; REPORT];
+        let mut calls = Vec::new();
+        let mut wiped = false;
+        let index = prepare_bucket(&buckets, &mut wiped, |i| {
+            calls.push(i);
+            Ok(i != 2)
+        }).unwrap();
+        assert_eq!(index, 8);
+        assert_eq!(calls, [2, 8]);
+        assert!(!wiped);
+
+        calls.clear();
+        let index = prepare_bucket(&buckets, &mut wiped, |i| {
+            calls.push(i);
+            Ok(i == 0)
+        }).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(calls, [2, 8, 0, 0]);
+        assert!(wiped);
+    }
+
+    #[test]
+    fn a_lost_delete_reply_stops_the_search() {
+        for filled in [false, true] {
+            let buckets = [bucket(0, if filled { 100 } else { 0 }); 16];
+            let mut wiped = false;
+            let mut calls = Vec::new();
+            let err = prepare_bucket(&buckets, &mut wiped, |i| {
+                calls.push(i);
+                bail!("lost reply")
+            }).unwrap_err();
+            assert_eq!(err.to_string(), "lost reply");
+            assert_eq!(calls, [0]);
+            assert_eq!(wiped, filled);
+        }
+    }
+
+    #[test]
+    fn all_slots_refused_leaves_the_lcd_intact() {
+        let mut calls = Vec::new();
+        let mut wiped = false;
+        let err = prepare_bucket(&[bucket(0, 100); 16], &mut wiped, |i| {
+            calls.push(i);
+            Ok(false)
+        }).unwrap_err();
+        assert_eq!(calls, (0..16).collect::<Vec<_>>());
+        assert!(!wiped);
+        assert!(err.to_string().contains("refused every LCD memory slot"));
+    }
+
+    #[test]
+    fn refused_second_delete_never_replaces_another_image() {
+        let mut calls = Vec::new();
+        let mut wiped = false;
+        let result = prepare_bucket(&[bucket(0, 100); 16], &mut wiped, |i| {
+            calls.push(i);
+            Ok(calls.len() == 1)
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, [0, 0]);
+        assert!(wiped);
+    }
+
+    #[test]
     fn offsets_match_liquidctl() {
         let empty = vec![[0u8; REPORT]; 16];
         // empty memory: write at 0
@@ -649,15 +736,31 @@ mod tests {
         assert_eq!(memory_offset(&b, 2, 3000), Some(7000u16.to_le_bytes()));
         // memory full: None (caller wipes all buckets)
         b[4] = bucket(7000, 17000);
+        b[1] = bucket(0, 6000);
         assert_eq!(memory_offset(&b, 2, 3000), None);
         // a bucket below that ends before ours is not an overlap: reuse the slot
         let mut c = empty.clone();
         c[0] = bucket(0, 1000);
         c[2] = bucket(5000, 100);
         assert_eq!(memory_offset(&c, 2, 1600), Some(5000u16.to_le_bytes()));
-        // ...unless the upload would run past the end of LCD memory
+        // If the old slot would run past the end, use the space after bucket 0.
         c[2] = bucket(24000, 100);
-        assert_eq!(memory_offset(&c, 2, 400), None);
+        assert_eq!(memory_offset(&c, 2, 400), Some(1000u16.to_le_bytes()));
+    }
+
+    #[test]
+    fn fragmented_lcd_memory_does_not_need_a_wipe() {
+        let mut b = vec![[0u8; REPORT]; 16];
+        b[1] = bucket(0, 1000);
+        b[2] = bucket(2500, 21000);
+        assert_eq!(memory_offset(&b, 0, 1500), Some(1000u16.to_le_bytes()));
+        assert_eq!(memory_offset(&b, 0, 1501), None);
+    }
+
+    #[test]
+    fn reusing_a_large_slot_cannot_overwrite_a_neighbour() {
+        let b = [bucket(0, 2000), bucket(1000, 2000)];
+        assert_eq!(memory_offset(&b, 0, 1500), Some(3000u16.to_le_bytes()));
     }
 
     #[test]
@@ -676,12 +779,11 @@ mod tests {
         // ...but starting one page earlier overlaps: append after the last used byte
         c[3] = bucket(6599, 100);
         assert_eq!(memory_offset(&c, 2, 1600), Some(6699u16.to_le_bytes()));
-        // an upload that would exactly fill the last free space, with a real overlap:
-        // liquidctl's `<` sends it to a wipe-and-restart, and the port matches that
+        // An exact fit at the end needs no wipe.
         let mut d = empty.clone();
         d[1] = bucket(0, (LCD_TOTAL_MEMORY - 320) as u16);
         d[2] = bucket(12000, 100);
-        assert_eq!(memory_offset(&d, 2, 320), None);
+        assert_eq!(memory_offset(&d, 2, 320), Some(((LCD_TOTAL_MEMORY - 320) as u16).to_le_bytes()));
         // ...while with no overlap the slot is reused even at the exact end of memory
         let mut e = empty.clone();
         e[1] = bucket(0, (LCD_TOTAL_MEMORY - 320) as u16);
@@ -807,6 +909,19 @@ mod tests {
         for f in &frames {
             assert_eq!(f.buffer().dimensions(), (32, 32), "every frame is resized to the LCD side");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_gif_with_no_frames_is_refused() {
+        // header + trailer only: the encoder writes nothing, and an empty upload must not
+        // be reported as "LCD updated"
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-gif0-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("empty.gif");
+        // a GIF the encoder itself writes with no frames (header + trailer)
+        std::fs::write(&p, encode_gif(&[])).unwrap();
+        assert!(gif_for_lcd(&p, 32, 0.0).is_err(), "an empty GIF must not upload");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

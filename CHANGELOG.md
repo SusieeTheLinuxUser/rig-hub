@@ -67,6 +67,30 @@ Rig Hub is licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
 
 ### Fixed
 
+- Recording a mouse button key on an ISO keyboard now stores the 102nd key (left of Z)
+  instead of the other backslash, or nothing. A physical key Rig Hub has no code for is no
+  longer replaced by the logical key.
+- HID++ replies must match the requested function, so a late profile reply cannot be
+  taken as the DPI stage (and the other way round).
+- A GIF with no frames is refused instead of uploading an empty LCD image. A short
+  Kraken HID reply is ignored instead of reading leftover or zero bytes as brightness
+  or an empty memory slot.
+- A failed LCD info read shows brightness as "–" instead of 100%. A mouse command no
+  longer clears the LCD upload spinner.
+- Overview cards show the real missing reason (HeadsetControl error, ratbagd, …)
+  instead of a generic "Needs HeadsetControl". The KDE widget shows charging with ⚡.
+- Clicking another page after typing a slider value keeps that value. Mic and Overview
+  show “Muting…” or “Unmuting…” until the mixer confirms the change. A second click
+  reverses the request. Settings save while the window sits in the tray on Windows and macOS.
+- Two failed mute clicks in a row put the mic back to the last state amixer
+  confirmed, so it no longer shows Muted while it is still live. A typed DPI stays
+  on the profile and stage where it was typed. An arrow-key slider edit is sent
+  when you leave the page, and dropped if that slider is gone (mouse or profile
+  changed). A slow frame on the same page keeps the edit.
+- Headset reconnect still re-sends confirmed sidetone and auto-off. A failed LCD
+  info read retries while the cooler stays plugged in.
+- The Windows installer (`irm … | iex`) no longer leaves `$ErrorActionPreference` and
+  its variables in the caller's session.
 - The "No headset found" help shows the right command for your distro. The old apt line never
   worked: Debian and Ubuntu don't package HeadsetControl. With HeadsetControl installed it no
   longer tells you to install it.

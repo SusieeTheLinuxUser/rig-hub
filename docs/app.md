@@ -13,8 +13,8 @@ Code: `src/main.rs`, `src/theme.rs`, `plasmoid/`, and `State` / `Settings` in `s
 ## Sliders
 
 - `live_slider` uses `SliderClamping::Edits`, so a current value outside the range never counts as a change.
-- Arrow keys are debounced: one value goes out 0.4 s after the last step, once the keys are up.
-- The number box goes through `typed_value`, which picks the value whose label is closest to the typed number. The slider's own number is often an index or a raw step.
+- Arrow keys are debounced: one value goes out 0.4 s after the last step, once the keys are up. Leaving the page applies that pending value on the last frame of the old page. Mouse DPI edits still wait for Save. A slow frame on the same page keeps the edit. If that slider skipped a frame (mouse or profile changed), the edit is dropped.
+- The number box goes through `typed_value`, which picks the value whose label is closest to the typed number. The slider's own number is often an index or a raw step. Device sliders `push_id` the device and control (including the ratbag path for DPI), because egui's number box keeps its text on the Slider widget id.
 - `live_slider` and `rotation_slider` use `update_while_editing(false)`, so a typed number counts once.
 
 ## Toasts and `busy`

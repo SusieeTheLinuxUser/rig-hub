@@ -9,14 +9,18 @@ use eframe::egui::{self, RichText, Ui};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+pub(super) fn button_scope(model: &str, path: &str, profile: u32) -> egui::Id {
+    egui::Id::unique((model, path, profile))
+}
+
 #[derive(Default)]
 pub struct Panel {
     /// (model, its picture)
     picture: Option<(String, Option<Diagram>)>,
     /// the button under the pointer, lit up in the picture
     lit: Option<usize>,
-    /// (profile, button) waiting for a key press
-    recording: Option<(u32, u32)>,
+    /// (profile, button, target id) waiting for a key press
+    recording: Option<(u32, u32, egui::Id)>,
     /// (model, edits that are not on the mouse yet)
     draft: (String, Edits),
     /// "are you sure" is open
@@ -134,6 +138,7 @@ impl Panel {
             Dev::Ok(m) => m,
             Dev::Loading => return loading(ui, p),
             Dev::Missing(why) => {
+                self.recording = None;
                 header(ui, p, "Mouse", "");
                 return missing(ui, p, "No mouse found", why, &[
                     "Rig Hub talks to mice through libratbag. Install it and start the daemon:",
@@ -178,9 +183,12 @@ impl Panel {
         ui.add_space(4.0);
 
         let Some(prof) = m.profiles.iter().find(|p| Some(p.index) == selected) else {
+            self.recording = None;
             return missing(ui, p, "No active profile", "ratbagd reports no active profile.", &[]);
         };
-        card(ui, p, "Buttons", |ui| self.buttons(ui, p, &m.model, prof));
+        card(ui, p, "Buttons", |ui| {
+            ui.push_id(button_scope(&m.model, m.path.as_str(), prof.index), |ui| self.buttons(ui, p, &m.model, prof));
+        });
         card(ui, p, "DPI stages", |ui| {
             ui.label(RichText::new("Your mouse's DPI buttons step through these.").color(p.sub));
             ui.add_space(4.0);
@@ -194,8 +202,10 @@ impl Panel {
                     if r.allowed.len() > 1 {
                         let allowed = mouse::dpi_steps(&r.allowed, r.dpi);
                         let at = dpi_slider_index(&allowed, now) as u32;
-                        // the id carries the profile, so a pending keyboard edit can never land on another profile
-                        let new = live_slider(ui, &format!("dpi{}-{i}", prof.index), at, 0..=allowed.len() as u32 - 1, |n| format!("{} DPI", allowed[n as usize]));
+                        // Scope both egui’s number box and the pending arrow edit to this stage.
+                        let new = ui.push_id((m.model.as_str(), r.path.as_str(), prof.index, r.index), |ui| {
+                            live_slider(ui, "dpi", at, 0..=allowed.len() as u32 - 1, |n| format!("{} DPI", allowed[n as usize]))
+                        }).inner;
                         if let Some(dpi) = new.map(|n| allowed[n as usize]) {
                             self.draft.1.dpi.insert(key, dpi);
                         }
@@ -236,8 +246,11 @@ impl Panel {
     fn buttons(&mut self, ui: &mut Ui, p: &Palette, model: &str, prof: &mouse::Profile) {
         // a recording is over on another profile, and behind an open list or the question:
         // the key pressed there (Esc, mostly) isn't meant for the button
-        self.recording = self.recording.filter(|r| r.0 == prof.index && !self.sure && !egui::Popup::is_any_open(ui.ctx()));
-        if let Some(key) = self.recording {
+        let target = |b: &Button| crate::capture_target(model, b.path.as_str(), prof.index, b.index);
+        self.recording = self.recording.filter(|r| {
+            !self.sure && !egui::Popup::is_any_open(ui.ctx()) && prof.buttons.iter().any(|b| target(b) == r.2)
+        });
+        if let Some((profile, button, _)) = self.recording {
             // the press is for us, not for a button of this window
             ui.ctx().memory_mut(|m| {
                 if let Some(id) = m.focused() {
@@ -245,7 +258,7 @@ impl Panel {
                 }
             });
             if let Some(code) = ui.input(|i| keys::captured(&i.events)) {
-                self.draft.1.buttons.insert(key, Action::Key(code));
+                self.draft.1.buttons.insert((profile, button), Action::Key(code));
                 self.recording = None;
             }
         }
@@ -264,6 +277,7 @@ impl Panel {
 
         let Self { picture, lit, recording, draft, .. } = self;
         let edits = &mut draft.1;
+        let active = recording.map(|(profile, button, _)| (profile, button));
         let max_button = prof.buttons.iter().map(|b| b.index + 1).max().unwrap_or(11);
         let text = |edits: &Edits, recording: Option<(u32, u32)>, b: &Button| {
             if recording == Some((prof.index, b.index)) { "Press a key…".into() } else { edits.action(prof.index, b).label() }
@@ -277,8 +291,8 @@ impl Panel {
                 .map(|b| Label {
                     button: b.index as usize,
                     name: button_name(model, b.index),
-                    text: text(edits, *recording, b),
-                    changed: edits.buttons.contains_key(&(prof.index, b.index)) || *recording == Some((prof.index, b.index)),
+                    text: text(edits, active, b),
+                    changed: edits.buttons.contains_key(&(prof.index, b.index)) || active == Some((prof.index, b.index)),
                 })
                 .collect();
             let spots = ui.vertical_centered(|ui| art.show(ui, p, &labels, *lit)).inner;
@@ -286,7 +300,7 @@ impl Panel {
             for s in spots {
                 let Some(b) = prof.buttons.iter().find(|b| b.index as usize == s.button) else { continue };
                 if let Some(pick) = menu(p, &s.label, s.clicked, &button_name(model, b.index), b, edits.action(prof.index, b), max_button) {
-                    picked = Some((b.index, pick));
+                    picked = Some((b, pick));
                 }
                 drawn.push(b.index);
             }
@@ -298,9 +312,9 @@ impl Panel {
                 for b in rest {
                     let changed = edits.buttons.contains_key(&(prof.index, b.index));
                     ui.label(button_name(model, b.index));
-                    let r = ui.add(egui::Button::new(RichText::new(text(edits, *recording, b)).color(if changed { p.accent } else { p.text })).min_size(egui::vec2(230.0, 0.0)));
+                    let r = ui.add(egui::Button::new(RichText::new(text(edits, active, b)).color(if changed { p.accent } else { p.text })).min_size(egui::vec2(230.0, 0.0)));
                     if let Some(pick) = menu(p, &r, r.clicked(), &button_name(model, b.index), b, edits.action(prof.index, b), max_button) {
-                        picked = Some((b.index, pick));
+                        picked = Some((b, pick));
                     }
                     ui.end_row();
                 }
@@ -308,10 +322,10 @@ impl Panel {
         }
         match picked {
             Some((b, Pick::Set(a))) => {
-                edits.buttons.insert((prof.index, b), a);
+                edits.buttons.insert((prof.index, b.index), a);
                 *recording = None;
             }
-            Some((b, Pick::Record)) => *recording = Some((prof.index, b)),
+            Some((b, Pick::Record)) => *recording = Some((prof.index, b.index, target(b))),
             None => {}
         }
     }

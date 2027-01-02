@@ -14,6 +14,12 @@ use std::time::{Duration, Instant};
 
 // --------------------------------------------------------------- settings
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HeadsetValues {
+    pub sidetone: Option<u32>,
+    pub idle_minutes: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -26,6 +32,8 @@ pub struct Settings {
     // headsetcontrol can't read these back, so we remember what was set. None = the user
     // never set it: the headset worker re-sends these on reconnect, and a fresh install
     // must not push default values onto the headset unasked
+    pub headset_name: Option<String>,
+    pub other_headsets: std::collections::BTreeMap<String, HeadsetValues>,
     pub sidetone: Option<u32>,
     pub idle_minutes: Option<u32>,
     pub eq_on: bool,
@@ -63,6 +71,8 @@ impl Default for Settings {
             notify_battery: true,
             lcd_image: None,
             lcd_angle: 0.0,
+            headset_name: None,
+            other_headsets: Default::default(),
             sidetone: None,
             idle_minutes: None,
             eq_on: false,
@@ -155,6 +165,8 @@ impl Settings {
         field!(notify_battery);
         field!(lcd_image);
         field!(lcd_angle);
+        field!(headset_name);
+        field!(other_headsets);
         field!(sidetone);
         field!(idle_minutes);
         field!(eq_on);
@@ -164,6 +176,12 @@ impl Settings {
         field!(tray_rows);
         #[cfg(target_os = "linux")]
         field!(lights);
+        // A damaged model name is not a legacy file. Its values cannot
+        // safely be assigned to whichever headset is detected next.
+        if map.get("headset_name").is_some_and(|v| !v.is_null() && !v.is_string()) {
+            s.sidetone = None;
+            s.idle_minutes = None;
+        }
         (s.in_range(), dropped)
     }
 
@@ -182,8 +200,6 @@ impl Settings {
         field!(notify_battery);
         field!(lcd_image);
         field!(lcd_angle);
-        field!(sidetone);
-        field!(idle_minutes);
         field!(eq_on);
         field!(eq_preset);
         field!(eq_custom);
@@ -191,6 +207,57 @@ impl Settings {
         field!(tray_rows);
         #[cfg(target_os = "linux")]
         field!(lights);
+        // A second instance may be editing a different headset. Compare
+        // values for the same model before deciding which fields changed.
+        if incoming.headset_name == baseline.headset_name
+            && incoming.other_headsets == baseline.other_headsets
+            && incoming.sidetone == baseline.sidetone && incoming.idle_minutes == baseline.idle_minutes
+        {
+            return;
+        }
+        let mut before = baseline.clone();
+        if let Some(name) = &incoming.headset_name {
+            self.select_model(name);
+            before.select_model(name);
+        } else if self.headset_name.is_some() {
+            // An unbound legacy edit cannot safely replace a named model.
+            return;
+        }
+        if incoming.sidetone != before.sidetone {
+            self.sidetone = incoming.sidetone;
+        }
+        if incoming.idle_minutes != before.idle_minutes {
+            self.idle_minutes = incoming.idle_minutes;
+        }
+        for (name, values) in &incoming.other_headsets {
+            if before.other_headsets.get(name) != Some(values) {
+                self.other_headsets.insert(name.clone(), values.clone());
+            }
+        }
+    }
+
+    fn select_model(&mut self, name: &str) {
+        if self.headset_name.as_deref() == Some(name) {
+            return;
+        }
+        if let Some(previous) = self.headset_name.replace(name.to_owned()) {
+            if self.sidetone.is_some() || self.idle_minutes.is_some() {
+                self.other_headsets.insert(previous, HeadsetValues {
+                    sidetone: self.sidetone,
+                    idle_minutes: self.idle_minutes,
+                });
+            }
+            let values = self.other_headsets.remove(name);
+            self.sidetone = values.as_ref().and_then(|v| v.sidetone);
+            self.idle_minutes = values.and_then(|v| v.idle_minutes);
+        }
+    }
+
+    pub fn copy_headsets(&mut self, from: &Self) {
+        self.headset_name.clone_from(&from.headset_name);
+        self.other_headsets.clone_from(&from.other_headsets);
+        self.sidetone = from.sidetone;
+        self.idle_minutes = from.idle_minutes;
     }
 
     /// Values loaded from the file only fill the UI; only a user change is ever sent to
@@ -199,6 +266,10 @@ impl Settings {
     /// values that `reapply` re-sends on a reconnect, so a clamped 500 would push the
     /// loudest sidetone onto the headset without the user touching anything.
     fn in_range(mut self) -> Self {
+        for values in self.other_headsets.values_mut() {
+            values.sidetone = values.sidetone.filter(|v| *v <= 128);
+            values.idle_minutes = values.idle_minutes.filter(|v| *v <= 90);
+        }
         self.sidetone = self.sidetone.filter(|v| *v <= 128);
         self.idle_minutes = self.idle_minutes.filter(|v| *v <= 90);
         for g in self.eq_custom.iter_mut().flat_map(|p| &mut p.gains) {
@@ -335,7 +406,8 @@ impl<T> Dev<T> {
 
 pub struct Cooler {
     pub name: &'static str,
-    pub brightness: u8,
+    /// None = lcd_info failed; the slider must not invent 100%
+    pub brightness: Option<u8>,
 }
 
 pub struct Mic {
@@ -392,6 +464,9 @@ pub struct State {
     #[cfg(target_os = "linux")]
     pub lights: crate::lights::Engine,
     pub headset: Dev<audio::Headset>,
+    /// Manual HeadsetControl edits when direct G535 reads are unavailable.
+    /// These never enter the saved settings or the reconnect queue.
+    pub g535_fallback: HeadsetValues,
     /// connected earbuds that tell left, right and case apart, with their Bluetooth address
     #[cfg(target_os = "linux")]
     pub buds: Option<(String, audio::Buds)>,
@@ -418,6 +493,10 @@ pub struct State {
     /// everything else with a battery, from UPower
     pub batteries: Vec<audio::PowerDevice>,
     pub mic: Dev<Mic>,
+    /// Desired capture switch while a click is pending. The mixer owns gain.on.
+    pub mic_mute_pending: Option<bool>,
+    /// newest mute click; an older mic_done must not clear mic_mute_pending
+    pub mic_mute_seq: u64,
     pub busy: Option<&'static str>,
     /// the mouse is being written; unlike `busy` an LCD upload can't overwrite it
     #[cfg(target_os = "linux")]
@@ -465,6 +544,25 @@ pub enum UpdateCheck {
 pub type Shared = Arc<Mutex<State>>;
 
 impl State {
+    /// Legacy files have no model. Keep their existing reconnect behavior
+    /// once, then remember the name reported by HeadsetControl.
+    fn select_headset(&mut self, name: &str) -> bool {
+        let settings = &mut self.settings;
+        if settings.headset_name.as_deref() == Some(name) {
+            return false;
+        }
+        if settings.headset_name.is_some() {
+            settings.sidetone = self.conf_sidetone;
+            settings.idle_minutes = self.conf_idle;
+            self.sidetone_seq += 1;
+            self.idle_seq += 1;
+        }
+        settings.select_model(name);
+        self.conf_sidetone = settings.sidetone;
+        self.conf_idle = settings.idle_minutes;
+        true
+    }
+
     /// The initial State: the confirmed headset values are seeded from the loaded Settings
     /// exactly once, here at startup. From then on the headset worker owns them (it updates
     /// them on every accepted write), so a worker restart re-reads the confirmed values —
@@ -626,19 +724,23 @@ pub enum KeyboardCmd {
 /// The new value. If the headset rejects it, the worker puts the last value the headset
 /// confirmed back into settings.
 pub enum HeadsetCmd {
-    /// (edit seq, value): the seq is the field's counter in State at save time, so a rejected
+    /// (model, edit seq, value): the seq is the field's counter in State at save time, so a rejected
     /// write reverts the stored value only when no newer edit superseded it
-    Sidetone(u64, u32),
-    Idle(u64, u32),
+    Sidetone(String, u64, u32),
+    Idle(String, u64, u32),
     /// for a headset that keeps its settings itself (G535): nothing is stored here
     #[cfg(target_os = "linux")]
     Live(g535::Knob, u8),
 }
 
 pub struct MicCmd {
+    /// ALSA card selected when the user made the edit.
+    pub card: String,
     pub control: &'static str,
     pub direction: &'static str,
     pub value: String,
+    /// mute clicks only: the newest click's number, so an older command cannot clear a later pending mute
+    pub seq: u64,
 }
 
 #[derive(Clone)]
@@ -665,6 +767,13 @@ const LCD_BUSY: &str = "Uploading to the LCD…";
 const MOUSE_BUSY: &str = "Saving to the mouse…";
 #[cfg(target_os = "linux")]
 const KEYCHRON_BUSY: &str = "Saving to the keyboard…";
+
+#[cfg(target_os = "linux")]
+fn finish_keychron_save(s: &mut State) {
+    if s.busy == Some(KEYCHRON_BUSY) {
+        s.busy = s.lcd_running.then_some(LCD_BUSY);
+    }
+}
 
 /// One device worker thread. Only the worker ever moves its device out of `Loading`, so a
 /// panic in it would leave that page on "Looking for the device…" forever: the run is
@@ -738,7 +847,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
             s.hid_profile = None;
             s.mouse_saving = false;
             if s.busy == Some(MOUSE_BUSY) {
-                s.busy = None;
+                s.busy = s.lcd_running.then_some(LCD_BUSY);
             }
         },
         mouse,
@@ -760,9 +869,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         &ctx,
         |s| {
             s.keychron = Dev::Missing("The Keychron worker crashed.".into());
-            if s.busy == Some(KEYCHRON_BUSY) {
-                s.busy = None;
-            }
+            finish_keychron_save(s);
         },
         keychron,
     );
@@ -800,6 +907,7 @@ pub fn spawn(st: Shared, ctx: Context) -> Workers {
         &ctx,
         |s| {
             s.mic = Dev::Missing("The microphone worker crashed; restarting it.".into());
+            s.mic_mute_pending = None;
         },
         mic,
     );
@@ -917,6 +1025,8 @@ fn sensors(st: Shared, ctx: Context, _: &Receiver<()>) {
 fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
     let mut api = hidapi::HidApi::new().ok();
     let mut kraken: Option<kraken::Kraken> = None;
+    let mut lcd_retry_fails = 0u32;
+    let mut lcd_retry_at: Option<Instant> = None;
     loop {
         if kraken.is_none() {
             let mut why = "No NZXT Kraken Z / Elite / Plus found.".to_string();
@@ -927,11 +1037,16 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                     Err(e) => why = cant_open(&e),
                 }
             }
+            let brightness = kraken.as_ref().and_then(|k| k.lcd_info().ok().map(|i| i.0));
+            if kraken.is_some() && brightness.is_none() {
+                lcd_retry_fails = 1;
+                lcd_retry_at = Some(Instant::now() + lcd_info_backoff(lcd_retry_fails));
+            } else {
+                lcd_retry_fails = 0;
+                lcd_retry_at = None;
+            }
             let dev = match &kraken {
-                Some(k) => Dev::Ok(Cooler {
-                    name: k.name,
-                    brightness: k.lcd_info().map(|i| i.0).unwrap_or(100),
-                }),
+                Some(k) => Dev::Ok(Cooler { name: k.name, brightness }),
                 None => Dev::Missing(why),
             };
             update(&st, &ctx, |s| s.cooler = dev);
@@ -947,6 +1062,30 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
                 };
                 if gone {
                     kraken = None; // reopen (and mark Missing) on the next round
+                    lcd_retry_fails = 0;
+                    lcd_retry_at = None;
+                } else if let Some(k) = &kraken
+                    && matches!(&lock_state(&st).cooler, Dev::Ok(c) if c.brightness.is_none())
+                    && lcd_retry_at.is_none_or(|t| Instant::now() >= t)
+                {
+                    // a transient lcd_info failure must not hide the slider until reopen.
+                    // a hung read can take 12 s, so failed retries wait 30 s, then 60 s:
+                    // otherwise uploads and unplug checks sit behind that wait every idle tick
+                    match k.lcd_info() {
+                        Ok((b, _)) => {
+                            lcd_retry_fails = 0;
+                            lcd_retry_at = None;
+                            update(&st, &ctx, |s| {
+                                if let Dev::Ok(c) = &mut s.cooler {
+                                    c.brightness = Some(b);
+                                }
+                            });
+                        }
+                        Err(_) => {
+                            lcd_retry_fails = lcd_retry_fails.saturating_add(1);
+                            lcd_retry_at = Some(Instant::now() + lcd_info_backoff(lcd_retry_fails));
+                        }
+                    }
                 }
                 continue;
             }
@@ -969,7 +1108,10 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             }
             CoolerCmd::Show(path, angle) => {
                 update(&st, &ctx, |s| {
-                    s.busy = Some(LCD_BUSY);
+                    // Mouse and keyboard saves hand the spinner back when they finish.
+                    if s.busy.is_none() || s.busy == Some(LCD_BUSY) {
+                        s.busy = Some(LCD_BUSY);
+                    }
                     s.lcd_running = true;
                 });
                 let up = if kraken::is_gif(&path) { k.show_gif(&path, angle) } else { k.show_image(&path, angle) };
@@ -1001,6 +1143,8 @@ fn cooler(st: Shared, ctx: Context, rx: &Receiver<CoolerCmd>) {
             Err(e) => {
                 toast(&st, &ctx, format!("Cooler: {e:#}"), true);
                 kraken = None; // reopen next round in case it was unplugged
+                lcd_retry_fails = 0;
+                lcd_retry_at = None;
             }
         }
     }
@@ -1012,7 +1156,7 @@ fn brightness_done(st: &mut State, r: &anyhow::Result<()>, pct: u8) {
     if r.is_ok()
         && let Dev::Ok(c) = &mut st.cooler
     {
-        c.brightness = pct;
+        c.brightness = Some(pct);
     }
 }
 
@@ -1168,7 +1312,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
 
     // Mark the mouse missing without touching the calibration pair (the load-Err branch goes
     // through on_reload_failed, which keeps it too): it is device-scoped and invalidated only
-    // when a reload succeeds with a different device path.
+    // when a reload succeeds with a different device path or model.
     let missing = |msg: String| update(&st, &ctx, |s| {
         s.mouse = Dev::Missing(msg);
         s.dpi_stage = None; // the next mouse may not report one
@@ -1204,7 +1348,10 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             match rb.load() {
                 Ok(m) => {
                     // a different mouse invalidates the (sample, resolved profile) pair
-                    on_reload_ok(&st, &ctx, &mut calib, &m.path);
+                    if on_reload_ok(&st, &ctx, &mut calib, &m.path, &m.model) {
+                        hidpp = None;
+                        hidpp_read_fails = 0;
+                    }
                     // not while the mouse may still be writing, see below
                     if hidpp.is_none() && recheck_at.is_none() {
                         // the device list is a snapshot: a mouse plugged in since isn't on it
@@ -1231,7 +1378,7 @@ fn mouse(st: Shared, ctx: Context, rx: &Receiver<MouseCmd>) {
             update(&st, &ctx, |s| {
                 s.mouse_saving = false;
                 if s.busy == Some(MOUSE_BUSY) {
-                    s.busy = None;
+                    s.busy = s.lcd_running.then_some(LCD_BUSY);
                 }
             });
         }
@@ -1501,8 +1648,8 @@ enum HidEvent {
     ReadFailed,
     /// a ratbagd reload failed
     ReloadFailed,
-    /// ratbagd reloaded, reporting this device path
-    Reloaded(zbus::OwnedObjectPath),
+    /// ratbagd reloaded, reporting this device path and model
+    Reloaded(zbus::OwnedObjectPath, String),
     /// a successful UI profile activation (ratbagd's IsActive is the truth again), carrying
     /// the activated ratbag profile index when known
     Rebaselined(Option<u32>),
@@ -1523,7 +1670,7 @@ enum CalibAction {
 /// it belongs to, and the ratbag profile index the sample resolved to (mirrored into
 /// State.hid_profile for the UI). Transient failures — a failed HID++ read, a failed
 /// ratbagd reload — keep the pair; only a reload that succeeds with a different device
-/// path, or a successful UI profile activation, invalidates it. Keeping the pair means the
+/// path or model, or a successful UI profile activation, invalidates it. Keeping the pair means the
 /// first recovered reading is still compared against the old sample, so a hardware switch
 /// that happened while the device was unreadable resolves as a delta anchored at the
 /// previously resolved index — not as a fresh baseline anchored at ratbagd's stale IsActive.
@@ -1531,7 +1678,7 @@ enum CalibAction {
 #[derive(Default)]
 struct HidCalib {
     sample: Option<(u16, u8)>,
-    device: Option<zbus::OwnedObjectPath>,
+    device: Option<(zbus::OwnedObjectPath, String)>,
     resolved: Option<u32>,
     /// the learned HID++ numbering base (hid reading minus resolved index), kept across UI
     /// activations so the first reading after a re-baseline can be paired without ratbagd's
@@ -1551,12 +1698,12 @@ impl HidCalib {
         match ev {
             // transient failures: the complete transition is "keep the pair, no action"
             HidEvent::ReadFailed | HidEvent::ReloadFailed => CalibAction::None,
-            HidEvent::Reloaded(path) => {
+            HidEvent::Reloaded(path, model) => {
                 // a different device invalidates the whole calibration — even with no sample
                 // yet (e.g. right after a re-baseline), so a replacement mouse can't inherit
                 // the old device's numbering base
-                let has_calib = self.sample.is_some() || self.base.is_some() || self.awaiting_pair;
-                let discard = has_calib && self.device.as_ref() != Some(&path);
+                let device = (path, model);
+                let discard = self.device.as_ref().map_or(self.resolved.is_some(), |old| old != &device);
                 if discard {
                     self.sample = None;
                     self.resolved = None;
@@ -1564,7 +1711,7 @@ impl HidCalib {
                     self.awaiting_pair = false;
                     self.pending_activated = None;
                 }
-                self.device = Some(path);
+                self.device = Some(device);
                 if discard { CalibAction::ClearHidProfile } else { CalibAction::None }
             }
             HidEvent::Rebaselined(activated) => {
@@ -1646,11 +1793,19 @@ fn mirror_calib_action(st: &Shared, ctx: &Context, action: CalibAction) {
 // The mouse worker's calibration branches, extracted so tests can drive the exact branch —
 // calibration pair AND the State updates — through failure and recovery.
 
-/// The ratbagd-reload-Ok branch: a different device path invalidates the pair and clears
-/// State.hid_profile.
+/// A live handle can still answer for the old mouse after ratbagd
+/// switches devices. Return true when the worker must reopen HID++.
 #[cfg(target_os = "linux")]
-fn on_reload_ok(st: &Shared, ctx: &Context, calib: &mut HidCalib, path: &zbus::OwnedObjectPath) {
-    mirror_calib_action(st, ctx, calib.apply(None, HidEvent::Reloaded(path.clone())));
+fn on_reload_ok(st: &Shared, ctx: &Context, calib: &mut HidCalib, path: &zbus::OwnedObjectPath, model: &str) -> bool {
+    let action = calib.apply(None, HidEvent::Reloaded(path.clone(), model.to_owned()));
+    if matches!(action, CalibAction::ClearHidProfile) {
+        update(st, ctx, |s| {
+            s.hid_profile = None;
+            s.dpi_stage = None;
+        });
+        return true;
+    }
+    false
 }
 
 /// The ratbagd-reload-Err branch: mark the mouse missing, but keep the calibration pair and
@@ -1704,6 +1859,11 @@ fn on_reading(st: &Shared, ctx: &Context, calib: &mut HidCalib, now: (u16, u8)) 
 /// Wait before reopening HID++ after `fails` read failures in a row: 2, 4, 8, 16, then 30 s.
 fn hidpp_backoff(fails: u32) -> Duration {
     Duration::from_secs((1u64 << fails.clamp(1, 5)).min(30))
+}
+
+/// Wait after `fails` failed background `lcd_info` reads: 30 s, then 60 s.
+fn lcd_info_backoff(fails: u32) -> Duration {
+    Duration::from_secs(if fails <= 1 { 30 } else { 60 })
 }
 
 /// The mouse keeps a change only when ratbagd took it (`before` is what was there then); the UI
@@ -1784,9 +1944,15 @@ fn battery_warn(b: &audio::Battery, warned: Warned) -> (Option<Warned>, Warned) 
     if level > warned { (Some(level), level) } else { (None, warned) }
 }
 
-/// A failed re-send waiting for a bounded retry on later live polls:
-/// (flag, value, name, attempts so far, including the initial reapply).
-type Resend = (&'static str, u32, &'static str, u8);
+/// A reconnect retries an already confirmed value. A timed-out edit still
+/// needs confirmation and must yield to any newer edit, even the same value.
+#[derive(Debug, PartialEq)]
+struct Resend {
+    field: HField,
+    value: u32,
+    edit: Option<u64>,
+    attempts: u8,
+}
 
 /// Retry a failed re-send at most this many times after the initial attempt.
 const RESEND_RETRIES: u8 = 3;
@@ -1811,14 +1977,26 @@ fn retry_round(
     set: &impl Fn(&str, u32) -> anyhow::Result<()>,
 ) -> Vec<Resend> {
     let mut still = Vec::new();
-    for (flag, value, name, attempts) in resend {
-        let r = set(flag, value);
+    for Resend { field, value, edit, attempts } in resend {
+        if let Some(seq) = edit && *field.seq(&mut lock_state(st)) != seq {
+            continue;
+        }
+        let name = field.name();
+        let r = set(field.flag(), value);
+        if r.is_ok() && let Some(seq) = edit {
+            update(st, ctx, |s| {
+                *field.conf(s) = Some(value);
+                if *field.seq(s) == seq {
+                    *field.value(s) = Some(value);
+                }
+            });
+        }
         match retry_decision(attempts, &r) {
             Some(next) => {
                 if let Err(e) = &r {
                     toast(st, ctx, format!("Headset: couldn't re-apply {name} (try {next}): {e:#}"), true);
                 }
-                still.push((flag, value, name, next));
+                still.push(Resend { field, value, edit, attempts: next });
             }
             None => {
                 if let Err(e) = &r {
@@ -1853,12 +2031,44 @@ fn recv_tick(rx: &Receiver<HeadsetCmd>, next_poll: Instant, now: Instant) -> Tic
     }
 }
 
+enum HeadsetFailure {
+    Check(anyhow::Error),
+    Write(anyhow::Error),
+}
+
+fn write_headset(
+    expected: &str, live: anyhow::Result<Option<audio::Headset>>, flag: &str, value: u32,
+    set: impl Fn(Option<&str>, &str, u32) -> anyhow::Result<()>,
+) -> Result<(), HeadsetFailure> {
+    let live = live.map_err(|e| HeadsetFailure::Check(e.context("Could not check the headset")))?;
+    let Some(h) = live.filter(|h| h.id() == expected && h.battery != audio::Battery::Off && h.live.is_none() && !h.bluetooth) else {
+        return Err(HeadsetFailure::Check(anyhow::anyhow!("The selected headset is no longer connected.")));
+    };
+    set(h.selector().as_deref(), flag, value).map_err(HeadsetFailure::Write)
+}
+
+/// Only HeadsetControl models without their own persistent settings
+/// participate in saved values, reconnects and retries.
+fn uses_saved_settings(h: &audio::Headset) -> bool {
+    !h.is_g535() && h.live.is_none() && !h.bluetooth
+}
+
+fn select_usb_headset(s: &mut State, h: &audio::Headset, id: &str) {
+    if uses_saved_settings(h) {
+        s.select_headset(id);
+    }
+    // Keep Bluetooth visible during the fallback lookup, but switch USB
+    // controls in the same update as the settings they edit.
+    if h.battery != audio::Battery::Off || s.headset.ok().is_some_and(|now| !now.bluetooth) {
+        s.headset = Dev::Ok(h.clone());
+    }
+}
+
 fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut warned = (String::new(), Warned::No); // (headset, state)
     let mut was_ok = false;
     let mut was_off = false;
     let mut was_id = String::new();
-    let mut device: Option<String> = None; // the headset the settings go to, if it must be named
     let mut resend: Vec<Resend> = Vec::new();
     // the confirmed values live in State (conf_sidetone/conf_idle), seeded from Settings at
     // startup, so a crashed-and-restarted worker (go) keeps them: a rejected command reverts
@@ -1873,29 +2083,52 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
     let mut next_poll = Instant::now();
     loop {
         match recv_tick(rx, next_poll, Instant::now()) {
-            Tick::Command(HeadsetCmd::Sidetone(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Sidetone, seq, v, &mut resend, |f, v| audio::headset_set(device.as_deref(), f, v));
-            }
-            Tick::Command(HeadsetCmd::Idle(seq, v)) => {
-                set_or_revert(&st, &ctx, HField::Idle, seq, v, &mut resend, |f, v| audio::headset_set(device.as_deref(), f, v));
-            }
-            #[cfg(target_os = "linux")]
-            Tick::Command(HeadsetCmd::Live(knob, v)) => {
-                let r = g535::set(knob, v);
-                if r.is_ok() {
-                    update(&st, &ctx, |s| {
-                        if let Dev::Ok(audio::Headset { live: Some(live), .. }) = &mut s.headset {
-                            match knob {
-                                g535::Knob::Sidetone => live.sidetone = Some(v),
-                                g535::Knob::Timer => live.idle = Some(v),
-                            }
+            Tick::Command(cmd) => {
+                let (name, field, seq, value) = match cmd {
+                    #[cfg(target_os = "linux")]
+                    HeadsetCmd::Live(knob, v) => {
+                        let r = g535::set(knob, v);
+                        if r.is_ok() {
+                            update(&st, &ctx, |s| {
+                                if let Dev::Ok(audio::Headset { live: Some(live), .. }) = &mut s.headset {
+                                    match knob {
+                                        g535::Knob::Sidetone => live.sidetone = Some(v),
+                                        g535::Knob::Timer => live.idle = Some(v),
+                                    }
+                                }
+                            });
                         }
-                    });
+                        let ok = if knob == g535::Knob::Sidetone { "Sidetone set" } else { "Auto-off set" };
+                        report(&st, &ctx, r, ok);
+                        // for about 200 ms it still reads back the old value; don't let a poll show that
+                        std::thread::sleep(Duration::from_millis(300));
+                        continue;
+                    }
+                    HeadsetCmd::Sidetone(name, seq, v) => (name, HField::Sidetone, seq, v),
+                    HeadsetCmd::Idle(name, seq, v) => (name, HField::Idle, seq, v),
+                };
+                let fallback = lock_state(&st).headset.ok().is_some_and(|h| h.is_g535() && h.id() == name && h.live.is_none());
+                if fallback {
+                    let result = write_headset(&name, find_headset(), field.flag(), value, audio::headset_set)
+                        .map_err(|e| match e { HeadsetFailure::Check(e) | HeadsetFailure::Write(e) => e });
+                    if result.is_ok() {
+                        update(&st, &ctx, |s| match field {
+                            HField::Sidetone => s.g535_fallback.sidetone = Some(value),
+                            HField::Idle => s.g535_fallback.idle_minutes = Some(value),
+                        });
+                    }
+                    report(&st, &ctx, result, field.ok());
+                    continue;
                 }
-                let ok = if knob == g535::Knob::Sidetone { "Sidetone set" } else { "Auto-off set" };
-                report(&st, &ctx, r, ok);
-                // for about 200 ms it still reads back the old value; don't let a poll show that
-                std::thread::sleep(Duration::from_millis(300));
+                if lock_state(&st).settings.headset_name.as_deref() != Some(name.as_str()) {
+                    not_connected(&st, &ctx, "Headset");
+                    continue;
+                }
+                set_or_revert(&st, &ctx, field, seq, value, &mut resend, |flag, v| {
+                    // The last poll can be five seconds old. A failed identity
+                    // check is a refusal, never a timed-out write to retry.
+                    write_headset(&name, find_headset(), flag, v, audio::headset_set)
+                });
             }
             Tick::Disconnected => return,
             Tick::Poll => {
@@ -1924,20 +2157,19 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                 // it last confirmed (None = never confirmed, push nothing)
                 // retries are deferred to later polls: the poll that just detected the (re)connect
                 // must not fire them again immediately — the headset may not take writes yet
-                // switching from one headset to another counts too: the new one was hidden so far
                 let id = dev.ok().map(|h| h.id()).unwrap_or_default();
                 let came = came_back(was_ok && id == was_id, was_off, &dev);
-                was_id = id;
-                device = dev.ok().and_then(|h| h.selector());
+                let device = dev.ok().and_then(|h| h.selector());
                 let set = |f: &str, v| audio::headset_set(device.as_deref(), f, v);
-                // the G535 keeps its own settings and needs nothing; the saved ones are another
-                // headset's. Also when it was read through headsetcontrol (so without `live`)
-                let keeps_its_own = matches!(&dev, Dev::Ok(h) if h.live.is_some() || h.is_g535());
-                if keeps_its_own {
-                    resend.clear();
-                } else if came {
-                    resend = reapply(&st, &ctx, set).into_iter().map(|(f, v, n)| (f, v, n, 1)).collect();
+                if let Dev::Ok(h) = &dev {
+                    update(&st, &ctx, |s| select_usb_headset(s, h, &id));
+                    if !uses_saved_settings(h) {
+                        resend.clear();
+                    } else if came {
+                        resend = reapply_with(&st, &ctx, set, (h.sidetone, h.inactive_time));
+                    }
                 }
+                was_id = id;
                 // bounded retry of failed re-sends on later live polls while the headset stays
                 // connected; a later detected reconnect restarts the count via came above
                 if !came && usable(&dev) && !resend.is_empty() {
@@ -1955,17 +2187,20 @@ fn headset(st: Shared, ctx: Context, rx: &Receiver<HeadsetCmd>) {
                     if warned.0 != h.name {
                         warned = (h.name.clone(), Warned::No);
                     }
-                    let (now, after) = battery_warn(&h.battery, warned.1);
-                    warned.1 = after;
-                    if let (Some(now), audio::Battery::Level(p)) = (now, &h.battery)
-                        && lock_state(&st).settings.notify_battery
-                    {
-                        let title = if now == Warned::Critical { "Headset battery critical" } else { "Headset battery low" };
-                        let text = match h.buds {
-                            Some(b) => format!("{}: {}", plain(&h.name), b.text()),
-                            None => format!("{} is at {p}%", plain(&h.name)),
-                        };
-                        notify(title, &text);
+                    // Turning warnings off must not consume the next low battery alert.
+                    if lock_state(&st).settings.notify_battery {
+                        let (now, after) = battery_warn(&h.battery, warned.1);
+                        warned.1 = after;
+                        if let (Some(now), audio::Battery::Level(p)) = (now, &h.battery) {
+                            let title = if now == Warned::Critical { "Headset battery critical" } else { "Headset battery low" };
+                            let text = match h.buds {
+                                Some(b) => format!("{}: {}", plain(&h.name), b.text()),
+                                None => format!("{} is at {p}%", plain(&h.name)),
+                            };
+                            notify(title, &text);
+                        }
+                    } else {
+                        warned.1 = Warned::No;
                     }
                 }
                 update(&st, &ctx, |s| {
@@ -2163,7 +2398,7 @@ fn sound_worker(st: Shared, ctx: Context, rx: &Receiver<(String, sound::Cmd)>) {
                 sound::Cmd::Preview(g) => preview = Some(g),
                 sound::Cmd::Refresh => preview = None,
                 cmd => match &snap.sound {
-                    Some(s) if s.out.id != target => {
+                    Some(s) if cmd.target(s) != Some(target.as_str()) => {
                         toast(&st, &ctx, "The headset just changed, so nothing was set. Try again.", true);
                     }
                     Some(s) => {
@@ -2178,38 +2413,43 @@ fn sound_worker(st: Shared, ctx: Context, rx: &Receiver<(String, sound::Cmd)>) {
     }
 }
 
-/// The (flag, value, name) commands to re-send to a headset that just came back: only values
+/// The (field, value) commands to re-send to a headset that just came back: only values
 /// the headset last confirmed (State.conf_*, Some), so a fresh install pushes nothing onto
 /// the headset, and a still-pending edit in Settings is not pushed here — its own queued
 /// command re-sends it.
-fn reapply_list(s: &State) -> Vec<(&'static str, u32, &'static str)> {
+fn reapply_list(s: &State) -> Vec<(HField, u32)> {
     let mut v = Vec::new();
     if let Some(x) = s.conf_sidetone {
-        v.push(("-s", x, "sidetone"));
+        v.push((HField::Sidetone, x));
     }
     if let Some(x) = s.conf_idle {
-        v.push(("-i", x, "auto-off"));
+        v.push((HField::Idle, x));
     }
     v
 }
 
-/// Re-send the last confirmed sidetone/auto-off to a headset that just (re)appeared.
-/// Returns the entries that failed, for the bounded retry on later polls.
-///
 /// The todo list is computed under the lock and the lock released before any device I/O:
 /// holding it across the loop would stall the UI during each write and deadlock the worker
 /// on the first failed re-send, when `toast` locks the same mutex. Returns the failed entries.
-fn reapply(
+/// `caps` comes from the headset that just became usable.
+fn reapply_with(
     st: &Shared,
     ctx: &Context,
     set: impl Fn(&str, u32) -> anyhow::Result<()>,
-) -> Vec<(&'static str, u32, &'static str)> {
+    caps: (bool, bool),
+) -> Vec<Resend> {
     let todo = reapply_list(&lock_state(st));
+    let (sidetone, idle) = caps;
     let mut failed = Vec::new();
-    for (flag, value, name) in todo {
-        if let Err(e) = set(flag, value) {
+    for (field, value) in todo {
+        // a headset that cannot do sidetone or auto-off must not get the previous one's values
+        if (field == HField::Sidetone && !sidetone) || (field == HField::Idle && !idle) {
+            continue;
+        }
+        if let Err(e) = set(field.flag(), value) {
+            let name = field.name();
             toast(st, ctx, format!("Headset: couldn't re-apply {name}: {e:#}"), true);
-            failed.push((flag, value, name));
+            failed.push(Resend { field, value, edit: None, attempts: 1 });
         }
     }
     failed
@@ -2217,7 +2457,7 @@ fn reapply(
 
 /// One writable headset setting: how to reach its stored value, confirmed value and edit
 /// counter in State.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum HField {
     Sidetone,
     Idle,
@@ -2234,6 +2474,12 @@ impl HField {
         match self {
             Self::Sidetone => "Sidetone set",
             Self::Idle => "Auto-off set",
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sidetone => "sidetone",
+            Self::Idle => "auto-off",
         }
     }
     fn value(self, s: &mut State) -> &mut Option<u32> {
@@ -2267,17 +2513,30 @@ fn set_or_revert(
     seq: u64,
     v: u32,
     resend: &mut Vec<Resend>,
-    set: impl Fn(&str, u32) -> anyhow::Result<()>,
+    set: impl Fn(&str, u32) -> Result<(), HeadsetFailure>,
 ) {
-    let r = set(f.flag(), v);
-    if r.is_ok() {
-        // a newer write succeeded: its field no longer needs a re-send retry
-        resend.retain(|(flag, ..)| *flag != f.flag());
+    let (r, timed_out) = match set(f.flag(), v) {
+        Ok(()) => (Ok(()), false),
+        Err(HeadsetFailure::Check(e)) => (Err(e), false),
+        Err(HeadsetFailure::Write(e)) => {
+            let timeout = e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+            (Err(e), timeout)
+        }
+    };
+    if r.is_ok() || timed_out {
+        // a newer write, even one that timed out, must not leave an older retry queued:
+        // that retry would put the previous value back on the headset
+        resend.retain(|retry| retry.field != f);
+        if timed_out {
+            resend.push(Resend { field: f, value: v, edit: Some(seq), attempts: 1 });
+        }
     }
     update(st, ctx, |s| {
         if r.is_ok() {
             *f.conf(s) = Some(v);
         } else {
+            // A timeout can still succeed on retry. Until then keep the last
+            // accepted value on the slider, on disk and in the reconnect list.
             let c = *f.conf(s);
             revert_if_latest(s, f, seq, v, c);
         }
@@ -2439,9 +2698,7 @@ fn keychron(st: Shared, ctx: Context, rx: &Receiver<KeychronCmd>) {
                     update(&st, &ctx, |s| s.busy = Some(KEYCHRON_BUSY));
                     let r = put(live, e.cfg.clone()).and_then(|()| via::save(&c.dev, &live.cfg, live.macro_space, &mut unsaved));
                     update(&st, &ctx, |s| {
-                        if s.busy == Some(KEYCHRON_BUSY) {
-                            s.busy = None;
-                        }
+                        finish_keychron_save(s);
                         if let (Ok(()), Dev::Ok(now)) = (&r, &mut s.keychron) {
                             now.saved = e.cfg;
                             now.macros_off = false;
@@ -2530,30 +2787,47 @@ fn keychron(st: Shared, ctx: Context, rx: &Receiver<KeychronCmd>) {
 // -------------------------------------------------------------------- mic
 
 fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
+    mic_with(st, ctx, rx, || {
+        let card = audio::find_card("Yeti").or_else(|| audio::find_card("Blue Microphones"))?;
+        let (monitor, gain) = audio::mixer_get(&card, "Mic");
+        let (speaker, _) = audio::mixer_get(&card, "Speaker");
+        Some(Mic { card, monitor, gain, speaker })
+    }, |card, cmd| audio::mixer_set(card, cmd.control, cmd.direction, &cmd.value));
+}
+
+fn mic_with(
+    st: Shared, ctx: Context, rx: &Receiver<MicCmd>,
+    poll: impl Fn() -> Option<Mic>,
+    set: impl Fn(&str, &MicCmd) -> anyhow::Result<()>,
+) {
     loop {
-        let dev = match audio::find_card("Yeti").or_else(|| audio::find_card("Blue Microphones")) {
-            Some(card) => {
-                let (monitor, gain) = audio::mixer_get(&card, "Mic");
-                let (speaker, _) = audio::mixer_get(&card, "Speaker");
-                Dev::Ok(Mic { card, monitor, gain, speaker })
-            }
+        let dev = match poll() {
+            Some(m) => Dev::Ok(m),
             None => Dev::Missing("No Blue Yeti found.".into()),
         };
         let card = dev.ok().map(|m| m.card.clone());
-        update(&st, &ctx, |s| s.mic = dev);
+        update(&st, &ctx, |s| {
+            if s.mic.ok().map(|m| &m.card) != card.as_ref() {
+                s.mic_mute_pending = None;
+            }
+            s.mic = dev;
+        });
 
         // short poll: the mute button on the mic flips the capture switch
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(cmd) => {
                 match card {
-                    Some(card) => {
-                        let r = audio::mixer_set(&card, cmd.control, cmd.direction, &cmd.value);
+                    Some(card) if card == cmd.card => {
+                        let r = set(&card, &cmd);
                         update(&st, &ctx, |s| mic_done(s, &r, &cmd));
                         if let Err(e) = r {
                             toast(&st, &ctx, format!("Mic: {e:#}"), true);
                         }
                     }
-                    None => not_connected(&st, &ctx, "Mic"),
+                    _ => {
+                        update(&st, &ctx, |s| finish_mic_cmd(s, &cmd));
+                        not_connected(&st, &ctx, "Mic");
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -2562,10 +2836,30 @@ fn mic(st: Shared, ctx: Context, rx: &Receiver<MicCmd>) {
     }
 }
 
-/// The Yeti's controls change in `State` only when amixer took the value; the UI reads
-/// `State`, so it never shows a switch or level the mic refused.
+/// A dropped or completed click must not clear a newer request.
+fn finish_mic_cmd(st: &mut State, cmd: &MicCmd) {
+    let mute = matches!((cmd.control, cmd.direction, cmd.value.as_str()), ("Mic", "capture", "cap" | "nocap"));
+    if mute && cmd.seq == st.mic_mute_seq {
+        st.mic_mute_pending = None;
+    }
+}
+
+fn helper_timed_out(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut))
+        || format!("{e:#}").contains("timed out")
+}
+
 fn mic_done(st: &mut State, r: &anyhow::Result<()>, cmd: &MicCmd) {
-    if r.is_err() {
+    // Clear only the matching request. Even an older successful command
+    // updates the confirmed switch in case the next request fails.
+    finish_mic_cmd(st, cmd);
+    if let Err(e) = r {
+        if cmd.seq != 0 && helper_timed_out(e)
+            && let Dev::Ok(m) = &mut st.mic
+        {
+            // The switch may have changed. Hide it until the immediate repoll.
+            m.gain = None;
+        }
         return;
     }
     let Dev::Ok(m) = &mut st.mic else { return };
@@ -2704,6 +2998,21 @@ mod tests {
         assert_eq!(Settings::load_quiet(&p), Some(Settings { theme: "Nord".into(), ..Default::default() }));
         assert!(!dir.join("settings.json.bad").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keychron_save_hands_the_spinner_back_to_a_running_upload() {
+        let mut s = State { busy: Some(KEYCHRON_BUSY), lcd_running: true, ..Default::default() };
+        finish_keychron_save(&mut s);
+        assert_eq!(s.busy, Some(LCD_BUSY));
+        s.busy = Some(MOUSE_BUSY);
+        finish_keychron_save(&mut s);
+        assert_eq!(s.busy, Some(MOUSE_BUSY));
+        s.busy = Some(KEYCHRON_BUSY);
+        s.lcd_running = false;
+        finish_keychron_save(&mut s);
+        assert_eq!(s.busy, None);
     }
 
     #[test]
@@ -2883,6 +3192,29 @@ mod tests {
         assert_eq!((sound::PRESETS[0].0, preset_gains(&s, EQ_NONE)), (FIRST_PRESET, [0.0; 10]));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn migrating_flat_preserves_lights_headsets_and_custom_equalizer_settings() {
+        let path = std::env::temp_dir().join(format!("rig-hub-flat-{}.json", std::process::id()));
+        let old = serde_json::json!({
+            "lights": { "on": true },
+            "headset_name": "A", "sidetone": 31, "idle_minutes": 10,
+            "other_headsets": { "B": { "sidetone": 42, "idle_minutes": 15 } },
+            "eq_on": true, "eq_preset": "Flat", "eq_apps": { "game": "Mine", "player": "Flat" },
+            "eq_custom": [{ "name": "Mine", "gains": [1,0,0,0,0,0,0,0,0,-2] }]
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+        let s = Settings::load_from(&path);
+        assert!(s.lights.on && s.eq_on);
+        assert_eq!((s.headset_name.as_deref(), s.sidetone, s.idle_minutes), (Some("A"), Some(31), Some(10)));
+        assert_eq!(s.other_headsets["B"], HeadsetValues { sidetone: Some(42), idle_minutes: Some(15) });
+        assert_eq!((s.eq_preset.as_str(), s.eq_apps["player"].as_str(), s.eq_apps["game"].as_str()), (EQ_NONE, EQ_NONE, "Mine"));
+        assert_eq!(preset_gains(&s, "Mine"), [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0]);
+        assert!(s.save_at(&path));
+        assert_eq!(Settings::load_from(&path), s);
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// "Flat" was a preset that did nothing, next to a switch that did the same.
     #[test]
     fn flat_from_older_versions_becomes_off() {
@@ -2914,6 +3246,41 @@ mod tests {
         assert_eq!(back.eq_custom[0].gains[..3], [12.0, -12.0, 1.5]);
     }
 
+    #[test]
+    fn usb_sliders_and_settings_switch_together_even_when_the_new_headset_is_off() {
+        let first = audio::Headset {
+            name: "First".into(), battery: audio::Battery::Level(75), sidetone: true,
+            ..Default::default()
+        };
+        let second = audio::Headset { name: "Second".into(), battery: audio::Battery::Off, ..first.clone() };
+        let mut s = State::new(Settings { sidetone: Some(64), ..Default::default() });
+        select_usb_headset(&mut s, &first, &first.id());
+        select_usb_headset(&mut s, &second, &second.id());
+
+        // The UI can draw here while the worker is still checking Bluetooth.
+        assert_eq!(s.headset.ok(), Some(&second));
+        assert_eq!(s.settings.headset_name, Some(second.id()));
+        assert_eq!(s.settings.sidetone, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_off_usb_receiver_does_not_displace_bluetooth_mid_poll() {
+        let buds = bluetooth_entry("Buds".into(), None, None);
+        let mut s = State { headset: Dev::Ok(buds.clone()), ..Default::default() };
+        let mut usb = audio::Headset {
+            name: "HS80 MAX".into(), usb: Some((0x1b1c, 0x0a97)), battery: audio::Battery::Off,
+            ..Default::default()
+        };
+        select_usb_headset(&mut s, &usb, &usb.id());
+        assert_eq!(s.headset.ok(), Some(&buds));
+        assert_eq!(s.settings.headset_name, Some(usb.id()));
+
+        usb.battery = audio::Battery::Level(75);
+        select_usb_headset(&mut s, &usb, &usb.id());
+        assert_eq!(s.headset.ok(), Some(&usb));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_bluetooth_headset_shows_the_battery_upower_has() {
@@ -2939,7 +3306,7 @@ mod tests {
         let level = |id: &str| sound::Level { id: id.into(), percent: 50, muted: false };
         let mut s = State {
             headset: Dev::Ok(bluetooth_entry("Buds".into(), None, None)),
-            sound: Some(sound::Sound { name: "Buds".into(), out: level("x"), mic: None, address: Some("AA".into()), card: None }),
+            sound: Some(sound::Sound { name: "Buds".into(), out: level("x"), mic: None, address: Some("AA".into()), usb: None, card: None }),
             ..Default::default()
         };
         let b = audio::Buds { left: Some(audio::BudLevel { percent: 40, charging: false }), ..Default::default() };
@@ -2956,10 +3323,153 @@ mod tests {
         assert!(reapply_list(&State::default()).is_empty());
         // confirmed values are re-sent, in a stable order
         let s = State::new(Settings { sidetone: Some(64), idle_minutes: Some(30), ..Default::default() });
-        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+        assert_eq!(reapply_list(&s), vec![(HField::Sidetone, 64), (HField::Idle, 30)]);
         // only one of them confirmed
         let s = State::new(Settings { idle_minutes: Some(0), ..Default::default() });
-        assert_eq!(reapply_list(&s), vec![("-i", 0, "auto-off")]);
+        assert_eq!(reapply_list(&s), vec![(HField::Idle, 0)]);
+    }
+
+    #[test]
+    fn switching_headsets_keeps_confirmed_values_with_their_model() {
+        let mut s = State::new(Settings { sidetone: Some(64), idle_minutes: Some(30), ..Default::default() });
+        s.select_headset("A");
+        s.settings.sidetone = Some(120); // queued, never acknowledged
+        assert!(s.select_headset("B"));
+        assert!(reapply_list(&s).is_empty());
+        assert_eq!((s.settings.sidetone, s.settings.idle_minutes), (None, None));
+        s.conf_idle = Some(10);
+        s.settings.idle_minutes = Some(10);
+        let mut restarted = State::new(serde_json::from_str(&serde_json::to_string(&s.settings).unwrap()).unwrap());
+        restarted.select_headset("A");
+        assert_eq!(reapply_list(&restarted), vec![(HField::Sidetone, 64), (HField::Idle, 30)]);
+        restarted.select_headset("B");
+        assert_eq!(reapply_list(&restarted), vec![(HField::Idle, 10)]);
+    }
+
+    #[test]
+    fn saving_one_headset_preserves_another_instances_model() {
+        let baseline = Settings { headset_name: Some("A".into()), sidetone: Some(12), ..Default::default() };
+        let mut disk = baseline.clone();
+        disk.headset_name = Some("B".into());
+        disk.sidetone = Some(42);
+        let incoming = Settings { sidetone: Some(24), ..baseline.clone() };
+        disk.apply_changes(&baseline, &incoming);
+        assert_eq!(disk.headset_name.as_deref(), Some("A"));
+        assert_eq!(disk.sidetone, Some(24));
+        assert_eq!(disk.other_headsets.get("B").and_then(|v| v.sidetone), Some(42));
+    }
+
+    #[test]
+    fn a_saved_second_headset_cannot_replay_out_of_range_values() {
+        let map = serde_json::from_str(r#"{"headset_name":"A","other_headsets":{"B":{"sidetone":500,"idle_minutes":91}}}"#).unwrap();
+        let mut s = State::new(Settings::parse_fields(map).0);
+        s.select_headset("B");
+        assert!(reapply_list(&s).is_empty());
+    }
+
+    #[test]
+    fn a_queued_headset_write_checks_the_live_model() {
+        let live = audio::parse_headset(r#"{"devices":[{"product":"B","capabilities":["CAP_SIDETONE"]}]}"#).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let set = |_: Option<&str>, _: &str, _: u32| { calls.set(calls.get() + 1); Ok(()) };
+        assert!(write_headset("A", Ok(live.clone()), "-s", 120, set).is_err());
+        assert_eq!(calls.get(), 0);
+        assert!(write_headset("B", Ok(live), "-s", 32, set).is_ok());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn neither_g535_path_nor_bluetooth_inherits_saved_settings() {
+        let mut h = audio::Headset { usb: Some((0x046d, 0x0ac4)), ..Default::default() };
+        assert!(!uses_saved_settings(&h));
+        h.live = Some(Default::default());
+        assert!(!uses_saved_settings(&h));
+        assert!(!uses_saved_settings(&audio::Headset { bluetooth: true, ..Default::default() }));
+        assert!(uses_saved_settings(&audio::Headset { usb: Some((0x1b1c, 0x0a97)), ..Default::default() }));
+    }
+
+    #[test]
+    fn queued_edits_use_the_fresh_usb_selector_and_reject_a_swapped_receiver() {
+        let h = audio::Headset {
+            name: "USB headset".into(), usb: Some((0x1b1c, 0x0a97)), one_of_many: true,
+            battery: audio::Battery::Level(75), ..Default::default()
+        };
+        assert!(write_headset(&h.id(), Ok(Some(h.clone())), "-s", 32, |selector, _, _| {
+            assert_eq!(selector, Some("0x1b1c:0x0a97"));
+            Ok(())
+        }).is_ok());
+        let replacement = audio::Headset { usb: Some((0x046d, 0x0ac4)), ..h.clone() };
+        assert!(write_headset(&h.id(), Ok(Some(replacement)), "-s", 32, |_, _, _| panic!("wrong receiver")).is_err());
+    }
+
+    #[test]
+    fn a_timed_out_identity_check_never_queues_a_headset_write() {
+        let mut state = State::new(Settings { sidetone: Some(12), ..Default::default() });
+        state.sidetone_seq = 1;
+        state.settings.sidetone = Some(64);
+        let st = Arc::new(Mutex::new(state));
+        let mut resend = Vec::new();
+        set_or_revert(&st, &Context::default(), HField::Sidetone, 1, 64, &mut resend, |flag, value| {
+            let check = Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "identity timed out").into());
+            write_headset("A", check, flag, value, |_, _, _| panic!("unexpected write"))
+        });
+        assert!(resend.is_empty());
+        assert_eq!(lock_state(&st).settings.sidetone, Some(12));
+    }
+
+    #[test]
+    fn a_restart_during_a_headset_edit_replays_only_accepted_values() {
+        let dir = std::env::temp_dir().join(format!("rig-hub-test-pending-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut saved = Settings { sidetone: Some(64), ..Default::default() };
+        let st = Arc::new(Mutex::new(State::new(saved.clone())));
+        {
+            let mut s = lock_state(&st);
+            s.settings.sidetone = Some(100);
+            s.settings.idle_minutes = Some(5);
+            s.settings.theme = "Nord".into();
+        }
+        crate::save_settings_if_changed(&st, &mut saved, &mut false, &|s| s.save_at(&path), &|| None);
+        let restarted = State::new(Settings::load_from(&path));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(restarted.settings.theme, "Nord");
+        assert_eq!(reapply_list(&restarted), vec![(HField::Sidetone, 64)]);
+        assert_eq!(lock_state(&st).settings.sidetone, Some(100));
+    }
+
+    #[test]
+    fn only_a_current_successful_retry_can_confirm_a_timed_out_edit() {
+        let st = Arc::new(Mutex::new(State::new(Settings { sidetone: Some(12), ..Default::default() })));
+        let ctx = Context::default();
+        let retry = || vec![Resend { field: HField::Sidetone, value: 64, edit: Some(1), attempts: 1 }];
+        lock_state(&st).sidetone_seq = 2;
+        assert!(retry_round(&st, &ctx, retry(), &|_, _| panic!("stale write")).is_empty());
+        assert_eq!(lock_state(&st).conf_sidetone, Some(12));
+        lock_state(&st).sidetone_seq = 1;
+        assert!(retry_round(&st, &ctx, retry(), &|_, _| Ok(())).is_empty());
+        let s = lock_state(&st);
+        assert_eq!((s.conf_sidetone, s.settings.sidetone), (Some(64), Some(64)));
+    }
+
+    #[test]
+    fn a_timeout_followed_by_refused_retries_does_not_confirm_the_edit() {
+        let mut state = State::new(Settings { idle_minutes: Some(30), ..Default::default() });
+        state.settings.idle_minutes = Some(5);
+        state.idle_seq = 1;
+        let st = Arc::new(Mutex::new(state));
+        let ctx = Context::default();
+        let mut pending = Vec::new();
+        set_or_revert(&st, &ctx, HField::Idle, 1, 5, &mut pending, |_, _| {
+            Err(HeadsetFailure::Write(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
+        });
+        for _ in 0..RESEND_RETRIES {
+            pending = retry_round(&st, &ctx, pending, &|_, _| anyhow::bail!("refused"));
+        }
+        let s = lock_state(&st);
+        assert!(pending.is_empty());
+        assert_eq!(s.settings.idle_minutes, Some(30));
+        assert_eq!(reapply_list(&s), vec![(HField::Idle, 30)]);
     }
 
     #[test]
@@ -2971,7 +3481,7 @@ mod tests {
         // leave the stored value different from what the headset actually has.)
         let mut s = State::new(Settings { sidetone: Some(64), ..Default::default() });
         s.settings.sidetone = Some(100); // pending edit, not confirmed
-        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone")]);
+        assert_eq!(reapply_list(&s), vec![(HField::Sidetone, 64)]);
         // never confirmed: push nothing even though a pending edit exists
         let mut s = State::default();
         s.settings.sidetone = Some(100);
@@ -2980,11 +3490,20 @@ mod tests {
 
     #[test]
     fn a_failed_reapply_toasts_and_never_holds_the_lock_across_device_io() {
-        let st: Shared = Arc::new(Mutex::new(State::new(Settings {
+        let mut state = State::new(Settings {
             sidetone: Some(64),
             idle_minutes: Some(30),
             ..Default::default()
-        })));
+        });
+        state.headset = Dev::Ok(audio::Headset {
+            name: "HS80".into(),
+            battery: audio::Battery::Level(80),
+            sidetone: true,
+            inactive_time: true,
+            mic_muted: None,
+            ..Default::default()
+        });
+        let st: Shared = Arc::new(Mutex::new(state));
         let ctx = Context::default();
         // run reapply on a thread with a timeout: if the todo list were computed in the for
         // head, the guard would live across the loop and the first failed re-send would
@@ -2992,12 +3511,25 @@ mod tests {
         let (done_tx, done_rx) = channel();
         let (st2, ctx2) = (st.clone(), ctx.clone());
         let failed = std::thread::spawn(move || {
-            let failed = reapply(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")));
+            let failed = reapply_with(&st2, &ctx2, |_, _| Err(anyhow::anyhow!("headset gone")), (true, true));
             let _ = done_tx.send(());
             failed
         });
         assert!(done_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "reapply deadlocked on the state lock");
         let failed = failed.join().unwrap();
+        // startup: State.headset is still Loading, but the freshly polled headset can take both
+        let loading: Shared = Arc::new(Mutex::new(State::new(Settings {
+            sidetone: Some(64),
+            idle_minutes: Some(30),
+            ..Default::default()
+        })));
+        let sent = std::cell::RefCell::new(Vec::new());
+        let none_failed = reapply_with(&loading, &Context::default(), |flag, _| {
+            sent.borrow_mut().push(flag.to_string());
+            Ok(())
+        }, (true, true));
+        assert!(none_failed.is_empty());
+        assert_eq!(*sent.borrow(), vec!["-s".to_string(), "-i".to_string()]);
         let s = lock_state(&st);
         let t = s.toast.as_ref().expect("a failed re-send must raise an error toast");
         assert!(t.error);
@@ -3006,8 +3538,8 @@ mod tests {
         assert!(t.text.contains("sidetone") && t.text.contains("auto-off"), "{}", t.text);
         // ... and both are returned for the bounded retry on later polls
         assert_eq!(failed.len(), 2);
-        assert!(failed.iter().any(|(f, ..)| *f == "-s"));
-        assert!(failed.iter().any(|(f, ..)| *f == "-i"));
+        assert!(failed.iter().any(|r| r.field == HField::Sidetone));
+        assert!(failed.iter().any(|r| r.field == HField::Idle));
     }
 
     #[test]
@@ -3035,22 +3567,28 @@ mod tests {
             // sidetone recovers on the first retry; auto-off only on the second
             if flag == "-s" || (flag == "-i" && k >= 3) { Ok(()) } else { Err(anyhow::anyhow!("not ready")) }
         };
-        let pending = vec![("-s", 64, "sidetone", 1), ("-i", 30, "auto-off", 1)];
+        let pending = vec![Resend { field: HField::Sidetone, value: 64, edit: None, attempts: 1 }, Resend { field: HField::Idle, value: 30, edit: None, attempts: 1 }];
         // later poll 1: sidetone recovers, auto-off still fails and keeps its attempt count
         let still = retry_round(&st, &ctx, pending, &set);
-        assert_eq!(still, vec![("-i", 30, "auto-off", 2)]);
+        assert_eq!(still, vec![Resend { field: HField::Idle, value: 30, edit: None, attempts: 2 }]);
         // an intervening successful command for sidetone cancels its (already gone) retry
         // and confirms the new value
-        let mut resend: Vec<Resend> = vec![("-s", 64, "sidetone", 2)];
+        let mut resend: Vec<Resend> = vec![Resend { field: HField::Sidetone, value: 64, edit: None, attempts: 2 }];
         set_or_revert(&st, &ctx, HField::Sidetone, 1, 100, &mut resend, |_, _| Ok(()));
         assert!(resend.is_empty(), "a newer successful write cancels the field's retry");
+        assert_eq!(lock_state(&st).conf_sidetone, Some(100));
+        // a timed-out newer edit must replace the old retry, or the next poll would send 64
+        let mut resend: Vec<Resend> = vec![Resend { field: HField::Sidetone, value: 64, edit: None, attempts: 2 }];
+        let timeout = |_: &str, _: u32| Err(HeadsetFailure::Write(std::io::Error::from(std::io::ErrorKind::TimedOut).into()));
+        set_or_revert(&st, &ctx, HField::Sidetone, 2, 100, &mut resend, timeout);
+        assert_eq!(resend, vec![Resend { field: HField::Sidetone, value: 100, edit: Some(2), attempts: 1 }], "a timed-out edit replaces the old retry");
         assert_eq!(lock_state(&st).conf_sidetone, Some(100));
         // later poll 2: auto-off recovers, nothing left pending
         let still = retry_round(&st, &ctx, still, &set);
         assert!(still.is_empty(), "auto-off recovers on a later poll");
         // if everything keeps failing, the cap ends the retries
         let never = |_: &str, _: u32| Err(anyhow::anyhow!("nope"));
-        let mut pend = vec![("-s", 64, "sidetone", 1)];
+        let mut pend = vec![Resend { field: HField::Sidetone, value: 64, edit: None, attempts: 1 }];
         for _ in 0..RESEND_RETRIES {
             pend = retry_round(&st, &ctx, std::mem::take(&mut pend), &never);
         }
@@ -3064,10 +3602,10 @@ mod tests {
         let next_poll = start + Duration::from_millis(300);
         // a queued command wakes the receive immediately, long before the deadline: it is
         // handled as a command, not as a poll
-        tx.send(HeadsetCmd::Sidetone(7, 42)).unwrap();
+        tx.send(HeadsetCmd::Sidetone("HS80".into(), 7, 42)).unwrap();
         let t = Instant::now();
         match recv_tick(&rx, next_poll, t) {
-            Tick::Command(HeadsetCmd::Sidetone(seq, v)) => assert_eq!((seq, v), (7, 42)),
+            Tick::Command(HeadsetCmd::Sidetone(_, seq, v)) => assert_eq!((seq, v), (7, 42)),
             Tick::Command(_) => panic!("wrong command variant"),
             Tick::Poll => panic!("a queued command must not trigger a poll"),
             Tick::Disconnected => panic!("the sender is alive"),
@@ -3095,14 +3633,14 @@ mod tests {
         s.settings.sidetone = Some(100);
         s.sidetone_seq += 1;
         // the startup reapply of the restarted worker sends the confirmed 64, not 100
-        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+        assert_eq!(reapply_list(&s), vec![(HField::Sidetone, 64), (HField::Idle, 30)]);
         // the queued command for 100 then fails: it is the newest edit, so the stored value
         // reverts to the confirmed 64 — not to itself, which would make every later
         // reconnect retry a value the headset rejected
         let (seq, c) = (s.sidetone_seq, s.conf_sidetone);
         revert_if_latest(&mut s, HField::Sidetone, seq, 100, c);
         assert_eq!(s.settings.sidetone, Some(64), "a rejected value must not survive as confirmed");
-        assert_eq!(reapply_list(&s), vec![("-s", 64, "sidetone"), ("-i", 30, "auto-off")]);
+        assert_eq!(reapply_list(&s), vec![(HField::Sidetone, 64), (HField::Idle, 30)]);
     }
 
     #[test]
@@ -3224,6 +3762,13 @@ mod tests {
     }
 
     #[test]
+    fn lcd_info_backoff_waits_30s_then_60s() {
+        assert_eq!(lcd_info_backoff(1).as_secs(), 30);
+        assert_eq!(lcd_info_backoff(2).as_secs(), 60);
+        assert_eq!(lcd_info_backoff(9).as_secs(), 60);
+    }
+
+    #[test]
     fn old_settings_files_with_plain_sidetone_values_load_as_set() {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-hs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3335,13 +3880,13 @@ mod tests {
 
     #[test]
     fn brightness_sticks_only_when_the_device_takes_it() {
-        let mut st = State { cooler: Dev::Ok(Cooler { name: "Kraken Elite", brightness: 30 }), ..Default::default() };
+        let mut st = State { cooler: Dev::Ok(Cooler { name: "Kraken Elite", brightness: Some(30) }), ..Default::default() };
         // refused: the slider keeps the value the cooler still runs at
         brightness_done(&mut st, &Err(anyhow::anyhow!("unplugged")), 80);
-        assert!(st.cooler.ok().unwrap().brightness == 30, "a refused brightness must not move the slider");
+        assert!(st.cooler.ok().unwrap().brightness == Some(30), "a refused brightness must not move the slider");
         // accepted: now it moves
         brightness_done(&mut st, &Ok(()), 80);
-        assert!(st.cooler.ok().unwrap().brightness == 80);
+        assert!(st.cooler.ok().unwrap().brightness == Some(80));
     }
 
     #[test]
@@ -3579,6 +4124,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn replacing_a_mouse_reopens_hidpp_and_clears_the_live_stage() {
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let ctx = Context::default();
+        let mut calib = HidCalib::default();
+        let path = "/org/ratbag/device0".try_into().unwrap();
+        on_reload_ok(&st, &ctx, &mut calib, &path, "first");
+        on_reading(&st, &ctx, &mut calib, (2, 4));
+        assert!(!on_reload_ok(&st, &ctx, &mut calib, &path, "first"));
+        assert_eq!(lock_state(&st).dpi_stage, Some(4));
+        assert!(on_reload_ok(&st, &ctx, &mut calib, &path, "second"));
+        assert_eq!(lock_state(&st).dpi_stage, None);
+        assert_eq!(calib.sample, None);
+        let other = "/org/ratbag/device1".try_into().unwrap();
+        assert!(on_reload_ok(&st, &ctx, &mut calib, &other, "second"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn hidpp_calibration_and_state_survive_read_and_reload_failures() {
         use crate::mouse::{Mouse, Profile};
         // profiles 0..=2, ratbagd's IsActive stale at 0; HID++ numbers profiles 1-based
@@ -3605,7 +4168,7 @@ mod tests {
         let pair = |c: &HidCalib| (c.sample, c.resolved);
         let hid = |st: &Shared| lock_state(st).hid_profile;
         // reload Ok with device0: no sample yet, nothing invalidated
-        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        on_reload_ok(&st, &ctx, &mut calib, &dev0, "g502-hero");
         update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
         assert_eq!(hid(&st), None);
         // first reading is the baseline; switch 1 -> 2 anchors at stale IsActive 0 -> index 1
@@ -3623,7 +4186,7 @@ mod tests {
         assert_eq!(pair(&calib), (Some((2, 0)), Some(1)), "the reload-failure branch must keep the pair");
         assert_eq!(hid(&st), Some(1), "missing() must not clear State.hid_profile");
         // the same device reloads: pair and State survive; the recovered reading is no change
-        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        on_reload_ok(&st, &ctx, &mut calib, &dev0, "g502-hero");
         update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
         assert_eq!(hid(&st), Some(1));
         assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (false, false));
@@ -3634,7 +4197,7 @@ mod tests {
         assert_eq!(hid(&st), Some(2));
         // a different device reloads: the WHOLE calibration is invalidated, State cleared —
         // even with no sample yet, so a replacement mouse can't inherit the old base
-        on_reload_ok(&st, &ctx, &mut calib, &dev1);
+        on_reload_ok(&st, &ctx, &mut calib, &dev1, "g502-hero");
         assert_eq!(pair(&calib), (None, None));
         assert_eq!(hid(&st), None);
         assert_eq!(calib.base, None);
@@ -3649,11 +4212,11 @@ mod tests {
         assert_eq!(hid(&st), None);
         assert_eq!(calib.base, Some(1), "the numbering base survives the activation");
         // ... but a device change right after the activation clears it too (no sample yet)
-        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        on_reload_ok(&st, &ctx, &mut calib, &dev0, "g502-hero");
         assert_eq!(calib.base, None, "a different device must not inherit the old base");
         assert_eq!(hid(&st), None);
         // reload the same device, learn the base again, then activate
-        on_reload_ok(&st, &ctx, &mut calib, &dev1);
+        on_reload_ok(&st, &ctx, &mut calib, &dev1, "g502-hero");
         update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
         assert_eq!(on_reading(&st, &ctx, &mut calib, (1, 0)), (false, false));
         assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (true, false));
@@ -3695,7 +4258,7 @@ mod tests {
         let ctx = Context::default();
         let mut calib = HidCalib::default();
         let hid = |st: &Shared| lock_state(st).hid_profile;
-        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        on_reload_ok(&st, &ctx, &mut calib, &dev0, "g502-hero");
         update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
         // baseline reading, then a UI activation of index 1 (raw 2 on this device)
         assert_eq!(on_reading(&st, &ctx, &mut calib, (2, 0)), (false, false));
@@ -3711,9 +4274,9 @@ mod tests {
         assert_eq!(hid(&st), Some(2));
         // with neither a base nor an activated index, the baseline stays unresolved and no
         // base is stored (a device change discards the learned base first)
-        on_reload_ok(&st, &ctx, &mut calib, &dev1);
+        on_reload_ok(&st, &ctx, &mut calib, &dev1, "g502-hero");
         assert_eq!(calib.base, None, "the device change discarded the base");
-        on_reload_ok(&st, &ctx, &mut calib, &dev0);
+        on_reload_ok(&st, &ctx, &mut calib, &dev0, "g502-hero");
         update(&st, &ctx, |s| s.mouse = Dev::Ok(m.clone()));
         on_rebaselined(&st, &ctx, &mut calib, None);
         assert_eq!(calib.base, None);
@@ -3737,6 +4300,63 @@ mod tests {
     }
 
     #[test]
+    fn mute_queued_behind_gain_stays_pending_until_amixer_accepts_it() {
+        let live = std::cell::Cell::new(true);
+        let poll = || Some(Mic {
+            card: "Yeti".into(), monitor: None, speaker: None,
+            gain: Some(audio::Level { value: 60, max: 100, on: live.get() }),
+        });
+        let st = Arc::new(Mutex::new(State {
+            mic: Dev::Ok(poll().unwrap()), mic_mute_pending: Some(false), mic_mute_seq: 1,
+            ..Default::default()
+        }));
+        let (tx, rx) = channel();
+        for (seq, value) in [(0, "60"), (1, "nocap")] {
+            tx.send(MicCmd { card: "Yeti".into(), control: "Mic", direction: "capture", value: value.into(), seq }).unwrap();
+        }
+        drop(tx);
+        mic_with(st.clone(), Context::default(), &rx, poll, |_, cmd| {
+            let s = lock_state(&st);
+            let on = s.mic.ok().unwrap().gain.as_ref().unwrap().on;
+            assert!(on);
+            assert_eq!(crate::mic_status(on, s.mic_mute_pending), "Muting…");
+            if cmd.value == "nocap" {
+                live.set(false);
+            }
+            Ok(())
+        });
+        let s = lock_state(&st);
+        let on = s.mic.ok().unwrap().gain.as_ref().unwrap().on;
+        assert_eq!(crate::mic_status(on, s.mic_mute_pending), "Muted");
+    }
+
+    #[test]
+    fn queued_mute_does_not_follow_a_replacement_card() {
+        let mic = |card: &str| Mic {
+            card: card.into(), monitor: None, speaker: None,
+            gain: Some(audio::Level { value: 60, max: 100, on: true }),
+        };
+        let st: Shared = Arc::new(Mutex::new(State {
+            mic: Dev::Ok(mic("Yeti")), mic_mute_pending: Some(false), mic_mute_seq: 1,
+            ..Default::default()
+        }));
+        let (tx, rx) = channel();
+        let mute = MicCmd { card: "Yeti".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        tx.send(mute).unwrap();
+        drop(tx);
+        let writes = std::cell::RefCell::new(Vec::new());
+        mic_with(st.clone(), Context::default(), &rx, || Some(mic("Yeti_1")), |card, _| {
+            writes.borrow_mut().push(card.to_string());
+            Ok(())
+        });
+        assert!(writes.borrow().is_empty(), "sent mute to {:?}", writes.borrow());
+        let s = lock_state(&st);
+        assert!(s.mic.ok().unwrap().gain.as_ref().unwrap().on);
+        assert_eq!(s.mic_mute_pending, None);
+        assert!(s.toast.as_ref().unwrap().error);
+    }
+
+    #[test]
     fn mic_mute_sticks_only_when_amixer_takes_it() {
         let mut st = State {
             mic: Dev::Ok(Mic {
@@ -3748,16 +4368,113 @@ mod tests {
             ..Default::default()
         };
         // refused mute: the switch stays where the mic has it
-        let mute = MicCmd { control: "Mic", direction: "capture", value: "nocap".into() };
+        let mute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused mute must not flip the switch");
         // accepted mute: now it flips
         mic_done(&mut st, &Ok(()), &mute);
         assert!(!st.mic.ok().unwrap().gain.as_ref().unwrap().on);
         // and back the other way
-        let unmute = MicCmd { control: "Mic", direction: "capture", value: "cap".into() };
+        let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 0 };
         mic_done(&mut st, &Ok(()), &unmute);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
+        st.mic_mute_pending = Some(false);
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "a refused mute must stay live");
+        assert_eq!(st.mic_mute_pending, None);
+    }
+
+    #[test]
+    fn two_failed_mute_clicks_go_back_to_what_amixer_confirmed() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: true }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            ..Default::default()
+        };
+        // live, then mute, then unmute, both writes fail: `!want` of the last click
+        // would show Muted while the mic is still live
+        st.mic_mute_seq = 2;
+        st.mic_mute_pending = Some(true);
+        let mute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mute);
+        assert_eq!(st.mic_mute_pending, Some(true), "the newer click must stay pending");
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &unmute);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on, "both writes failed: stay at the last confirmed Live");
+        assert_eq!(st.mic_mute_pending, None);
+
+        // first click taken, second refused: hardware is muted, so show Muted
+        st.mic_mute_seq = 4;
+        st.mic_mute_pending = Some(true);
+        let mute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 3 };
+        let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 4 };
+        mic_done(&mut st, &Ok(()), &mute);
+        mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &unmute);
+        assert!(!st.mic.ok().unwrap().gain.as_ref().unwrap().on, "the accepted mute is what amixer confirmed");
+    }
+
+    #[test]
+    fn a_mute_timeout_does_not_restore_the_old_confirmed_state() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: false }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            mic_mute_seq: 1,
+            mic_mute_pending: Some(true),
+            ..Default::default()
+        };
+        let unmute = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 1 };
+        let timeout = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)).context("amixer");
+        mic_done(&mut st, &Err(timeout), &unmute);
+        assert!(st.mic.ok().unwrap().gain.is_none(), "a timed-out switch is unknown until the next poll");
+        assert_eq!(st.mic_mute_pending, None);
+    }
+
+    #[test]
+    fn an_older_mute_command_does_not_clear_a_newer_pending_click() {
+        let mut st = State {
+            mic: Dev::Ok(Mic {
+                card: "2".into(),
+                monitor: Some(audio::Level { value: 0, max: 100, on: true }),
+                gain: Some(audio::Level { value: 60, max: 100, on: true }),
+                speaker: Some(audio::Level { value: 10, max: 100, on: true }),
+            }),
+            mic_mute_seq: 2,
+            mic_mute_pending: Some(true),
+            ..Default::default()
+        };
+        let older = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        mic_done(&mut st, &Ok(()), &older);
+        assert_eq!(st.mic_mute_pending, Some(true), "the newer click must stay pending");
+        let on = st.mic.ok().unwrap().gain.as_ref().unwrap().on;
+        assert!(!on, "amixer accepted the older mute");
+        assert_eq!(crate::mic_status(on, st.mic_mute_pending), "Unmuting…");
+        let newer = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "cap".into(), seq: 2 };
+        mic_done(&mut st, &Ok(()), &newer);
+        assert_eq!(st.mic_mute_pending, None);
+        assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().on);
+    }
+
+    #[test]
+    fn a_dropped_mute_does_not_stick_after_the_yeti_is_gone() {
+        let mut st = State {
+            mic_mute_seq: 2,
+            mic_mute_pending: Some(false),
+            ..Default::default()
+        };
+        let older = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 1 };
+        finish_mic_cmd(&mut st, &older);
+        assert_eq!(st.mic_mute_pending, Some(false), "an older dropped click must not clear a newer pending one");
+        let newest = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "nocap".into(), seq: 2 };
+        finish_mic_cmd(&mut st, &newest);
+        assert_eq!(st.mic_mute_pending, None, "the dropped latest click must not keep overriding later polls");
     }
 
     #[test]
@@ -3772,19 +4489,19 @@ mod tests {
             ..Default::default()
         };
         // refused gain: the slider keeps what the mic still runs at
-        let gain = MicCmd { control: "Mic", direction: "capture", value: "80".into() };
+        let gain = MicCmd { card: "2".into(), control: "Mic", direction: "capture", value: "80".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &gain);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 60, "a refused gain must not move the slider");
         // accepted gain: now it moves
         mic_done(&mut st, &Ok(()), &gain);
         assert!(st.mic.ok().unwrap().gain.as_ref().unwrap().value == 80);
         // monitor and headphone jack volume: same rule
-        let mon = MicCmd { control: "Mic", direction: "playback", value: "40".into() };
+        let mon = MicCmd { card: "2".into(), control: "Mic", direction: "playback", value: "40".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &mon);
         assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 0);
         mic_done(&mut st, &Ok(()), &mon);
         assert!(st.mic.ok().unwrap().monitor.as_ref().unwrap().value == 40);
-        let spk = MicCmd { control: "Speaker", direction: "playback", value: "25".into() };
+        let spk = MicCmd { card: "2".into(), control: "Speaker", direction: "playback", value: "25".into(), seq: 0 };
         mic_done(&mut st, &Err(anyhow::anyhow!("no such control")), &spk);
         assert!(st.mic.ok().unwrap().speaker.as_ref().unwrap().value == 10);
         mic_done(&mut st, &Ok(()), &spk);
@@ -3852,7 +4569,7 @@ mod tests {
             if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
                 panic!("first run dies");
             }
-            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: Some(1) }));
             let _ = rx.recv(); // stay until the test drops the sender
         }
         fn reset(s: &mut State) {
@@ -3900,7 +4617,7 @@ mod tests {
             if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
                 update(&st, &ctx, |_| panic!("boom while holding the lock"));
             }
-            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: 1 }));
+            update(&st, &ctx, |s| s.cooler = Dev::Ok(Cooler { name: "back", brightness: Some(1) }));
             let _ = rx.recv(); // stay until the test drops the sender
         }
         fn reset(s: &mut State) {
@@ -3941,16 +4658,27 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_headset_name_does_not_make_saved_settings_portable() {
+        let map = serde_json::from_str(r#"{"theme":"Nord","headset_name":5,"sidetone":120,"idle_minutes":0}"#).unwrap();
+        let (settings, dropped) = Settings::parse_fields(map);
+        assert!(dropped);
+        assert_eq!(settings.theme, "Nord");
+        assert!(reapply_list(&State::new(settings)).is_empty());
+    }
+
+    #[test]
     fn every_field_wrong_means_defaults_and_a_bad_copy() {
         let dir = std::env::temp_dir().join(format!("rig-hub-test-fields-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
-        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","sidetone":-1,"idle_minutes":"x","eq_on":1,"eq_preset":5,"eq_custom":5,"eq_apps":5,"tray_rows":5,"lights":5}"#;
+        let bad = r#"{"theme":5,"close_to_tray":1,"notify_dpi":1,"notify_battery":1,"lcd_image":5,"lcd_angle":"x","headset_name":5,"other_headsets":1,"sidetone":-1,"idle_minutes":"x","eq_on":1,"eq_preset":5,"eq_custom":5,"eq_apps":5,"tray_rows":5,"lights":5}"#;
         std::fs::write(&p, bad).unwrap();
         let s = Settings::load_from(&p);
         assert!(s == Settings::default(), "no good field is left, so all defaults");
         // this file names every field; a new Settings field must also join load_from's field! list
-        assert_eq!(serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len(), if cfg!(target_os = "linux") { 14 } else { 13 });
+        let fields = serde_json::to_value(Settings::default()).unwrap();
+        let broken: serde_json::Value = serde_json::from_str(bad).unwrap();
+        assert!(fields.as_object().unwrap().keys().all(|key| broken.get(key).is_some()));
         assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), bad);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -694,16 +694,18 @@ fn request_msg(feature: u8, func: u8, params: &[u8]) -> Result<[u8; 7]> {
     Ok(msg)
 }
 
-/// Is report `r` the answer to our request `func` on `feature`? None: someone else's report, keep
-/// reading. Every program gets every answer, also another Rig Hub's.
+/// Is report `r` the answer to our request on `feature` / `func`? None: someone else's report, keep reading.
 /// An error report shifts everything one byte: [id, device, 0x8F|0xFF, feature, function|swid, code].
+/// The function nibble must match too: profile (0x04) and stage (0x0B) share the feature and SWID,
+/// so a late reply to the previous GET must not be taken as the current one.
 fn reply(r: &[u8], feature: u8, func: u8) -> Option<std::result::Result<(), u8>> {
     if r.len() < 5 || !matches!(r[0], 0x10 | 0x11) || r[1] != 0xFF {
         return None;
     }
+    let ours = (func << 4) | SWID;
     match r[2] {
-        0x8F | 0xFF => (r.len() >= 6 && r[3] == feature && r[4] == func << 4 | SWID).then(|| Err(r[5])),
-        f => (f == feature && r[3] == func << 4 | SWID).then_some(Ok(())),
+        0x8F | 0xFF => (r.len() >= 6 && r[3] == feature && r[4] == ours).then(|| Err(r[5])),
+        f => (f == feature && r[3] == ours).then_some(Ok(())),
     }
 }
 
@@ -927,8 +929,10 @@ mod tests {
         assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xBA], 0x0E, 0x0B), None);
         // an error reply on our feature but another app's software id
         assert_eq!(reply(&[0x11, 0xFF, 0xFF, 0x0E, 0xB1, 0x02, 0], 0x0E, 0x0B), None);
-        // a 5-byte HID++ 1.0 reply (short report) still matches on feature + swid
+        // a 5-byte HID++ 1.0 reply (short report) still matches on feature + function + swid
         assert_eq!(reply(&[0x10, 0xFF, 0x0E, 0xBA, 0x02], 0x0E, 0x0B), Some(Ok(())));
+        // a late reply to getCurrentProfile (func 0x04) must not answer getCurrentDpiIndex (0x0B)
+        assert_eq!(reply(&[0x11, 0xFF, 0x0E, 0x4A, 0x01, 0, 0], 0x0E, 0x0B), None);
     }
 
     #[test]
@@ -1254,8 +1258,8 @@ mod prop_tests {
 
     proptest! {
         #[test]
-        fn reply_never_panics_on_any_report_bytes(r in proptest::collection::vec(any::<u8>(), 0..40), feature in any::<u8>()) {
-            let _ = reply(&r, feature, 0x0B);
+        fn reply_never_panics_on_any_report_bytes(r in proptest::collection::vec(any::<u8>(), 0..40), feature in any::<u8>(), func in any::<u8>()) {
+            let _ = reply(&r, feature, func);
         }
 
         #[test]

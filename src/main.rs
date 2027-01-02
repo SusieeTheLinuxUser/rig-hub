@@ -511,7 +511,9 @@ fn status_path() -> Option<PathBuf> {
 
 fn status_json(st: &State, rows: &[(String, String)]) -> String {
     let panel = match st.headset.ok().map(|h| &h.battery) {
-        Some(audio::Battery::Level(p) | audio::Battery::Charging(Some(p))) => format!("{p}%"),
+        Some(audio::Battery::Level(p)) => format!("{p}%"),
+        Some(audio::Battery::Charging(Some(p))) => format!("{p}% ⚡"),
+        Some(audio::Battery::Charging(None)) => "charging ⚡".into(),
         Some(audio::Battery::Unknown) => "unknown".to_string(),
         _ => String::new(),
     };
@@ -729,6 +731,15 @@ fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, hint: &str) -> b
     changed
 }
 
+/// Scope both egui's number editor and our pending arrow/drag value to
+/// the device and control. A replacement can appear in the very next frame.
+fn device_slider(
+    ui: &mut Ui, device: &str, control: &str, current: u32,
+    range: std::ops::RangeInclusive<u32>, fmt: impl Fn(u32) -> String,
+) -> Option<u32> {
+    ui.push_id((device, control), |ui| live_slider(ui, control, current, range, fmt)).inner
+}
+
 /// Slider that only reports a value when the user lets go, so devices
 /// aren't spammed with every intermediate value while dragging. Clamping is
 /// left to edits only, so an out-of-range current value (e.g. from a hand-
@@ -745,12 +756,21 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
     // a stored edit outside the range (the device changed meanwhile) is stale: drop it, so it
     // can never index past a shorter DPI list or be sent to the new device
     let stored = ui.data(|d| d.get_temp::<u32>(id));
-    if stored.is_some_and(|x| !range.contains(&x)) {
+    let due_now = ui.data(|d| d.get_temp::<f64>(due_id));
+    let seen_id = id.with("seen");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let last_frame = ui.data(|d| d.get_temp::<u64>(seen_id));
+    // a slow frame is still this slider: keep the pending edit.
+    // drop it only when this slider skipped a frame (page, mouse, or profile gone)
+    let skipped = last_frame.is_some_and(|f| frame > f + 1);
+    if stored.is_some_and(|x| !range.contains(&x)) || (due_now.is_some() && skipped) {
         ui.data_mut(|d| {
             d.remove::<u32>(id);
             d.remove::<f64>(due_id);
         });
     }
+    ui.data_mut(|d| d.insert_temp(seen_id, frame));
+    let stored = ui.data(|d| d.get_temp::<u32>(id));
     let mut v = stored.filter(|x| range.contains(x)).unwrap_or(current);
     let before = v;
     let r = ui.add(
@@ -773,6 +793,15 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
         });
         return Some(v);
     }
+    if r.changed() && !r.dragged() && !held {
+        // typed Enter / leaving the box: send now. A page change would otherwise
+        // drop the 0.4 s settle because the slider is no longer drawn.
+        ui.data_mut(|d| {
+            d.remove::<u32>(id);
+            d.remove::<f64>(due_id);
+        });
+        return Some(v);
+    }
     if r.changed() && !r.dragged() {
         ui.data_mut(|d| {
             d.insert_temp(id, v);
@@ -789,11 +818,34 @@ fn live_slider(ui: &mut Ui, id: &str, current: u32, range: std::ops::RangeInclus
         ui.data_mut(|d| d.remove::<u32>(id));
         ui.ctx().request_repaint();
     }
+    // last frame of this page: send a pending arrow edit now. A device or profile
+    // change skips this slider's frames, so the pending edit is dropped.
+    if slider_flush(ui)
+        && let Some(pending) = ui.data(|d| d.get_temp::<u32>(id)).filter(|x| range.contains(x))
+    {
+        ui.data_mut(|d| {
+            d.remove::<u32>(id);
+            d.remove::<f64>(due_id);
+        });
+        return Some(pending);
+    }
     if ui.data(|d| d.get_temp::<f64>(due_id)).is_some() {
         // keep frames coming while a keyboard edit is pending, so it settles without new input
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
     None
+}
+
+fn slider_flush_id() -> egui::Id {
+    egui::Id::unique("live_slider_flush")
+}
+
+fn slider_flush(ui: &Ui) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(slider_flush_id())).unwrap_or(false)
+}
+
+fn set_slider_flush(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(slider_flush_id(), on));
 }
 
 /// The first number in a label or in typed text, e.g. 1600 in "1600 DPI". A comma counts as
@@ -958,6 +1010,15 @@ fn temp_color(p: &Palette, t: f32, warm: f32, hot: f32) -> Color32 {
     if t >= hot { p.bad } else if t >= warm { p.warn } else { p.good }
 }
 
+fn mic_status(live: bool, pending: Option<bool>) -> &'static str {
+    match pending {
+        Some(false) => "Muting…",
+        Some(true) => "Unmuting…",
+        None if live => "Live",
+        None => "Muted",
+    }
+}
+
 /// (big value, small note, level) for a headset battery reading.
 /// "Mic muted" when the HS80 boom read is known-up. Unmuted and unknown stay blank.
 fn mic_muted_label(ui: &mut Ui, p: &Palette, muted: Option<bool>) {
@@ -999,11 +1060,28 @@ enum Page {
     Settings,
 }
 
+enum Destination {
+    Page(Page),
+    #[cfg(target_os = "linux")]
+    Firmware,
+}
+
+#[cfg(target_os = "linux")]
+fn firmware_shortcut(ui: &mut Ui, version: &str, pending: &mut Option<Destination>) -> egui::Response {
+    let r = ui.small_button(format!("⬆  Keyboard firmware {version}")).on_hover_text("Shows what it is and how to update");
+    if r.clicked() {
+        *pending = Some(Destination::Firmware);
+    }
+    r
+}
+
 struct App {
     st: Shared,
     w: Workers,
     repaint: workers::Context,
     page: Page,
+    /// applied after the current page is drawn, so a slider can commit on lost focus
+    pending_page: Option<Destination>,
     saved: Settings,
     /// a settings save already failed and the user has been told; stay quiet until one works again
     save_failed: bool,
@@ -1072,6 +1150,7 @@ impl App {
             w,
             repaint,
             page,
+            pending_page: None,
             theme: settings.theme.clone(),
             saved: settings,
             save_failed: false,
@@ -1353,6 +1432,10 @@ impl eframe::App for App {
             t.refresh(&st);
         }
         drop(st);
+        // Windows/macOS minimize to the tray, so ui() never runs and settings would sit
+        // unsaved until the window is shown again
+        #[cfg(not(target_os = "linux"))]
+        save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
         // on Linux the window really closes and main() keeps the tray going
         #[cfg(not(target_os = "linux"))]
         if ctx.input(|i| i.viewport().close_requested()) && self.closes_to_tray() {
@@ -1407,6 +1490,10 @@ impl eframe::App for App {
             .frame(Frame::new().fill(p.surface).inner_margin(14).stroke(Stroke::new(1.0, p.border)))
             .show(ui, |ui| self.nav(ui, &p, &st));
 
+        // nav click keeps this page for one more frame so sliders can commit; flush
+        // pending arrow edits on that frame, before the page is gone
+        set_slider_flush(&ctx, self.pending_page.is_some());
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 24, bottom: 16 }))
             .show(ui, |ui| {
@@ -1449,6 +1536,24 @@ impl eframe::App for App {
             return;
         }
         save_settings_if_changed(&self.st, &mut self.saved, &mut self.save_failed, &Settings::save, &Settings::load_quiet_path);
+        set_slider_flush(&ctx, false);
+        if let Some(destination) = self.pending_page.take() {
+            self.page = match destination {
+                Destination::Page(page) => page,
+                #[cfg(target_os = "linux")]
+                Destination::Firmware => {
+                    // The old slider can be on another tab of Keyboard itself.
+                    self.keychron.show_firmware();
+                    Page::Keyboard
+                }
+            };
+            // The desktop has its own autostart page, so look again.
+            #[cfg(target_os = "linux")]
+            {
+                self.mouse.stop_recording();
+                self.autostart = None;
+            }
+        }
     }
 }
 
@@ -1467,7 +1572,15 @@ fn save_settings_if_changed(
 ) {
     let pending = {
         let s = lock_state(st);
-        (s.settings != *saved).then(|| s.settings.clone())
+        // A restart seeds reconnect writes from this file. Never turn a queued
+        // slider edit into a confirmed value just because a frame ended.
+        if s.settings == *saved && s.conf_sidetone == saved.sidetone && s.conf_idle == saved.idle_minutes {
+            return;
+        }
+        let mut settings = s.settings.clone();
+        settings.sidetone = s.conf_sidetone;
+        settings.idle_minutes = s.conf_idle;
+        (settings != *saved).then_some(settings)
     };
     let Some(settings) = pending else { return };
     // saved after releasing the State lock: the durable save waits on the disk.
@@ -1485,8 +1598,7 @@ fn save_settings_if_changed(
     }
     if save(&merged) {
         // External device edits stay on disk. They have not been applied to the hardware.
-        merged.sidetone = settings.sidetone;
-        merged.idle_minutes = settings.idle_minutes;
+        merged.copy_headsets(&settings);
         merged.lcd_angle = settings.lcd_angle;
         merged.lcd_image.clone_from(&settings.lcd_image);
         *saved = merged;
@@ -1500,7 +1612,7 @@ fn save_settings_if_changed(
     } else if !std::mem::replace(save_failed, true) {
         // first failure only: plain one-time notice, no spam while the disk stays broken;
         // saved stays behind so the retry happens once the disk works again
-        set_toast(&mut lock_state(st), "Settings couldn't be saved to disk. Is it full, or is ~/.config/rig-hub read-only?", true);
+        set_toast(&mut lock_state(st), "Settings couldn't be saved to disk. Is it full, or is the Rig Hub config folder read-only?", true);
     }
 }
 
@@ -1594,13 +1706,7 @@ impl App {
                 _ => false,
             };
             if nav_item(ui, p, icon, label, self.page == page, status, edited) {
-                self.page = page;
-                // the desktop has its own autostart page, so look again
-                #[cfg(target_os = "linux")]
-                {
-                    self.mouse.stop_recording();
-                    self.autostart = None;
-                }
+                self.pending_page = Some(Destination::Page(page));
             }
         }
 
@@ -1614,12 +1720,8 @@ impl App {
                 open_url(&format!("{REPO}/releases/latest"));
             }
             #[cfg(target_os = "linux")]
-            if let Some(v) = st.kc_firmware.as_ref().and_then(|f| f.newer())
-                && ui.small_button(format!("⬆  Keyboard firmware {v}")).on_hover_text("Shows what it is and how to update").clicked()
-            {
-                self.page = Page::Keyboard;
-                self.mouse.stop_recording();
-                self.keychron.show_firmware();
+            if let Some(v) = st.kc_firmware.as_ref().and_then(|f| f.newer()) {
+                firmware_shortcut(ui, &v, &mut self.pending_page);
             }
             if let Some(h) = st.headset.ok() {
                 let text = match h.battery {
@@ -1681,7 +1783,16 @@ impl App {
                     let profile = profile.map_or(String::new(), |i| format!("  ·  profile {}", i + 1));
                     ui.label(RichText::new(format!("{name}{profile}")).color(p.sub));
                 }
-                None => not_found(ui, mouse_looking, if cfg!(target_os = "linux") { "Needs ratbagd" } else { "Linux only for now" }),
+                None => {
+                    #[cfg(target_os = "linux")]
+                    let why = match &st.mouse {
+                        Dev::Missing(w) => w.as_str(),
+                        _ => "Needs ratbagd",
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let why = "Linux only for now";
+                    not_found(ui, mouse_looking, why)
+                }
             }) {
                 go = Some(Page::Mouse);
             }
@@ -1700,6 +1811,7 @@ impl App {
                     }
                 }
                 Dev::Loading => not_found(ui, true, ""),
+                Dev::Missing(why) => not_found(ui, false, why),
                 _ => not_found(ui, false, "No keyboard is plugged in"),
             }) {
                 go = Some(Page::Keyboard);
@@ -1720,7 +1832,13 @@ impl App {
                         ui.label(RichText::new(b.text()).color(p.sub));
                     }
                 }
-                None => not_found(ui, matches!(st.headset, Dev::Loading), "No headset is connected"),
+                None => {
+                    let why = match &st.headset {
+                        Dev::Missing(w) => w.as_str(),
+                        _ => "Needs HeadsetControl",
+                    };
+                    not_found(ui, matches!(st.headset, Dev::Loading), why)
+                }
             }) {
                 go = Some(Page::Headset);
             }
@@ -1730,7 +1848,8 @@ impl App {
             if device_card(&mut cols[i], p, "Microphone", dot(&st.mic, p), |ui| match &st.mic {
                 Dev::Ok(m) => match &m.gain {
                     Some(g) => {
-                        let (text, c) = if g.on { ("Live", p.good) } else { ("Muted", p.bad) };
+                        let text = mic_status(g.on, st.mic_mute_pending);
+                        let c = if st.mic_mute_pending.is_some() { p.accent } else if g.on { p.good } else { p.bad };
                         big_number(ui, p, text, "", c);
                         ui.label(RichText::new(format!("Gain {}%", percent(g.value, g.max))).color(p.sub));
                     }
@@ -1741,13 +1860,13 @@ impl App {
                     }
                 },
                 Dev::Loading => not_found(ui, true, ""),
-                Dev::Missing(_) => not_found(ui, false, "No Blue Yeti found"),
+                Dev::Missing(why) => not_found(ui, false, why),
             }) {
                 go = Some(Page::Mic);
             }
         });
         if let Some(page) = go {
-            self.page = page;
+            self.pending_page = Some(Destination::Page(page));
         }
     }
 
@@ -1765,7 +1884,7 @@ impl App {
         let s = st.liquid.clone();
         // unreadable readings are "–", not a fake 0.0° / 0 rpm / 0%
         let dash = || "–".to_string();
-        let no_driver = "kernel driver not loaded";
+        let no_driver = if cfg!(target_os = "linux") { "kernel driver not loaded" } else { "temperatures are Linux only" };
         let liq = s.as_ref().and_then(|s| s.liquid_c);
         let duty = |pct: Option<f32>, rpm: Option<u32>| match (&s, pct) {
             (None, _) => (None, dash(), no_driver.to_string()),
@@ -1830,9 +1949,16 @@ impl App {
                     ui.add_space(8.0);
 
                     ui.label(RichText::new("Brightness").color(p.sub));
-                    if let Some(v) = live_slider(ui, "brightness", c.brightness as u32, 0..=100, |v| format!("{v}%")) {
-                        // the worker moves the slider once the cooler has taken the value
-                        let _ = self.w.cooler.send(CoolerCmd::Brightness(v as u8));
+                    match c.brightness {
+                        Some(b) => {
+                            if let Some(v) = device_slider(ui, c.name, "brightness", b as u32, 0..=100, |v| format!("{v}%")) {
+                                // the worker moves the slider once the cooler has taken the value
+                                let _ = self.w.cooler.send(CoolerCmd::Brightness(v as u8));
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("–").color(p.sub));
+                        }
                     }
                     ui.add_space(8.0);
 
@@ -1933,6 +2059,10 @@ impl App {
         let Some(path) = path else {
             return;
         };
+        if path.to_str().is_none() {
+            set_toast(&mut lock_state(&self.st), "That file name isn't valid text, so settings couldn't store it.", true);
+            return;
+        }
         // picking a file (even the same one again) always reloads the preview
         self.preview_base = None;
         self.preview = None;
@@ -2161,6 +2291,11 @@ fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, selected: bool, s
 
 // ---------------------------------------------------------------- mouse
 
+#[cfg(target_os = "linux")]
+fn capture_target(model: &str, path: &str, profile: u32, button: u32) -> egui::Id {
+    egui::Id::unique((model, path, profile, button))
+}
+
 /// One profile pill in the picker. Clicking the already-shown profile still counts:
 /// after a HID++ hardware switch, re-activating the shown profile is how ratbagd is
 /// made to agree with it.
@@ -2388,8 +2523,8 @@ impl App {
 
         #[cfg(target_os = "linux")]
         {
-            if let Some(s) = st.sound.clone() {
-                self.headset_sound(ui, p, &s);
+            if let Some(s) = st.sound.as_ref().filter(|s| s.usb == h.usb && (s.usb.is_some() || h.bluetooth)) {
+                self.headset_sound(ui, p, s);
             }
             if let Some(live) = h.live {
                 self.g535_settings(ui, p, live);
@@ -2404,26 +2539,26 @@ impl App {
             card(ui, p, "Sidetone", |ui| {
                 ui.label(RichText::new("Hear your own voice in the headset while you talk.").color(p.sub));
                 // None (never set) shows the headset's own default; setting it records Some(v)
-                let cur = s.sidetone.unwrap_or(workers::DEFAULT_SIDETONE);
-                if let Some(v) = live_slider(ui, "sidetone", cur, 0..=128, |v| if v == 0 { "off".into() } else { format!("{}%", v * 100 / 128) }) {
+                let cur = (if h.is_g535() { st.g535_fallback.sidetone } else { s.sidetone }).unwrap_or(workers::DEFAULT_SIDETONE);
+                if let Some(v) = device_slider(ui, &h.id(), "sidetone", cur, 0..=128, |v| if v == 0 { "off".into() } else { format!("{}%", v * 100 / 128) }) {
                     // the worker reverts to the last confirmed value if the headset rejects
                     // it — but only while this is still the newest edit (the seq)
                     st.sidetone_seq += 1;
                     let seq = st.sidetone_seq;
-                    s.sidetone = Some(v);
-                    let _ = self.w.headset.send(HeadsetCmd::Sidetone(seq, v));
+                    if !h.is_g535() { s.sidetone = Some(v); }
+                    let _ = self.w.headset.send(HeadsetCmd::Sidetone(h.id(), seq, v));
                 }
             });
         }
         if h.inactive_time {
             card(ui, p, "Auto power-off", |ui| {
                 ui.label(RichText::new("Turn the headset off after this long without sound.").color(p.sub));
-                let cur = s.idle_minutes.unwrap_or(workers::DEFAULT_IDLE_MINUTES);
-                if let Some(v) = live_slider(ui, "idle", cur, 0..=90, |v| if v == 0 { "never".into() } else { format!("{v} min") }) {
+                let cur = (if h.is_g535() { st.g535_fallback.idle_minutes } else { s.idle_minutes }).unwrap_or(workers::DEFAULT_IDLE_MINUTES);
+                if let Some(v) = device_slider(ui, &h.id(), "idle", cur, 0..=90, |v| if v == 0 { "never".into() } else { format!("{v} min") }) {
                     st.idle_seq += 1;
                     let seq = st.idle_seq;
-                    s.idle_minutes = Some(v);
-                    let _ = self.w.headset.send(HeadsetCmd::Idle(seq, v));
+                    if !h.is_g535() { s.idle_minutes = Some(v); }
+                    let _ = self.w.headset.send(HeadsetCmd::Idle(h.id(), seq, v));
                 }
             });
         }
@@ -2433,10 +2568,14 @@ impl App {
     /// volume keys move them too.
     #[cfg(target_os = "linux")]
     fn headset_sound(&self, ui: &mut Ui, p: &Palette, s: &sound::Sound) {
-        let send = |cmd| _ = self.w.sound.send((s.out.id.clone(), cmd));
+        let send = |cmd: sound::Cmd| {
+            if let Some(target) = cmd.target(s) {
+                let _ = self.w.sound.send((target.to_owned(), cmd));
+            }
+        };
         let percent = |v: u32| format!("{v}%");
         card(ui, p, "Volume", |ui| {
-            if let Some(v) = live_slider(ui, &format!("volume-{}", s.out.id), s.out.percent, 0..=100, percent) {
+            if let Some(v) = device_slider(ui, &s.out.id, "volume", s.out.percent, 0..=100, percent) {
                 send(sound::Cmd::Volume(v));
             }
             let mut on = !s.out.muted;
@@ -2447,7 +2586,7 @@ impl App {
         if let Some(m) = &s.mic {
             card(ui, p, "Headset microphone", |ui| {
                 ui.label(RichText::new("How loud you are to others.").color(p.sub));
-                if let Some(v) = live_slider(ui, &format!("mic-{}", m.id), m.percent, 0..=100, percent) {
+                if let Some(v) = device_slider(ui, &m.id, "mic", m.percent, 0..=100, percent) {
                     send(sound::Cmd::MicVolume(v));
                 }
                 let mut on = !m.muted;
@@ -2460,7 +2599,7 @@ impl App {
             card(ui, p, "Bluetooth sound quality", |ui| {
                 ui.label(RichText::new("The music modes sound best. The call modes add the microphone but sound worse. If the sound stutters, try AAC or SBC.").color(p.sub));
                 let now = c.profiles.iter().find(|(id, _)| *id == c.active).map_or(c.active.as_str(), |(_, l)| l);
-                egui::ComboBox::from_id_salt("codec").selected_text(now).width(240.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(("codec", &c.id)).selected_text(now).width(240.0).show_ui(ui, |ui| {
                     for (id, label) in &c.profiles {
                         if ui.selectable_label(*id == c.active, label).clicked() {
                             send(sound::Cmd::Profile(id.clone()));
@@ -2625,25 +2764,46 @@ impl App {
         };
         header(ui, p, "Microphone", "Blue Yeti");
         let send = |control, direction, value: String| {
-            let _ = self.w.mic.send(MicCmd { control, direction, value });
+            let _ = self.w.mic.send(MicCmd { card: m.card.clone(), control, direction, value, seq: 0 });
         };
 
+        if m.gain.is_none() && m.monitor.is_none() && m.speaker.is_none() {
+            missing(ui, p, "Mixer controls couldn't be read", "The Yeti is plugged in, but amixer did not answer. Install alsa-utils.", &[]);
+        }
+
         if let Some(g) = &mut m.gain {
-            let live = g.on;
-            let (text, fill) = if live { ("🎤  Live", p.good) } else { ("🔇  Muted", p.bad) };
+            let pending = st.mic_mute_pending;
+            let text = mic_status(g.on, pending);
+            let (icon, fill) = if pending.is_some() { ("🎤", p.accent) } else if g.on { ("🎤", p.good) } else { ("🔇", p.bad) };
+            let text = format!("{icon}  {text}");
             let btn = egui::Button::new(RichText::new(text).font(bold(18.0)).color(theme::on(fill)))
                 .fill(fill)
                 .corner_radius(14)
                 .min_size(vec2(200.0, 56.0));
             if ui.add(btn).on_hover_text("Same as the mute button on the mic").clicked() {
-                // the worker flips the switch once amixer has taken it
-                send("Mic", "capture", if live { "nocap" } else { "cap" }.into());
+                // A second click reverses the request, even before amixer responds.
+                let want = !pending.unwrap_or(g.on);
+                st.mic_mute_seq += 1;
+                let seq = st.mic_mute_seq;
+                if self.w.mic.send(MicCmd {
+                    card: m.card.clone(),
+                    control: "Mic",
+                    direction: "capture",
+                    value: if want { "cap" } else { "nocap" }.into(),
+                    seq,
+                }).is_ok() {
+                    st.mic_mute_pending = Some(want);
+                } else {
+                    st.mic_mute_pending = None;
+                    set_toast(st, "Mic command could not be sent.", true);
+                    return;
+                }
             }
             ui.add_space(6.0);
             card(ui, p, "Input gain", |ui| {
                 ui.label(RichText::new("How loud you are to others.").color(p.sub));
                 let max = g.max;
-                if let Some(v) = live_slider(ui, "gain", g.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
+                if let Some(v) = device_slider(ui, &m.card, "gain", g.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
                     // the worker moves the slider once amixer has taken the value
                     send("Mic", "capture", v.to_string());
                 }
@@ -2653,7 +2813,7 @@ impl App {
             card(ui, p, "Monitoring", |ui| {
                 ui.label(RichText::new("Hear yourself through the headphone jack on the mic.").color(p.sub));
                 let max = l.max;
-                if let Some(v) = live_slider(ui, "monitor", l.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
+                if let Some(v) = device_slider(ui, &m.card, "monitor", l.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
                     // the worker moves the slider once amixer has taken the value
                     send("Mic", "playback", v.to_string());
                 }
@@ -2662,7 +2822,7 @@ impl App {
         if let Some(l) = &mut m.speaker {
             card(ui, p, "Headphone jack volume", |ui| {
                 let max = l.max;
-                if let Some(v) = live_slider(ui, "speaker", l.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
+                if let Some(v) = device_slider(ui, &m.card, "speaker", l.value, 0..=max, move |v| format!("{}%", percent(v, max))) {
                     // the worker moves the slider once amixer has taken the value
                     send("Speaker", "playback", v.to_string());
                 }
@@ -3170,7 +3330,7 @@ mod tests {
     #[test]
     fn the_picker_waits_for_an_upload_but_never_rearms_without_a_cooler() {
         use super::PickAction::*;
-        let cooler = || super::Dev::Ok(super::workers::Cooler { name: "Kraken", brightness: 100 });
+        let cooler = || super::Dev::Ok(super::workers::Cooler { name: "Kraken", brightness: Some(100) });
         // cooler connected + upload queued: re-arm (open the dialog once it finishes)
         assert_eq!(super::pick_action(&super::State { lcd_pending: true, cooler: cooler(), ..Default::default() }), Wait);
         // cooler gone: drop the request — even if an upload is somehow still pending, the
@@ -3226,13 +3386,32 @@ mod save_tests {
 
     #[test]
     fn worker_rollback_during_write_reaches_the_next_save() {
-        let st: Shared = Arc::new(Mutex::new(State::default()));
         let mut saved = Settings { sidetone: Some(64), ..Default::default() };
+        let st: Shared = Arc::new(Mutex::new(State::new(saved.clone())));
         let mut failed = false;
         lock_state(&st).settings.sidetone = Some(100);
+        lock_state(&st).settings.theme = "Nord".into();
+        save_settings_if_changed(&st, &mut saved, &mut failed, &|s| {
+            // The theme save must never persist the still-pending 100.
+            assert_eq!(s.sidetone, Some(64));
+            lock_state(&st).settings.sidetone = Some(64);
+            true
+        }, &|| None);
+        assert_eq!(saved.theme, "Nord");
+        assert_eq!(lock_state(&st).settings, saved);
+        save_settings_if_changed(&st, &mut saved, &mut failed, &|_| panic!("rollback was already saved"), &|| None);
+    }
+
+    #[test]
+    fn worker_confirmation_during_write_reaches_the_next_save() {
+        let st: Shared = Arc::new(Mutex::new(State::new(Settings { sidetone: Some(100), ..Default::default() })));
+        let mut saved = Settings { sidetone: Some(64), ..Default::default() };
+        let mut failed = false;
         save_settings_if_changed(&st, &mut saved, &mut failed, &|s| {
             assert_eq!(s.sidetone, Some(100));
-            lock_state(&st).settings.sidetone = Some(64);
+            let mut s = lock_state(&st);
+            s.settings.sidetone = Some(64);
+            s.conf_sidetone = Some(64);
             true
         }, &|| None);
 
@@ -3591,6 +3770,23 @@ mod status_tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_key_recording_cannot_move_to_another_mouse() {
+        let start = capture_target("usb:046d:c08b:0", "/mouse0/p0/b4", 0, 4);
+        assert_ne!(start, capture_target("usb:046d:c539:0", "/mouse0/p0/b4", 0, 4));
+        assert_ne!(start, capture_target("usb:046d:c08b:0", "/mouse1/p0/b4", 0, 4));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_key_recording_only_applies_to_the_profile_and_button_where_it_started() {
+        let start = capture_target("g502", "/button", 1, 4);
+        assert_eq!(start, capture_target("g502", "/button", 1, 4));
+        assert_ne!(start, capture_target("g502", "/button", 2, 4));
+        assert_ne!(start, capture_target("g502", "/button", 1, 5));
+    }
+
+    #[cfg(target_os = "linux")]
     fn run_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut f: impl FnMut(&mut egui::Ui)) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
@@ -3753,6 +3949,21 @@ mod status_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_typed_volume_cannot_follow_a_replacement_mic() {
+        let mut card = "Yeti";
+        let sent = type_into_slider("90", |ui| {
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                card = "Yeti_1";
+            }
+            let r = ui.scope(|ui| device_slider(ui, card, "speaker", 10, 0..=100, |v| format!("{v}%")));
+            (r.response.rect, r.inner)
+        });
+        assert_eq!(card, "Yeti_1");
+        assert!(sent.is_empty(), "sent {sent:?} to the replacement");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn typing_a_dpi_sets_that_dpi_not_the_list_position() {
         let steps: Vec<u32> = (1..=256).map(|n| n * 100).collect();
         let fmt = |n: u32| format!("{} DPI", steps[n as usize]);
@@ -3880,6 +4091,141 @@ mod status_tests {
         assert_eq!(shown.get(), 10);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_typed_dpi_does_not_follow_a_profile_switch() {
+        let ctx = egui::Context::default();
+        let profile = std::cell::Cell::new(0u32);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(raw, |ui| {
+                let p = profile.get();
+                // same layout as the mouse page: widget id scoped to mouse + profile + stage
+                let r = ui.push_id(("g502", p, 0usize), |ui| {
+                    live_slider(ui, &format!("dpi-g502-{p}-0"), if p == 0 { 3 } else { 15 }, 0..=31, |n| format!("{} DPI", (n + 1) * 100))
+                });
+                rect.set(r.response.rect);
+                if let Some(v) = r.inner {
+                    sent.borrow_mut().push((p, v));
+                }
+            });
+            full.textures_delta.clear();
+        };
+        frame(vec![], 0.1);
+        let pos = rect.get().right_center() - egui::vec2(12.0, 0.0);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(pos), button(true)], 0.05);
+        frame(vec![button(false)], 0.05);
+        for c in "2500".chars() {
+            frame(vec![egui::Event::Text(c.to_string())], 0.05);
+        }
+        // mouse profile button: the other profile's slider must not keep "2500"
+        profile.set(1);
+        frame(vec![], 0.1);
+        frame(vec![egui::Event::PointerMoved(egui::Pos2::new(10.0, 10.0)), button(true)], 0.05);
+        frame(vec![button(false)], 0.05);
+        frame(vec![], 0.1);
+        assert!(sent.borrow().is_empty(), "typed 2500 leaked onto the other profile: {:?}", sent.borrow());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_arrow_edit_is_sent_when_the_page_changes() {
+        let ctx = egui::Context::default();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let slider_id = std::cell::Cell::new(egui::Id::NULL);
+        let time = std::cell::Cell::new(0.0);
+        let frame = |flush: bool, id: &str, dt: f64| {
+            time.set(time.get() + dt);
+            set_slider_flush(&ctx, flush);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                time: Some(time.get()),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(raw, |ui| {
+                ui.scope(|ui| {
+                    slider_id.set(ui.scope_id().with(id));
+                    if let Some(v) = live_slider(ui, id, 10, 0..=100, |v| v.to_string()) {
+                        sent.borrow_mut().push(v);
+                    }
+                });
+            });
+            full.textures_delta.clear();
+            set_slider_flush(&ctx, false);
+        };
+        frame(false, "dpi-g502-0-0", 0.1);
+        // arrow keys store the new value and a 0.4 s settle; leaving the page used to
+        // drop that pending edit because the slider was no longer drawn
+        let id = slider_id.get();
+        let due = time.get() + 0.4;
+        ctx.data_mut(|d| {
+            d.insert_temp(id, 11u32);
+            d.insert_temp(id.with("due"), due);
+        });
+        frame(false, "dpi-g502-0-0", 0.05);
+        assert!(sent.borrow().is_empty(), "the arrow edit is still inside the 0.4 s settle: {:?}", sent.borrow());
+        frame(true, "dpi-g502-0-0", 0.05);
+        assert_eq!(*sent.borrow(), vec![11], "page change must send the pending arrow value");
+
+        sent.borrow_mut().clear();
+        frame(false, "dpi-g502-0-0", 0.1);
+        let id = slider_id.get();
+        let due = time.get() + 0.4;
+        ctx.data_mut(|d| {
+            d.insert_temp(id, 12u32);
+            d.insert_temp(id.with("due"), due);
+        });
+        // profile changed: different id, so the pending edit is dropped
+        frame(true, "dpi-g502-1-0", 0.05);
+        assert!(sent.borrow().is_empty(), "a profile change must drop the pending arrow edit: {:?}", sent.borrow());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slow_frame_does_not_drop_a_pending_arrow_edit() {
+        let ctx = egui::Context::default();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let slider_id = std::cell::Cell::new(egui::Id::NULL);
+        let time = std::cell::Cell::new(0.0);
+        let frame = |id: &str, dt: f64| {
+            time.set(time.get() + dt);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                time: Some(time.get()),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(raw, |ui| {
+                ui.scope(|ui| {
+                    slider_id.set(ui.scope_id().with(id));
+                    if let Some(v) = live_slider(ui, id, 10, 0..=100, |v| v.to_string()) {
+                        sent.borrow_mut().push(v);
+                    }
+                });
+            });
+            full.textures_delta.clear();
+        };
+        frame("dpi-g502-0-0", 0.1);
+        let id = slider_id.get();
+        let due = time.get() + 0.4;
+        ctx.data_mut(|d| {
+            d.insert_temp(id, 11u32);
+            d.insert_temp(id.with("due"), due);
+        });
+        // artwork retry can block ~3 s; the slider is still this one, so keep the edit
+        frame("dpi-g502-0-0", 3.0);
+        assert_eq!(*sent.borrow(), vec![11], "a slow frame must still send the pending arrow value: {:?}", sent.borrow());
+    }
+
     /// Runs hover, press and release at `pos` — building the UI via `f` in every frame,
     /// since egui hit-tests against the previous frame's widget rects — and returns
     /// whether the widget built by `f` in the release frame reported the click.
@@ -3893,6 +4239,46 @@ mod status_tests {
             run_frame(ctx, events, |ui| clicked = f(ui));
         }
         clicked
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn firmware_shortcut_commits_the_number_before_changing_tabs() {
+        let ctx = egui::Context::default();
+        let mut pending = None;
+        let mut sent = Vec::new();
+        let mut draw = |ui: &mut Ui| {
+            let link = firmware_shortcut(ui, "2.0", &mut pending);
+            set_slider_flush(&ctx, pending.is_some());
+            let slider = ui.scope(|ui| live_slider(ui, "gain", 10, 0..=100, |v| format!("{v}%")));
+            sent.extend(slider.inner);
+            (link.rect.center(), slider.response.rect.right_center() - vec2(12.0, 0.0))
+        };
+        let mut positions = Default::default();
+        run_frame(&ctx, vec![], |ui| positions = draw(ui));
+        click_reports(&ctx, positions.1, |ui| { draw(ui); false });
+        run_frame(&ctx, vec![egui::Event::Text("50".into())], |ui| { draw(ui); });
+        click_reports(&ctx, positions.0, |ui| { draw(ui); false });
+        assert!(matches!(pending, Some(Destination::Firmware)));
+        assert_eq!(sent, [50]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_remap_menus_do_not_follow_a_profile_switch() {
+        let ctx = egui::Context::default();
+        let show = |ui: &mut Ui, profile| {
+            ui.push_id(mouse_ui::button_scope("g502", "/mouse", profile), |ui| {
+                let r = ui.button("Remap");
+                let open = egui::Popup::menu(&r).show(|ui| ui.label("Choice")).is_some();
+                (r, open)
+            }).inner
+        };
+        let mut pos = egui::Pos2::ZERO;
+        run_frame(&ctx, vec![], |ui| pos = show(ui, 0).0.rect.center());
+        click_reports(&ctx, pos, |ui| show(ui, 0).0.clicked());
+        run_frame(&ctx, vec![], |ui| assert!(show(ui, 0).1));
+        run_frame(&ctx, vec![], |ui| assert!(!show(ui, 1).1));
     }
 
     #[cfg(target_os = "linux")]

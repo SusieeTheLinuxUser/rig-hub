@@ -355,18 +355,24 @@ impl BragiPort for hidapi::HidDevice {
 }
 
 /// Drop reports that were queued before we asked for anything.
-fn hs80_drain(dev: &impl BragiPort) {
+fn hs80_drain(dev: &impl BragiPort) -> Option<()> {
     for _ in 0..8 {
-        if dev.recv(0).is_none_or(|r| r.is_empty()) {
-            break;
+        if dev.recv(0)?.is_empty() {
+            return Some(());
         }
     }
+    None // still backlogged: a queued report could pass the next parser
 }
 
 fn hs80_flags(dev: &impl BragiPort) -> Hs80Flags {
-    let charging = hs80_get(dev, 0x10, parse_hs80_charging);
-    let mic_muted = hs80_get(dev, 0xa6, parse_hs80_mic_muted);
-    Hs80Flags { charging, mic_muted }
+    // A reply after a retry may be the first answer arriving late. The
+    // other answer can arrive AFTER draining, and charging looks like mute.
+    let charge = hs80_get(dev, 0x10, parse_hs80_charging);
+    let mic_muted = match charge {
+        Some((_, 1)) => hs80_get(dev, 0xa6, parse_hs80_mic_muted).map(|(flag, _)| flag),
+        _ => None,
+    };
+    Hs80Flags { charging: charge.map(|(flag, _)| flag), mic_muted }
 }
 
 // Windows passes byte 0 straight to WriteFile as the report ID. See docs/corsair-plan.md.
@@ -384,27 +390,26 @@ fn hs80_linux_request(property: u8) -> [u8; 65] {
     req
 }
 
-/// One Bragi GET. A write or read error stops this property. The caller still
-/// owns the handle for the next one.
+/// Return the flag and number of GETs sent before its reply arrived.
 ///
 /// A report that `parse` rejects (the first one is sometimes the paired headset id) is
 /// skipped and the read goes on, and the GET is sent a second time only when no answer came
 /// in time. Asking again right after a stray report left a second answer in the queue, and
 /// replies don't name their property: "charging" (01 00) then read as "mic muted".
-fn hs80_get(dev: &impl BragiPort, property: u8, parse: fn(&[u8]) -> Option<bool>) -> Option<bool> {
+fn hs80_get(dev: &impl BragiPort, property: u8, parse: fn(&[u8]) -> Option<bool>) -> Option<(bool, u8)> {
     #[cfg(windows)]
     let req = hs80_windows_request(property);
     #[cfg(not(windows))]
     let req = hs80_linux_request(property);
-    hs80_drain(dev);
-    for _ in 0..2 {
+    hs80_drain(dev)?;
+    for attempt in 1..=2 {
         dev.send(&req)?;
         let deadline = Instant::now() + Duration::from_millis(HS80_READ_MS);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let report = dev.recv(left.as_millis() as i32)?;
             if let Some(flag) = parse(&report) {
-                return Some(flag);
+                return Some((flag, attempt));
             }
             if report.is_empty() || left.is_zero() {
                 break;
@@ -706,6 +711,39 @@ mod tests {
         fn recv(&self, _: i32) -> Option<Vec<u8>> {
             Some(self.queue.borrow_mut().pop_front().unwrap_or_default())
         }
+    }
+
+    #[test]
+    fn a_late_charge_reply_cannot_report_a_live_mic_as_muted() {
+        // The first GET times out. Its answer arrives during the retry,
+        // then the retry's answer arrives after the next drain.
+        struct LateCharge(std::cell::Cell<u8>);
+        impl BragiPort for LateCharge {
+            fn send(&self, _: &[u8]) -> Option<()> {
+                self.0.set(self.0.get() + 1);
+                Some(())
+            }
+            fn recv(&self, ms: i32) -> Option<Vec<u8>> {
+                if ms == 0 || self.0.get() < 2 {
+                    return Some(vec![]);
+                }
+                Some(vec![1, 1, 2, 0, 1, 0])
+            }
+        }
+        let dev = LateCharge(std::cell::Cell::new(0));
+        assert_eq!(hs80_flags(&dev), Hs80Flags { charging: Some(true), mic_muted: None });
+        assert_eq!(dev.0.get(), 2);
+    }
+
+    #[test]
+    fn a_backlogged_receiver_cannot_supply_stale_flags() {
+        let dev = FakeReceiver {
+            queue: std::collections::VecDeque::from(vec![vec![1, 1, 2, 0, 1, 0]; 9]).into(),
+            extra: Default::default(),
+            charge: 2,
+            muted: 0,
+        };
+        assert_eq!(hs80_flags(&dev), Hs80Flags { charging: None, mic_muted: None });
     }
 
     #[test]
